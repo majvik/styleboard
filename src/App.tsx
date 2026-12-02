@@ -1,6 +1,13 @@
+import { placeTile } from './placement';
+import { useVisibleTiles } from './useVisibleTiles';
+import { computeEdgeShift, type Dir } from './resize';
 import React, { useEffect, useRef, useState, useLayoutEffect } from "react";
-import { remoteLoad, remoteSave, blobToDataURL, uploadBlobToS3 } from './remote';
-import { Check, ChevronDown, ClipboardPaste, Combine, Copy, ImagePlus, Link2, LoaderCircle, Minus, Plus, RotateCcw, Ruler, Save, Shuffle, Trash2, ZoomIn, ZoomOut } from 'lucide-react';
+import { remoteLoad, remoteSave, remoteSaveNow, remoteSetupStatus, blobToDataURL, uploadBlobToS3 } from './remote';
+import { BoardStorageDialog } from './BoardStorageDialog';
+import { mergeBoardItems } from './collaboration';
+import { approvedStyleboardMarkdown } from './design-export';
+import { Check, ChevronDown, ClipboardPaste, Combine, Copy, Download, ImagePlus, Link2, Minus, Plus, Settings2, Shuffle, Trash2, ZoomIn, ZoomOut } from 'lucide-react';
+import { Button, Glass, Input, Modal, Progress, SegmentedControl, Spinner, Toolbar } from 'glisse';
 /**
  * Website Styleboard — Local (React + TS + Tailwind)
  * - Two boards (Moodboard / Styleboard)
@@ -17,6 +24,18 @@ import { Check, ChevronDown, ClipboardPaste, Combine, Copy, ImagePlus, Link2, Lo
 const BOARD_KEYS = ["moodboard", "styleboard"] as const;
 type BoardKey = typeof BOARD_KEYS[number];
 type ItemKind = "image" | "video" | "site";
+
+const CONTROL_ICONS = {
+  check: Check, chevronDown: ChevronDown, clipboard: ClipboardPaste,
+  combine: Combine, copy: Copy, download: Download, image: ImagePlus,
+  link: Link2, minus: Minus, plus: Plus, settings: Settings2,
+  shuffle: Shuffle, trash: Trash2, zoomIn: ZoomIn, zoomOut: ZoomOut,
+} as const;
+
+function StyleboardIcon({ name }: { name: keyof typeof CONTROL_ICONS }) {
+  const Icon = CONTROL_ICONS[name];
+  return <Icon className="sb-control-icon" size={16} strokeWidth={1} absoluteStrokeWidth aria-hidden="true" />;
+}
 
 // NEW: натуральные размеры для точного аспекта (используются в moodboard)
 interface SBItem {
@@ -83,35 +102,43 @@ const COLUMN_BIAS = 0.35;      // 0..1 (0 — нет, 1 — максимум) �
 const MIN_SIDE_CELLS = Math.floor(HD.MIN_SIDE / GRID); // 30
 const MAX_SIDE_CELLS_MOOD = Math.floor(HD.MAX_SIDE / GRID); // 120
 
-function snapToEvenHDMultiple(wPx:number, hPx:number){
-  // k — кратность 1920×1080; чтобы высота кратно 16, берем только чётные k (1080/16=67.5)
-  const kW = Math.max(1, Math.round(wPx / HD.BASE_W));
-  const kH = Math.max(1, Math.round(hPx / HD.BASE_H));
-  let k = Math.max(kW, kH);
-  if (k % 2 !== 0) k += 1; // только чётные
-  return { w: HD.BASE_W * k, h: HD.BASE_H * k };
-}
-
 const CANVAS_LIMITS = { MIN: 1000, MAX: 20000 };
+type CanvasSize = { w: number; h: number };
+const CANVAS_RATIO: Record<BoardKey, CanvasSize> = {
+  moodboard: { w: 16, h: 9 },
+  styleboard: { w: 1, h: 1 },
+};
 
-function snap16(n:number){ return Math.max(16, Math.round(n/16)*16); }
-
-function sanitizeStyleField(vStr:string){
-  const v = parseInt(vStr.replace(/[^\d]/g,''),10) || 0;
-  return snap16(v);
+function proportionalSize(board: BoardKey, units: number): CanvasSize {
+  const ratio = CANVAS_RATIO[board];
+  return { w: units * ratio.w, h: units * ratio.h };
 }
 
-function sanitizeMoodFromWidth(wStr:string){
-  const wRaw = parseInt(wStr.replace(/[^\d]/g,''),10) || 0;
-  let k = Math.max(1, Math.round(wRaw / HD.BASE_W));
-  if (k % 2 !== 0) k += 1;
-  return { w: snap16(HD.BASE_W * k), h: snap16(HD.BASE_H * k) };
+type BoardSnapshot = { items: SBItem[]; canvas: CanvasSize };
+
+function validCanvasSize(board: BoardKey, size: CanvasSize) {
+  const minimum = board === 'styleboard' ? 1920 : CANVAS_LIMITS.MIN;
+  return [size.w, size.h].every(value => Number.isInteger(value) && value >= minimum && value <= CANVAS_LIMITS.MAX);
 }
-function sanitizeMoodFromHeight(hStr:string){
-  const hRaw = parseInt(hStr.replace(/[^\d]/g,''),10) || 0;
-  let k = Math.max(1, Math.round(hRaw / HD.BASE_H));
-  if (k % 2 !== 0) k += 1;
-  return { w: snap16(HD.BASE_W * k), h: snap16(HD.BASE_H * k) };
+
+function loadCanvasSize(board: BoardKey, fallback: CanvasSize): CanvasSize {
+  try {
+    const saved = JSON.parse(localStorage.getItem('sb:canvas:' + board) || 'null');
+    if (saved && !saved.version) {
+      const wasDefault = board === 'moodboard'
+        ? saved.w === 1920 && saved.h === 1080
+        : saved.w === saved.h && (saved.w === 2048 || saved.w === 12000);
+      if (wasDefault) return fallback;
+    }
+    const minimum = board === 'styleboard' ? 1920 : CANVAS_LIMITS.MIN;
+    if (saved && [saved.w, saved.h].every(value => Number.isSafeInteger(value) && value >= minimum)) {
+      const ratio = CANVAS_RATIO[board];
+      const enclosingUnits = Math.ceil(Math.max(saved.w / ratio.w, saved.h / ratio.h));
+      const maxUnits = Math.floor(CANVAS_LIMITS.MAX / Math.max(ratio.w, ratio.h));
+      return proportionalSize(board, Math.min(enclosingUnits, maxUnits));
+    }
+  } catch { /* Use the default size if local settings are unavailable. */ }
+  return fallback;
 }
 
 function randInt(min:number, max:number){ return Math.floor(Math.random()*(max-min+1))+min; }
@@ -278,6 +305,31 @@ function saveBoard(key: BoardKey, items: SBItem[]) {
   try { localStorage.setItem(`styleboard:${key}`, JSON.stringify(items)); } catch {}
 }
 
+// Keep legacy placements visible after the supported canvas bounds change.
+// Items that already fit are returned untouched so loading a board is not an edit.
+function fitItemsToCanvas(items: SBItem[], canvas: CanvasSize): SBItem[] {
+  const W = Math.floor(canvas.w / GRID);
+  const H = Math.floor(canvas.h / GRID);
+  if (!items.length) return items;
+  const bounds = items.reduce((box, item) => ({
+    left: Math.min(box.left, item.gx), top: Math.min(box.top, item.gy),
+    right: Math.max(box.right, item.gx + item.gw), bottom: Math.max(box.bottom, item.gy + item.gh),
+  }), { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity });
+  const width = bounds.right - bounds.left;
+  const height = bounds.bottom - bounds.top;
+  if (bounds.left >= 0 && bounds.top >= 0 && bounds.right <= W && bounds.bottom <= H) return items;
+
+  // Round shared edges identically so adjacent tiles keep the same divider.
+  const scale = Math.min(1, W / width, H / height);
+  return items.map(item => {
+    const left = Math.min(W - 1, Math.round((item.gx - bounds.left) * scale));
+    const top = Math.min(H - 1, Math.round((item.gy - bounds.top) * scale));
+    const right = Math.round((item.gx + item.gw - bounds.left) * scale);
+    const bottom = Math.round((item.gy + item.gh - bounds.top) * scale);
+    return { ...item, gx: left, gy: top, gw: Math.max(1, right - left), gh: Math.max(1, bottom - top) };
+  });
+}
+
 
 function canPlaceRect(gx:number, gy:number, gw:number, gh:number, items:SBItem[], W:number, H:number) {
   // границы полотна
@@ -306,8 +358,11 @@ function canPlaceWithStdGutter(
   gx:number, gy:number, gw:number, gh:number,
   others: SBItem[], W:number, H:number
 ){
-  const { ps } = buildOccPS(others, W, H); // соседи с «ореолом» GUTTER
-  return canPlacePS(gx, gy, gw, gh, ps, W, H); // кандидат без расширения
+  if (gx < 0 || gy < 0 || gx + gw > W || gy + gh > H) return false;
+  return others.every(it =>
+    gx + gw <= it.gx - GUTTER || gx >= it.gx + it.gw + GUTTER ||
+    gy + gh <= it.gy - GUTTER || gy >= it.gy + it.gh + GUTTER
+  );
 }
 
 function getBBoxTight(items: SBItem[]) {
@@ -519,29 +574,24 @@ function buildOccPS(items: SBItem[], W:number, H:number): OccPS {
 }
 
 // === exact occupancy (без GUTTER) для moodboard-проверок ===
-function buildOccPSExact(items: SBItem[], W:number, H:number) {
-  const grid = new Uint8Array(W * H);
-  // заполняем ровно занимаемые клетки (без ореолов)
-  for (const it of items) {
-    const minX = Math.max(0, it.gx);
-    const maxX = Math.min(W - 1, it.gx + it.gw - 1);
-    const minY = Math.max(0, it.gy);
-    const maxY = Math.min(H - 1, it.gy + it.gh - 1);
-    for (let y = minY; y <= maxY; y++) {
-      const rowStart = y * W + minX;
-      const rowEnd   = y * W + maxX + 1;
-      // если попадём на уже занятую клетку — будет overlap
-      for (let k=rowStart; k<rowEnd; k++) {
-        if (grid[k]) return { grid, overlapped: true };
-        grid[k] = 1;
+function hasOverlapExact(items: SBItem[]): boolean {
+  // Rectangle sweep: validation cost follows the number of items and actual
+  // x-overlaps, rather than allocating/scanning a W×H occupancy canvas.
+  const sorted = items.map(it => ({ x1: it.gx, x2: it.gx + it.gw, y1: it.gy, y2: it.gy + it.gh }))
+    .sort((a, b) => a.x1 - b.x1 || a.y1 - b.y1);
+  const active: typeof sorted = [];
+  for (const rect of sorted) {
+    let write = 0;
+    for (const other of active) {
+      if (other.x2 > rect.x1) {
+        if (other.y1 < rect.y2 && rect.y1 < other.y2) return true;
+        active[write++] = other;
       }
     }
+    active.length = write;
+    active.push(rect);
   }
-  return { grid, overlapped: false };
-}
-
-function hasOverlapExact(items: SBItem[], W:number, H:number): boolean {
-  return buildOccPSExact(items, W, H).overlapped;
+  return false;
 }
 
 function rectHasOcc(ps: Uint32Array, x1: number, y1: number, x2: number, y2: number, W: number) {
@@ -743,41 +793,6 @@ function findPlacementSiteRDLUStrict(items: SBItem[], gw: number, gh: number, W:
 }
 
 // Змейка: центр-наружу по X (колонки), в колонке — центр-наружу по Y
-function findPlacementSnakePacked(items: SBItem[], gw: number, gh: number, W:number, H:number) {
-  if (!items.length) return spawnFor(gw, gh, W, H);
-
-  const { grid, ps } = buildOccPS(items, W, H);
-  const anchor = items[items.length - 1];
-
-  // рабочая рамка вокруг текущего bbox (+ небольшой отступ)
-  const bb = getBBox(items)!;
-  const MARGIN = 2;
-  const XMIN = clamp((bb.minX ?? 0) - gw - MARGIN, 0, W - gw);
-  const XMAX = clamp((bb.maxX ?? 0) + MARGIN,      0, W - gw);
-  const YMIN = clamp((bb.minY ?? 0) - gh - MARGIN, 0, H - gh);
-  const YMAX = clamp((bb.maxY ?? 0) + MARGIN,      0, H - gh);
-
-  // 3 прохода: сначала ищем «карманы» (>=2 рёбер касания), затем >=1, затем любое валидное место
-  const thresholds = [2, 1, 0] as const;
-
-  for (const minTouch of thresholds) {
-    // центр-наружу по X
-    for (const x of centerOut1D(anchor.gx, XMIN, XMAX)) {
-      // центр-наружу по Y в текущей колонке
-      for (const y of centerOut1D(anchor.gy, YMIN, YMAX)) {
-        if (!canPlacePS(x, y, gw, gh, ps, W, H)) continue;
-        if (minTouch === 0) return { gx: x, gy: y };
-
-        const touch = edgeTouchSum(x, y, gw, gh, grid, W, H);
-        if (touch >= minTouch) return { gx: x, gy: y };
-      }
-    }
-  }
-
-  // если в рамке ничего не нашлось — дешёвые запасные варианты
-  return findPlacementRDLUDense(items, gw, gh, W, H) || findPlacementGeneric(items, gw, gh, W, H);
-}
-
 function findPlacementPacked(items: SBItem[], gw: number, gh: number, W:number, H:number) {
   if (!items.length) return spawnFor(gw, gh, W, H);
 
@@ -1295,68 +1310,115 @@ function getAspect(it?: SBItem): number {
     return 4/3;
 }
 
-function reflowMoodboard(prev: SBItem[], W:number, H:number, intensity100:number=40) {
-  const t = Math.min(1, Math.max(0, intensity100/100));
-  const laid = layoutMoodboard(prev.filter(i=>i.kind==='image' || i.kind==='video'), W, H, { fullFill:false, intensity:t });
-  return hasOverlapExact(laid, W, H) ? layoutMoodboard(prev.filter(i=>i.kind==='image' || i.kind==='video'), W, H, { fullFill:true, intensity:t }) : laid;
+function validMoodLayout(items: SBItem[], source: SBItem[], W:number, H:number) {
+  if (!Array.isArray(items) || items.length !== source.length || !Number.isInteger(W) || !Number.isInteger(H) || W < 1 || H < 1) return false;
+  const expected = new Set(source.map(item => item.id));
+  if (expected.size !== source.length || items.some(item => !item || !expected.has(item.id))) return false;
+  if (items.some(item => !Number.isInteger(item.gx) || !Number.isInteger(item.gy) || !Number.isInteger(item.gw) || !Number.isInteger(item.gh) || item.gx < 0 || item.gy < 0 || item.gw < 1 || item.gh < 1 || item.gx + item.gw > W || item.gy + item.gh > H)) return false;
+  return !hasOverlapExact(items);
 }
 
-function shuffleMoodboard(prev: SBItem[], W:number, H:number, intensity100:number) {
-  try {
-    const t = Math.min(1, Math.max(0, intensity100/100));
+// Guaranteed guillotine partition used only when the aspect-optimized BSP layout fails.
+function partitionMoodboard(itemsIn: SBItem[], W:number, H:number, fullFill:boolean): SBItem[] | null {
+  if (!itemsIn.length) return [];
+  if (!Number.isInteger(W) || !Number.isInteger(H) || W < 1 || H < 1 || itemsIn.length > W * H) return null;
 
-    // 1) базовая BSP-раскладка
-    let laid = layoutMoodboard(prev.filter(i=>i.kind==='image' || i.kind==='video'), W, H, { fullFill:true, intensity:t });
-    // 2) пост-дотяжка к краям
-    laid = stretchToCanvasEdges(laid, W, H);
-
-    // 3) sanity-check: пересечения запрещены
-    if (hasOverlapExact(laid, W, H)) {
-      console.warn('[moodboard/shuffle] overlap after stretch — re-layout once');
-      // однократный перешафл без stretch (обычно конфликт даёт именно растяжка)
-      const retry = layoutMoodboard(prev.filter(i=>i.kind==='image' || i.kind==='video'), W, H, { fullFill:true, intensity:t });
-      if (!hasOverlapExact(retry, W, H)) return retry;
-
-      // на всякий случай 2-й вариант: BSP+stretch, вдруг другой раскрой ок
-      const retry2 = stretchToCanvasEdges(retry, W, H);
-      if (!hasOverlapExact(retry2, W, H)) return retry2;
-
-      // крайний fallback: вернём вариант без растяжки
-      console.warn('[moodboard/shuffle] overlap persists — return non-stretched layout');
-      return retry;
+  const split = (x:number, y:number, w:number, h:number, count:number, depth=0): Region[] | null => {
+    if (count === 1) return [{ x, y, w, h, n: 1, depth }];
+    const axes: Array<'x'|'y'> = w >= h ? ['x','y'] : ['y','x'];
+    for (const axis of axes) {
+      const span = axis === 'x' ? w : h;
+      const cross = axis === 'x' ? h : w;
+      if (span < 2 || cross < 1) continue;
+      const firstCount = Math.floor(count / 2);
+      const secondCount = count - firstCount;
+      const minCut = Math.ceil(firstCount / cross);
+      const maxCut = span - Math.ceil(secondCount / cross);
+      if (minCut > maxCut) continue;
+      const cut = Math.max(minCut, Math.min(maxCut, Math.round(span * firstCount / count)));
+      const first = axis === 'x'
+        ? split(x, y, cut, h, firstCount, depth + 1)
+        : split(x, y, w, cut, firstCount, depth + 1);
+      if (!first) continue;
+      const second = axis === 'x'
+        ? split(x + cut, y, w - cut, h, secondCount, depth + 1)
+        : split(x, y + cut, w, h - cut, secondCount, depth + 1);
+      if (second) return [...first, ...second];
     }
-    return laid;
+    return null;
+  };
+
+  const leaves = split(0, 0, W, H, itemsIn.length);
+  if (!leaves || leaves.length !== itemsIn.length) return null;
+  const items = itemsIn.filter(Boolean).map(item => ({ ...item }));
+  if (fullFill) shuffleInPlace(items);
+  const byLeafRatio = leaves.map((region, index) => ({ index, ratio: region.w / region.h })).sort((a,b) => a.ratio - b.ratio);
+  const byItemRatio = items.map((item,index) => ({ index, ratio: getAspect(item) })).sort((a,b) => a.ratio - b.ratio);
+  for (let i=0; i<items.length; i++) {
+    const item = items[byItemRatio[i].index];
+    const region = leaves[byLeafRatio[i].index];
+    item.gx = region.x; item.gy = region.y; item.gw = region.w; item.gh = region.h;
+  }
+  return validMoodLayout(items, itemsIn, W, H) ? items : null;
+}
+
+function reflowMoodboard(prev: SBItem[], W:number, H:number, intensity100:number=40): SBItem[] | null {
+  const items = prev.filter(Boolean);
+  const t = Math.min(1, Math.max(0, intensity100/100));
+  for (const fullFill of [false, true]) {
+    const candidate = layoutMoodboard(items, W, H, { fullFill, intensity: t });
+    if (validMoodLayout(candidate, items, W, H)) return candidate;
+  }
+  return partitionMoodboard(items, W, H, false) ?? (validMoodLayout(items, items, W, H) ? items.map(item => ({ ...item })) : null);
+}
+
+function shuffleMoodboard(prev: SBItem[], W:number, H:number, intensity100:number): SBItem[] | null {
+  const items = prev.filter(Boolean);
+  const t = Math.min(1, Math.max(0, intensity100/100));
+  try {
+    const first = layoutMoodboard(items, W, H, { fullFill:true, intensity:t });
+    const stretched = stretchToCanvasEdges(first, W, H);
+    if (validMoodLayout(stretched, items, W, H)) return stretched;
+
+    const retry = layoutMoodboard(items, W, H, { fullFill:true, intensity:t });
+    if (validMoodLayout(retry, items, W, H)) return retry;
+    const safe = partitionMoodboard(items, W, H, true);
+    if (safe) return safe;
   } catch (e) {
     console.error('[moodboard/shuffle] layout failed:', e);
-    return Array.isArray(prev) ? prev.slice() : prev;
   }
+  return validMoodLayout(prev, items, W, H) ? prev.map(item => ({ ...item })) : null;
 }
 
-type Dir = 'right'|'left'|'down'|'up';
+
+function growTileEdge(items: SBItem[], tile: SBItem, direction: Dir, bounds: { minX: number; minY: number; maxX: number; maxY: number }) {
+  const horizontal = direction === 'left' || direction === 'right';
+  const backwards = direction === 'left' || direction === 'up';
+  const pos = horizontal ? 'gx' : 'gy';
+  const size = horizontal ? 'gw' : 'gh';
+  const cross = horizontal ? 'gy' : 'gx';
+  const span = horizontal ? 'gh' : 'gw';
+  const start = tile[pos];
+  const end = start + tile[size];
+  let limit = horizontal
+    ? (backwards ? bounds.minX : bounds.maxX + 1)
+    : (backwards ? bounds.minY : bounds.maxY + 1);
+  for (const other of items) {
+    if (other === tile || tile[cross] + tile[span] + GUTTER <= other[cross] ||
+        other[cross] + other[span] + GUTTER <= tile[cross]) continue;
+    if (backwards && other[pos] + other[size] <= start) limit = Math.max(limit, other[pos] + other[size] + GUTTER);
+    if (!backwards && other[pos] >= end) limit = Math.min(limit, other[pos] - GUTTER);
+  }
+  if (backwards && limit < start) {
+    tile[pos] = limit;
+    tile[size] = end - limit;
+  }
+  if (!backwards && limit > end) tile[size] = limit - start;
+}
 
 function stretchToCanvasEdges(arrIn: SBItem[], W:number, H:number): SBItem[] {
   const arr = arrIn.map(i => ({ ...i }));
   const target = { minX: 0, minY: 0, maxX: W-1, maxY: H-1 };
-
-  const tryGrow = (i: number, dir: Dir) => {
-    const it = arr[i];
-    const others = arr.filter((_,j)=>j!==i);
-
-    if (dir === 'right') {
-      if (it.gx + it.gw - 1 < target.maxX &&
-          canPlaceWithStdGutter(it.gx, it.gy, it.gw+1, it.gh, others, W, H)) { it.gw+=1; return true; }
-    } else if (dir === 'left') {
-      if (it.gx > target.minX &&
-          canPlaceWithStdGutter(it.gx-1, it.gy, it.gw+1, it.gh, others, W, H)) { it.gx-=1; it.gw+=1; return true; }
-    } else if (dir === 'down') {
-      if (it.gy + it.gh - 1 < target.maxY &&
-          canPlaceWithStdGutter(it.gx, it.gy, it.gw, it.gh+1, others, W, H)) { it.gh+=1; return true; }
-    } else {
-      if (it.gy > target.minY &&
-          canPlaceWithStdGutter(it.gx, it.gy-1, it.gw, it.gh+1, others, W, H)) { it.gy-=1; it.gh+=1; return true; }
-    }
-    return false;
-  };
 
   // порядок обхода: сначала тянем к левому/верхнему краю (чтобы «прилипли»),
   // потом к правому/нижнему (закрываем финальные щели)
@@ -1372,122 +1434,30 @@ function stretchToCanvasEdges(arrIn: SBItem[], W:number, H:number): SBItem[] {
     return idxs;
   };
 
-  // ограничиваем по площади (работа быстрая, но не бесконечная)
-  const targetArea = (target.maxX - target.minX + 1) * (target.maxY - target.minY + 1);
-  const curArea = arr.reduce((s,it)=>s + it.gw*it.gh, 0);
-  const missing = Math.max(0, targetArea - curArea);
-  const maxIters = Math.max(1000, missing * 8);
-
-  let changed = true, iter = 0;
-  while (changed && iter < maxIters) {
-    changed = false;
-    for (const dir of stages) {
-      const idxs = sortFor(dir);
-      for (const i of idxs) {
-        while (tryGrow(i, dir)) {
-          changed = true;
-          if (++iter >= maxIters) break;
-        }
-        if (iter >= maxIters) break;
-      }
-      if (iter >= maxIters) break;
-    }
+  // Every edge reaches its first obstacle in one pass. Later growth can only reduce free space.
+  for (const direction of stages) {
+    for (const index of sortFor(direction)) growTileEdge(arr, arr[index], direction, target);
   }
   return arr;
 }
 
-// Сдвиг выбранной разделяющей линии на delta клеток (delta может быть отриц.)
-// Возвращает { next, applied } — новый список и реально применённый delta (с учётом клампа)
-function computeEdgeShift(
-  prev: SBItem[],
-  id: string,
-  edge: Dir,          // 'left'|'right'|'up'|'down'
-  delta: number,
-  W: number,          // в клетках
-  H: number           // в клетках
-): { next: SBItem[]; applied: number } {
-  if (!delta) return { next: prev, applied: 0 };
-
-  const items = prev.map(i => ({ ...i }));
-  const itIdx = items.findIndex(i => i.id === id);
-  if (itIdx < 0) return { next: prev, applied: 0 };
-  const it = items[itIdx];
-
-  if (edge === 'left' || edge === 'right') {
-    // общая вертикальная линия x0
-    const x0 = (edge === 'right') ? (it.gx + it.gw) : it.gx;
-
-    // слева от линии — те, у кого правый край == x0
-    const leftIdxs  = items.map((v,j)=>({v,j})).filter(o => o.v.gx + o.v.gw === x0).map(o=>o.j);
-    // справа от линии — те, у кого левый край == x0
-    const rightIdxs = items.map((v,j)=>({v,j})).filter(o => o.v.gx === x0).map(o=>o.j);
-
-    if (!leftIdxs.length || !rightIdxs.length) return { next: prev, applied: 0 };
-
-    // допустимый диапазон delta (чтобы ни у кого не стало gw < 1 и не вылезли за мир)
-    let lo = -Infinity, hi = Infinity;
-
-    // ЛЕВАЯ сторона: gw' = gw + d  →  d ≥ 1 - gw;  и gx + gw + d ≤ W  →  d ≤ W - (gx + gw)
-    for (const j of leftIdxs) {
-      const L = items[j];
-      lo = Math.max(lo, 1 - L.gw);
-      hi = Math.min(hi, W - (L.gx + L.gw));
-    }
-
-    // ПРАВАЯ сторона: gx' = gx + d, gw' = gw - d → gw - d ≥ 1 → d ≤ gw - 1; gx + d ≥ 0 → d ≥ -gx
-    for (const j of rightIdxs) {
-      const R = items[j];
-      hi = Math.min(hi, R.gw - 1);
-      lo = Math.max(lo, -R.gx);
-    }
-
-    const d = Math.trunc(clamp(delta, Math.ceil(lo), Math.floor(hi)));
-    if (!d) return { next: prev, applied: 0 };
-
-    for (const j of leftIdxs)  items[j].gw += d;
-    for (const j of rightIdxs) { items[j].gx += d; items[j].gw -= d; }
-
-    return { next: items, applied: d };
-  } else {
-    // Горизонтальная линия y0
-    const y0 = (edge === 'down') ? (it.gy + it.gh) : it.gy;
-
-    const topIdxs    = items.map((v,j)=>({v,j})).filter(o => o.v.gy + o.v.gh === y0).map(o=>o.j);
-    const bottomIdxs = items.map((v,j)=>({v,j})).filter(o => o.v.gy === y0).map(o=>o.j);
-
-    if (!topIdxs.length || !bottomIdxs.length) return { next: prev, applied: 0 };
-
-    // Верх: gh' = gh + d → d ≥ 1 - gh; gy + gh + d ≤ H → d ≤ H - (gy + gh)
-    let lo = -Infinity, hi = Infinity;
-    for (const j of topIdxs) {
-      const T = items[j];
-      lo = Math.max(lo, 1 - T.gh);
-      hi = Math.min(hi, H - (T.gy + T.gh));
-    }
-
-    // Низ: gy' = gy + d; gh' = gh - d → d ≤ gh - 1;  gy + d ≥ 0 → d ≥ -gy
-    for (const j of bottomIdxs) {
-      const B = items[j];
-      hi = Math.min(hi, B.gh - 1);
-      lo = Math.max(lo, -B.gy);
-    }
-
-    const d = Math.trunc(clamp(delta, Math.ceil(lo), Math.floor(hi)));
-    if (!d) return { next: prev, applied: 0 };
-
-    for (const j of topIdxs) items[j].gh += d;
-    for (const j of bottomIdxs) { items[j].gy += d; items[j].gh -= d; }
-
-    return { next: items, applied: d };
-  }
+// A tile's handlers must see the latest board even when a camera move skips its render.
+function useTileHandler<A extends unknown[], R>(handler: (...args: A) => R) {
+  const ref = useRef(handler);
+  useLayoutEffect(() => { ref.current = handler; }, [handler]);
+  return React.useCallback((...args: A) => ref.current(...args), []);
 }
-
 
 function AppInner() {
   const [board, setBoard] = useState<BoardKey>("moodboard");
   const [items, setItems] = useState<SBItem[]>(() => loadBoard("moodboard"));
-  const [mediaMenuOpen, setMediaMenuOpen] = useState(false);
-  const mediaMenuRef = useRef<HTMLDivElement | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [itemsBoard, setItemsBoard] = useState<BoardKey>("moodboard");
+  const [setupGuideOpen, setSetupGuideOpen] = useState(false);
+  const [collaborationConflict, setCollaborationConflict] = useState<{ board: BoardKey; items: SBItem[] | null; revision: number; message: string } | null>(null);
+  const [remoteReadyVersion, setRemoteReadyVersion] = useState(0);
+  const mediaPopoverRef = useRef<HTMLDivElement>(null);
+  const mediaFileInputRef = useRef<HTMLInputElement | null>(null);
   // Только интенсивность для Moodboard
   const [moodShuffleIntensity, setMoodShuffleIntensity] = useState<number>(40); // 0..100
   const [intensityDraft, setIntensityDraft] = useState<string | null>(null);
@@ -1501,22 +1471,6 @@ function AppInner() {
     setMoodShuffleIntensity(Math.max(0, Math.min(100, rounded)));
     setIntensityDraft(null);
   }
-
-  useEffect(() => {
-    if (!mediaMenuOpen) return;
-    const onPointerDown = (event: PointerEvent) => {
-      if (!mediaMenuRef.current?.contains(event.target as Node)) setMediaMenuOpen(false);
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setMediaMenuOpen(false);
-    };
-    document.addEventListener('pointerdown', onPointerDown);
-    document.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.removeEventListener('pointerdown', onPointerDown);
-      document.removeEventListener('keydown', onKeyDown);
-    };
-  }, [mediaMenuOpen]);
 
   async function pasteLinkFromClipboard() {
     try {
@@ -1560,6 +1514,20 @@ function AppInner() {
     finally { URL.revokeObjectURL(obj); }
   }
 
+  function selectAddedItem(id: string, next: SBItem[], first: boolean) {
+    setSelectedId(id);
+    const tile = next.find(item => item.id === id);
+    const viewport = containerRef.current;
+    if (!first || !tile || !viewport) return;
+    const availableHeight = Math.max(80, viewport.clientHeight - 208);
+    const zoom = Math.min(scale, (viewport.clientWidth - 32) / (tile.gw * GRID), availableHeight / (tile.gh * GRID));
+    setCam({
+      scale: zoom,
+      tx: viewport.clientWidth / 2 - (tile.gx + tile.gw / 2) * GRID * zoom,
+      ty: viewport.clientHeight / 2 - (tile.gy + tile.gh / 2) * GRID * zoom - 68,
+    });
+  }
+
   async function addImageBlob(blob: Blob) {
     const mediaKind: ItemKind = blob.type.startsWith('image/') ? 'image' : blob.type.startsWith('video/') ? 'video' : 'site';
     if (mediaKind === 'site') { showToast('Choose an image or video file', 'err'); return; }
@@ -1587,17 +1555,17 @@ function AppInner() {
       const curBoard = boardRef.current;
       const curW = WRef.current, curH = HRef.current;
       if (curBoard === 'moodboard') {
-        const it: SBItem = { id, url, kind: mediaKind, gx: 0, gy: 0, gw, gh, approved: false, board: boardRef.current };
+        const it: SBItem = { id, url, kind: mediaKind, gx: 0, gy: 0, gw, gh, approved: false, natW: dim.w, natH: dim.h, natR: dim.w > 0 && dim.h > 0 ? dim.w / dim.h : undefined, board: boardRef.current };
         const laid = reflowMoodboard([...prev, it], curW, curH, moodShuffleIntensity);
+        if (!laid) { showToast('Canvas is full. Increase its size before adding more items.', 'err'); return prev; }
         showToast('Added', 'ok');
-        // Добавляем натуральные размеры для moodboard
-        assignNatSizeToItem(it, blob);
+        selectAddedItem(it.id, laid, !prev.length);
         return laid;
       }
 
       // — styleboard как было —
       console.time('place');
-      const pos = findPlacementSnakePacked(prev, gw, gh, curW, curH);
+      const pos = placeTile(prev, gw, gh, curW, curH, GUTTER);
       console.timeEnd('place');
       if (!pos) { showToast('Canvas size is limited', 'err'); return prev; }
       const it: SBItem = { id, url, kind: mediaKind, gx: pos.gx, gy: pos.gy, gw, gh, approved: false, board: boardRef.current };
@@ -1606,70 +1574,69 @@ function AppInner() {
         const idx = prev.length + 1;
         console.log(`#${idx} image ${gw}x${gh} gx=${pos.gx} gy=${pos.gy} px=(${pos.gx*GRID},${pos.gy*GRID})`);
       }
-      return [...prev, it];
+      const next = [...prev, it];
+      selectAddedItem(it.id, next, !prev.length);
+      return next;
     });
   }
 
   // ——— репакет "как при авто-подстановке" (в текущем порядке items) ———
-  function repackLikeAuto(prev: SBItem[], W:number, H:number): SBItem[] {
+  function repackLikeAuto(prev: SBItem[], W:number, H:number): SBItem[] | null {
     const placed: SBItem[] = [];
     for (const it of prev) {
-      const pos = findPlacementSnakePacked(placed, it.gw, it.gh, W, H) ?? spawnFor(it.gw, it.gh, W, H);
+      if (it.gw > W || it.gh > H) return null;
+      const pos = placeTile(placed, it.gw, it.gh, W, H, GUTTER);
+      if (!pos) return null;
       placed.push({ ...it, gx: pos.gx, gy: pos.gy });
     }
     return placed;
   }
 
   // Promote existing local images when remote sync is configured.
-  async function upgradeIdbUrls(arr: SBItem[]): Promise<SBItem[]> {
+  async function upgradeIdbUrls(arr: SBItem[], targetBoard: BoardKey): Promise<SBItem[]> {
     const next: SBItem[] = [];
     for (const it of arr) {
-      if (isIdbUrl(it.url) && passRef.current) {
-        const blob = await idbGetBlob(idFromIdbUrl(it.url));
-        if (blob?.type.startsWith('image/')) {
-          const { publicUrl } = await uploadBlobToS3(it.board as BoardKey, it.id, blob, passRef.current);
-          next.push({ ...it, url: publicUrl });
-        } else next.push(it);
-      } else next.push(it);
+      let blob: Blob | null = null;
+      if (isIdbUrl(it.url)) {
+        blob = await idbGetBlob(idFromIdbUrl(it.url));
+        if (!blob) throw new Error(`Local media for item ${it.id} is missing; replace it before saving.`);
+      } else if (/^data:image\//i.test(it.url)) {
+        const response = await fetch(it.url);
+        if (!response.ok) throw new Error(`Could not read local image for item ${it.id}.`);
+        blob = await response.blob();
+      }
+      if (!blob) { next.push({ ...it }); continue; }
+      if (!blob.type.startsWith('image/') && !blob.type.startsWith('video/')) {
+        throw new Error(`Unsupported local media for item ${it.id}; replace it before saving.`);
+      }
+      const { publicUrl } = await uploadBlobToS3(targetBoard, it.id, blob, passRef.current || '');
+      next.push({ ...it, url: publicUrl, board: targetBoard });
     }
     return next;
   }
 
-  // Мгновенная отправка без дебаунса (используем тот же API, что и в remote.ts)
-  async function flushToCloudNow(pass: string) {
-    const API = (import.meta as any).env?.VITE_API_BASE || '/api';
-    const payload = { board: boardRef.current, items: itemsRef.current, pass };
-    const r = await fetch(`${API}?op=save`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-pass': pass },
-      body: JSON.stringify(payload)
-    });
-    if (!r.ok) throw new Error(`${r.status} ${await r.text()}`);
+  // Send an immutable board snapshot; async work must never read the newly selected board.
+  async function flushToCloudNow(targetBoard: BoardKey, itemsNow: SBItem[], pass: string) {
+    return remoteSaveNow(targetBoard, itemsNow, pass, boardRevisionRef.current[targetBoard], boardBaselineRef.current[targetBoard]);
   }
 
   // Принудительная запись пустого списка в БД (для любого борда)
   async function flushBoardToCloud(boardKey: BoardKey, itemsNow: SBItem[], pass: string) {
-    const API = (import.meta as any).env?.VITE_API_BASE || '/api';
-    const r = await fetch(`${API}?op=save`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-pass': pass },
-      body: JSON.stringify({ board: boardKey, items: itemsNow })
-    });
-    if (!r.ok) throw new Error(await r.text());
+    return remoteSaveNow(boardKey, itemsNow, pass, boardRevisionRef.current[boardKey], boardBaselineRef.current[boardKey]);
   }
 
   function collectFill() {
     setItemsUndo(prev => {
       if (!prev.length) return prev;
       const repacked  = repackLikeAuto(prev, W, H);         // 1) убрать «дыры»
-      const collected = collectCompute(repacked, W, H);     // 2) растянуть
+      const collected = collectCompute(repacked ?? prev);     // 2) растянуть
       return collected;
     });
     showToast('Collected', 'ok');
   }
 
   // ——— чистая "растяжка до tight-бокса" с учётом стандартного GUTTER ———
-  function collectCompute(arrIn: SBItem[], W:number, H:number): SBItem[] {
+  function collectCompute(arrIn: SBItem[]): SBItem[] {
     const arr = arrIn.map(i => ({ ...i }));
     const target = getBBoxTight(arr)!;
 
@@ -1680,46 +1647,9 @@ function AppInner() {
       .sort((a,b)=>a.key - b.key)
       .map(o => o.idx);
 
-    const tryGrow = (i: number, dir: Dir) => {
-      const it = arr[i];
-      const others = arr.filter((_,j)=>j!==i);
-
-      if (dir === 'right') {
-        if (it.gx + it.gw <= target.maxX &&
-            canPlaceWithStdGutter(it.gx, it.gy, it.gw+1, it.gh, others, W, H)) { it.gw+=1; return true; }
-      } else if (dir === 'left') {
-        if (it.gx - 1 >= target.minX &&
-            canPlaceWithStdGutter(it.gx-1, it.gy, it.gw+1, it.gh, others, W, H)) { it.gx-=1; it.gw+=1; return true; }
-      } else if (dir === 'down') {
-        if (it.gy + it.gh <= target.maxY &&
-            canPlaceWithStdGutter(it.gx, it.gy, it.gw, it.gh+1, others, W, H)) { it.gh+=1; return true; }
-      } else {
-        if (it.gy - 1 >= target.minY &&
-            canPlaceWithStdGutter(it.gx, it.gy-1, it.gw, it.gh+1, others, W, H)) { it.gy-=1; it.gh+=1; return true; }
-      }
-      return false;
-    };
-
-    // адаптивная остановка
-    const targetArea = (target.maxX - target.minX + 1) * (target.maxY - target.minY + 1);
-    const curArea = arr.reduce((s,it)=>s + it.gw*it.gh, 0);
-    const missing = Math.max(0, targetArea - curArea);
-    const maxIters = Math.max(1000, missing * 8);
-
-    let changed = true, iter = 0;
-    while (changed && iter < maxIters) {
-      changed = false;
-      for (const dir of dirs) {
-        const idxs = (dir === 'left' || dir === 'up') ? [...order].reverse() : order;
-        for (const i of idxs) {
-          while (tryGrow(i, dir)) {
-            changed = true;
-            if (++iter >= maxIters) break;
-          }
-          if (iter >= maxIters) break;
-        }
-        if (iter >= maxIters) break;
-      }
+    for (const direction of dirs) {
+      const indices = direction === 'left' || direction === 'up' ? [...order].reverse() : order;
+      for (const index of indices) growTileEdge(arr, arr[index], direction, target);
     }
     return arr;
   }
@@ -1772,8 +1702,8 @@ function AppInner() {
   const [ctrlHeld, setCtrlHeld] = useState(false);
 
   // undo/redo
-  const historyRef = useRef<SBItem[][]>([]);
-  const redoRef    = useRef<SBItem[][]>([]);
+  const historyRef = useRef<BoardSnapshot[]>([]);
+  const redoRef    = useRef<BoardSnapshot[]>([]);
   const MAX_HIST = 20;
 
   // хранить «актуальные» items для синхронного расчёта
@@ -1783,17 +1713,19 @@ function AppInner() {
   // remote functionality refs
   const passRef = useRef<string | null>(sessionStorage.getItem('sb:pass'));
   const remoteReadyRef = useRef<boolean>(false);
+  const boardRemoteReadyRef = useRef<Record<BoardKey, boolean>>({ moodboard: false, styleboard: false });
+  const editRevisionRef = useRef(0);
+  const boardRevisionRef = useRef<Record<BoardKey, number>>({ moodboard: 0, styleboard: 0 });
+  const boardObservedRevisionRef = useRef<Record<BoardKey, number>>({ moodboard: 0, styleboard: 0 });
+  const boardBaselineRef = useRef<Record<BoardKey, SBItem[]>>({ moodboard: [], styleboard: [] });
+  const boardEditRevisionRef = useRef<Record<BoardKey, number>>({ moodboard: 0, styleboard: 0 });
+  const boardSyncedEditRevisionRef = useRef<Record<BoardKey, number>>({ moodboard: 0, styleboard: 0 });
+  const lastLoadedItemsRef = useRef<SBItem[] | null>(null);
+  const boardLoadRevisionRef = useRef(0);
   const [savingBoard, setSavingBoard] = useState(false);
 
   // единичный пуш в историю на старте перетаскивания
   const resizingRef = useRef(false);
-  function onEdgeDragStart() {
-    if (!resizingRef.current) {
-      // один снимок в undo перед серией live-апдейтов
-      historyRef.current.push(items.map(i=>({...i})));
-      resizingRef.current = true;
-    }
-  }
   function onEdgeDragEnd() {
     resizingRef.current = false;
   }
@@ -1801,12 +1733,22 @@ function AppInner() {
   // live-сдвиг линии; возвращает реально применённый delta (0, если упёрлись)
   function onEdgeDrag(id: string, edge: Dir, delta: number): number {
     if (!delta) return 0;
-    const { next, applied } = computeEdgeShift(itemsRef.current, id, edge, delta, W, H);
-    if (applied) setItems(next);
+    const sharedDividers = boardRef.current === 'moodboard';
+    const { next, applied } = computeEdgeShift(itemsRef.current, id, edge, delta, W, H, sharedDividers, sharedDividers ? 0 : GUTTER);
+    if (applied) {
+      if (!resizingRef.current) pushHistory(itemsRef.current);
+      resizingRef.current = true;
+      editRevisionRef.current++;
+      boardEditRevisionRef.current[boardRef.current]++;
+      itemsRef.current = next;
+      setItems(next);
+    }
     return applied;
   }
 
-  function cloneSnap(arr: SBItem[]) { return arr.map(i => ({ ...i })); }
+  function cloneSnap(arr: SBItem[]): BoardSnapshot {
+    return { items: arr.map(i => ({ ...i })), canvas };
+  }
 
   function pushHistory(snapshot: SBItem[]) {
     historyRef.current.push(cloneSnap(snapshot));
@@ -1816,38 +1758,46 @@ function AppInner() {
   }
 
   function setItemsUndo(updater: (prev:SBItem[]) => SBItem[]) {
-    setItems(prev => {
-      pushHistory(prev);
-      return updater(prev);
-    });
+    editRevisionRef.current++;
+    boardEditRevisionRef.current[boardRef.current]++;
+    const prev = itemsRef.current;
+    const next = updater(prev);
+    if (next === prev) return;
+    pushHistory(prev);
+    itemsRef.current = next;
+    setItems(next);
   }
 
   function undoLast() {
-    setItems(prev => {
-      const snap = historyRef.current.pop();
-      if (!snap) return prev;
-      // текущий в будущее (для Redo)
-      redoRef.current.push(cloneSnap(prev));
-      return snap;
-    });
+    const snap = historyRef.current.pop();
+    if (!snap) return;
+    editRevisionRef.current++;
+    boardEditRevisionRef.current[boardRef.current]++;
+    redoRef.current.push(cloneSnap(itemsRef.current));
+    setCanvasByBoard(prev => ({ ...prev, [board]: snap.canvas }));
+    itemsRef.current = snap.items;
+    setItems(snap.items);
   }
 
   function redoLast() {
-    setItems(prev => {
-      const snap = redoRef.current.pop();
-      if (!snap) return prev;
-      // текущий в прошлое (чтобы можно было снова Undo)
-      historyRef.current.push(cloneSnap(prev));
-      return snap;
-    });
+    const snap = redoRef.current.pop();
+    if (!snap) return;
+    editRevisionRef.current++;
+    boardEditRevisionRef.current[boardRef.current]++;
+    historyRef.current.push(cloneSnap(itemsRef.current));
+    setCanvasByBoard(prev => ({ ...prev, [board]: snap.canvas }));
+    itemsRef.current = snap.items;
+    setItems(snap.items);
   }
 
   // canvas size per board
   const [canvasByBoard, setCanvasByBoard] = useState<{[K in BoardKey]: {w:number; h:number}}>(() => ({
-    moodboard:  { w: 3840, h: 2160 },  // чётная кратность 1920×1080
-    styleboard: { w: 12000, h: 12000 },
+    moodboard: loadCanvasSize('moodboard', { w: 3840, h: 2160 }),
+    styleboard: loadCanvasSize('styleboard', { w: 3840, h: 3840 }),
   }));
 
+  const canvasSizesRef = useRef(canvasByBoard);
+  useLayoutEffect(() => { canvasSizesRef.current = canvasByBoard; }, [canvasByBoard]);
   const canvas = canvasByBoard[board];
   const canvasW = canvas.w;
   const canvasH = canvas.h;
@@ -1855,11 +1805,11 @@ function AppInner() {
   // форма ввода привязана к активному табу
   const [formW, setFormW] = useState(canvasW.toString());
   const [formH, setFormH] = useState(canvasH.toString());
-  const [recalculatedW, setRecalculatedW] = useState<number | null>(null);
-  const [recalculatedH, setRecalculatedH] = useState<number | null>(null);
+
 
   // Состояние для тяжелых действий
   const [heavyBusy, setHeavyBusy] = useState(false);
+  const [heavyAction, setHeavyAction] = useState<'collect'|'shuffle'|null>(null);
   const [heavyCooldown, setHeavyCooldown] = useState(false);
 
   async function runHeavy(label: 'collect'|'shuffle', job: () => void) {
@@ -1868,6 +1818,7 @@ function AppInner() {
       return;
     }
     setHeavyBusy(true);
+    setHeavyAction(label);
     // дать React прорендерить прогресс-бар
     await new Promise(requestAnimationFrame);
     await new Promise(res => setTimeout(res, 0));
@@ -1877,15 +1828,15 @@ function AppInner() {
       // небольшая пауза, чтобы «бегущая» полоса не мигала
       await new Promise(res => setTimeout(res, 200));
       setHeavyBusy(false);
+      setHeavyAction(null);
       setHeavyCooldown(true);
       setTimeout(() => setHeavyCooldown(false), 500); // 500ms «анти-дребезг»
     }
   }
-  useEffect(() => {
+  useLayoutEffect(() => {
     setFormW(canvasW.toString());
     setFormH(canvasH.toString());
-    setRecalculatedW(null);
-    setRecalculatedH(null);
+    try { localStorage.setItem('sb:canvas:' + board, JSON.stringify({ version: 2, w: canvasW, h: canvasH })); } catch { /* Keep the size for this session. */ }
   }, [board, canvasW, canvasH]);
 
   const W = Math.floor(canvasW / GRID);
@@ -1899,85 +1850,56 @@ function AppInner() {
   useEffect(() => { WRef.current = W; }, [W]);
   useEffect(() => { HRef.current = H; }, [H]);
 
-  function getCandidateDimsFromForm(): {w:number; h:number} {
-    // Используем пересчитанные значения, если они есть
-    if (recalculatedW !== null && recalculatedH !== null) {
-      return { w: recalculatedW, h: recalculatedH };
-    }
-    
-    if (board==='moodboard') {
-      // Применяем снап к чётной кратности HD
-      const wRaw = parseInt(formW||'0',10) || 0;
-      const hRaw = parseInt(formH||'0',10) || 0;
-      const snapped = snapToEvenHDMultiple(wRaw, hRaw);
-      return { w: snap16(snapped.w), h: snap16(snapped.h) };
-    } else {
-      return {
-        w: sanitizeStyleField(formW),
-        h: sanitizeStyleField(formH),
-      };
-    }
-  }
-  const cand = getCandidateDimsFromForm();
-  // Different limits for different boards
-  const minLimit = board === 'styleboard' ? 1920 : CANVAS_LIMITS.MIN;
-  const outOfRange =
-    cand.w < minLimit || cand.h < minLimit ||
-    cand.w > CANVAS_LIMITS.MAX || cand.h > CANVAS_LIMITS.MAX;
-
-  const smallerThanCurrent = items.length > 0 && ((cand.w < canvasW) || (cand.h < canvasH));
-  const applyDisabled = outOfRange || smallerThanCurrent;
-  const hasRecalculated = recalculatedW !== null && recalculatedH !== null;
-
-  function recalculateDimensions() {
-    if (board==='moodboard') {
-      const wRaw = parseInt(formW||'0',10) || 0;
-      const hRaw = parseInt(formH||'0',10) || 0;
-      const snapped = snapToEvenHDMultiple(wRaw, hRaw);
-      setRecalculatedW(snap16(snapped.w));
-      setRecalculatedH(snap16(snapped.h));
-    } else {
-      setRecalculatedW(sanitizeStyleField(formW));
-      setRecalculatedH(sanitizeStyleField(formH));
-    }
+  function editCanvasDimension(axis: keyof CanvasSize, value: string) {
+    const digits = value.replace(/\D/g, '');
+    const ratio = CANVAS_RATIO[board];
+    const otherAxis = axis === 'w' ? 'h' : 'w';
+    const pixels = Number(digits);
+    const linked = digits && Number.isSafeInteger(pixels)
+      ? String(Math.round(pixels / ratio[axis]) * ratio[otherAxis])
+      : '';
+    setFormW(axis === 'w' ? digits : linked);
+    setFormH(axis === 'h' ? digits : linked);
   }
 
-  function applyCanvasSize(){
-    // Если нет пересчитанных значений, сначала пересчитываем
-    if (!hasRecalculated) {
-      recalculateDimensions();
+  function applyCanvasSize() {
+    const input = { w: Number(formW), h: Number(formH) };
+    const size = proportionalSize(board, Math.round(input.w / CANVAS_RATIO[board].w));
+    if (!validCanvasSize(board, input) || !validCanvasSize(board, size)) {
+      const ratio = CANVAS_RATIO[board];
+      const minSide = board === 'styleboard' ? 1920 : CANVAS_LIMITS.MIN;
+      const min = proportionalSize(board, Math.ceil(minSide / ratio.h));
+      const max = proportionalSize(board, CANVAS_LIMITS.MAX / ratio.w);
+      showToast(`Canvas size must be between ${min.w} × ${min.h} and ${max.w} × ${max.h} px.`, 'err');
       return;
     }
-
-    const { w: newW, h: newH } = getCandidateDimsFromForm();
-    // Different limits for different boards
-    const minLimit = board === 'styleboard' ? 1920 : CANVAS_LIMITS.MIN;
-    if (newW < minLimit || newH < minLimit) return;
-    if (newW > CANVAS_LIMITS.MAX || newH > CANVAS_LIMITS.MAX) return;
-    if (items.length > 0 && (newW < canvasW || newH < canvasH)) return; // защита только при наличии материалов
-
-    // 1) применяем размеры пер-борда
-    setCanvasByBoard(prev => ({ ...prev, [board]: { w: newW, h: newH }}));
-
-    // 2) обновляем поля формы с применёнными значениями
-    setFormW(String(newW));
-    setFormH(String(newH));
-
-    // 3) сбрасываем пересчитанные значения
-    setRecalculatedW(null);
-    setRecalculatedH(null);
-
-    // 4) пересчёт позиций под новый W/H (в клетках)
-    const Wn = Math.floor(newW / GRID);
-    const Hn = Math.floor(newH / GRID);
-
-    if (board === 'moodboard') {
-      setItemsUndo(prev => reflowMoodboard(prev, Wn, Hn, moodShuffleIntensity));
-    } else {
-      setItemsUndo(prev => repackLikeAuto(prev, Wn, Hn));
+    setFormW(String(size.w));
+    setFormH(String(size.h));
+    if (size.w === canvasW && size.h === canvasH) return;
+    const cols = Math.floor(size.w / GRID);
+    const rows = Math.floor(size.h / GRID);
+    const current = itemsRef.current;
+    let layout: SBItem[] | null = current;
+    if (board === 'moodboard' && current.length) {
+      layout = reflowMoodboard(current, cols, rows, moodShuffleIntensity);
+    } else if (current.some(it => it.gx + it.gw > cols || it.gy + it.gh > rows)) {
+      layout = repackLikeAuto(current, cols, rows);
     }
-
-    setShouldCenter(true);
+    if (!layout) {
+      showToast('These items need a larger canvas.', 'err');
+      return;
+    }
+    pushHistory(current);
+    if (layout !== current) {
+      editRevisionRef.current++;
+      boardEditRevisionRef.current[board]++;
+      itemsRef.current = layout;
+      setItems(layout);
+    }
+    setCanvasByBoard(prev => ({ ...prev, [board]: size }));
+    if (board === 'moodboard' || !current.length || layout !== current) {
+      setCam({ tx: tx + (canvasW - size.w) * scale / 2, ty: ty + (canvasH - size.h) * scale / 2 });
+    }
     showToast('Canvas updated', 'ok');
   }
 
@@ -1999,6 +1921,13 @@ function AppInner() {
   const isPanningRef = useRef(false);
   const startRef = useRef<{x:number;y:number;tx:number;ty:number}|null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const { visibleTiles, viewport } = useVisibleTiles(items, cam, GRID, containerRef, selectedId);
+  const touchPointersRef = useRef(new Map<number, { x: number; y: number }>());
+  const touchGestureRef = useRef<{ kind: 'pan' | 'pinch'; startX: number; startY: number; startCam: { scale: number; tx: number; ty: number }; startDistance?: number; worldX?: number; worldY?: number } | null>(null);
+
+  function defaultCameraScale() {
+    return window.matchMedia('(max-width: 680px), (pointer: coarse)').matches ? 0.42 : 1;
+  }
 
   // === toast ===
   type ToastKind = 'ok' | 'err';
@@ -2007,7 +1936,98 @@ function AppInner() {
   function showToast(text:string, kind:ToastKind) {
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
     setToast({ text, kind });
-    toastTimer.current = window.setTimeout(() => setToast(null), 1200) as any;
+    toastTimer.current = window.setTimeout(() => setToast(null), kind === 'err' ? 4500 : 3200) as any;
+  }
+
+  useEffect(() => {
+    let active = true;
+    void remoteSetupStatus().then(status => {
+      if (active && !status?.ready && !sessionStorage.getItem('sb:setup-dismissed')) setSetupGuideOpen(true);
+    });
+    return () => { active = false; };
+  }, []);
+
+  function normalizeRemoteItems(rawItems: any[], targetBoard: BoardKey): SBItem[] {
+    return rawItems.map(item => ({ ...item, approved: !!item.approved, board: item.board || targetBoard })) as SBItem[];
+  }
+
+  function acceptRemoteSnapshot(targetBoard: BoardKey, remoteItems: SBItem[], revision: number, appliedItems = remoteItems, hasLocalEdits = false) {
+    boardRevisionRef.current[targetBoard] = revision;
+    boardObservedRevisionRef.current[targetBoard] = revision;
+    boardBaselineRef.current[targetBoard] = remoteItems.map(item => ({ ...item }));
+    boardSyncedEditRevisionRef.current[targetBoard] = boardEditRevisionRef.current[targetBoard];
+    boardRemoteReadyRef.current[targetBoard] = true;
+    setRemoteReadyVersion(version => version + 1);
+    remoteReadyRef.current = true;
+    if (boardRef.current === targetBoard) {
+      lastLoadedItemsRef.current = hasLocalEdits ? null : appliedItems;
+      itemsRef.current = appliedItems;
+      setItems(appliedItems);
+      setItemsBoard(targetBoard);
+    }
+    saveBoard(targetBoard, appliedItems);
+  }
+
+  function loadRemoteConflictVersion() {
+    const conflict = collaborationConflict;
+    if (!conflict || conflict.board !== board || !conflict.items) return;
+    historyRef.current = [];
+    redoRef.current = [];
+    acceptRemoteSnapshot(conflict.board, conflict.items, conflict.revision, fitItemsToCanvas(conflict.items, canvasByBoard[conflict.board]));
+    setCollaborationConflict(null);
+    showToast('Loaded the latest cloud board.', 'ok');
+  }
+
+  async function replaceCloudWithLocalVersion() {
+    const conflict = collaborationConflict;
+    if (!conflict || conflict.board !== board || savingBoard) return;
+    const pass = passRef.current || prompt('Database password:') || '';
+    if (!pass) return;
+    const snapshot = itemsRef.current.map(item => ({ ...item }));
+    const localEditRevision = boardEditRevisionRef.current[board];
+    setSavingBoard(true);
+    passRef.current = pass;
+    sessionStorage.setItem('sb:pass', pass);
+    try {
+      const upgraded = await upgradeIdbUrls(snapshot, board);
+      const result = await remoteSaveNow(board, upgraded, pass, conflict.revision, conflict.items || []);
+      boardRevisionRef.current[board] = result.revision;
+      boardObservedRevisionRef.current[board] = result.revision;
+      boardBaselineRef.current[board] = result.items.map(item => ({ ...item }));
+      boardSyncedEditRevisionRef.current[board] = localEditRevision;
+      if (boardEditRevisionRef.current[board] === localEditRevision) {
+        lastLoadedItemsRef.current = result.items as SBItem[];
+        itemsRef.current = result.items as SBItem[];
+        setItems(result.items as SBItem[]);
+        setCollaborationConflict(null);
+      } else {
+        const latest = mergeBoardItems(snapshot, itemsRef.current, result.items);
+        if (latest.conflicts.length) {
+          setCollaborationConflict({ board, items: result.items as SBItem[], revision: result.revision, message: `New edits overlap the cloud version (${latest.conflicts.join(', ')}).` });
+        } else {
+          lastLoadedItemsRef.current = result.items as SBItem[];
+          itemsRef.current = latest.items as SBItem[];
+          setItems(latest.items as SBItem[]);
+          setCollaborationConflict(null);
+        }
+      }
+      showToast('Your version was saved.', 'ok');
+    } catch (error: any) {
+      if (error?.status === 409) setCollaborationConflict({ board, items: Array.isArray(error.remoteItems) ? normalizeRemoteItems(error.remoteItems, board) : null, revision: error.revision ?? conflict.revision, message: error.message || 'The cloud board changed again.' });
+      showToast(error?.message || 'Could not save your version.', 'err');
+    } finally { setSavingBoard(false); }
+  }
+
+  function exportApprovedDesign() {
+    if (board !== 'styleboard') return;
+    const markdown = approvedStyleboardMarkdown(board, items);
+    const url = URL.createObjectURL(new Blob([markdown], { type: 'text/markdown;charset=utf-8' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'design.md';
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showToast('Downloaded design.md', 'ok');
   }
 
   // Стартовая центровка «происхождения» полотна (а не верхний левый угол)
@@ -2023,8 +2043,9 @@ function AppInner() {
     const viewportCx = rect.width / 2;
     const viewportCy = HEADER + (rect.height - HEADER) / 2;
 
-    // Центруем на центре CANVAS (а не на origin (0,0))
-    setCam({ tx: viewportCx - canvasW / 2, ty: viewportCy - canvasH / 2 });
+    // Keep the board origin centered while making one tile readable on phones.
+    const initialScale = defaultCameraScale();
+    setCam({ scale: initialScale, tx: viewportCx - canvasW * initialScale / 2, ty: viewportCy - canvasH * initialScale / 2 });
   }, [board, canvasW, canvasH]);
 
   // Отдельный эффект для центрирования при Reset
@@ -2040,47 +2061,122 @@ function AppInner() {
     const viewportCx = rect.width / 2;
     const viewportCy = HEADER + (rect.height - HEADER) / 2;
 
-    setCam({ tx: viewportCx - canvasW / 2, ty: viewportCy - canvasH / 2 });
+    const resetScale = defaultCameraScale();
+    setCam({ scale: resetScale, tx: viewportCx - canvasW * resetScale / 2, ty: viewportCy - canvasH * resetScale / 2 });
     setShouldCenter(false);
   }, [shouldCenter, canvasW, canvasH]);
 
   useEffect(() => {
-    if (!remoteReadyRef.current) {
-      setItems(loadBoard(board));
-    }
-  }, [board]);
-  useEffect(() => {
-    saveBoard(board, items);
-    if (remoteReadyRef.current && passRef.current) {
-      remoteSave(board as any, items as any[], passRef.current);
-    }
-  }, [board, items]);
+    const requestedBoard = board;
+    const loadRevision = ++boardLoadRevisionRef.current;
+    const editRevision = editRevisionRef.current;
+    const boardEditRevision = boardEditRevisionRef.current[requestedBoard];
+    let active = true;
+    boardRef.current = requestedBoard;
+    boardRemoteReadyRef.current[requestedBoard] = false;
+    const localItems = fitItemsToCanvas(loadBoard(requestedBoard), canvasByBoard[requestedBoard]);
+    setItemsBoard(requestedBoard);
+    itemsRef.current = localItems;
+    setItems(localItems);
 
-  // Remote data loading
-  useEffect(() => {
-    (async () => {
-      // пробуем подцепить удалённые данные при старте
-      const data = await remoteLoad('moodboard');
-      if (Array.isArray(data)) {
-        remoteReadyRef.current = true;   // включаем «облако» даже если в БД пока пусто
-        setItems(data as any);           // пустой массив тоже валиден
+    remoteLoad(requestedBoard).then(data => {
+      if (!active || loadRevision !== boardLoadRevisionRef.current || boardRef.current !== requestedBoard) return;
+      if (!data) return;
+      const loadedItems = normalizeRemoteItems(data.items, requestedBoard);
+      const fittedItems = fitItemsToCanvas(loadedItems, canvasSizesRef.current[requestedBoard]);
+      if (editRevisionRef.current !== editRevision) {
+        const localCurrent = itemsRef.current;
+        const merged = mergeBoardItems(localItems, localCurrent, loadedItems);
+        if (merged.conflicts.length) {
+          boardRevisionRef.current[requestedBoard] = data.revision;
+          boardObservedRevisionRef.current[requestedBoard] = data.revision;
+          boardBaselineRef.current[requestedBoard] = loadedItems.map(item => ({ ...item }));
+          boardRemoteReadyRef.current[requestedBoard] = true;
+          remoteReadyRef.current = true;
+          setRemoteReadyVersion(version => version + 1);
+          boardSyncedEditRevisionRef.current[requestedBoard] = boardEditRevision;
+          lastLoadedItemsRef.current = loadedItems;
+          setCollaborationConflict({ board: requestedBoard, items: loadedItems, revision: data.revision, message: `Local and cloud edits overlap (${merged.conflicts.join(', ')}). Your local version is preserved.` });
+          return;
+        }
+        acceptRemoteSnapshot(requestedBoard, loadedItems, data.revision, fitItemsToCanvas(merged.items as SBItem[], canvasSizesRef.current[requestedBoard]), true);
+        boardSyncedEditRevisionRef.current[requestedBoard] = boardEditRevision;
+        return;
       }
-    })();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+      acceptRemoteSnapshot(requestedBoard, loadedItems, data.revision, fittedItems);
+    }).catch(error => {
+      console.warn(`[styleboard] ${requestedBoard} remote load failed; using local board`, error);
+    });
+    return () => { active = false; };
+  }, [board]);
+
+  useEffect(() => {
+    if (!boardRemoteReadyRef.current[board]) return;
+    let active = true;
+    const poll = async () => {
+      const data = await remoteLoad(board);
+      if (!active || !data || boardRef.current !== board || data.revision <= boardObservedRevisionRef.current[board]) return;
+      const remoteItems = normalizeRemoteItems(data.items, board);
+      boardObservedRevisionRef.current[board] = data.revision;
+      if (boardEditRevisionRef.current[board] === boardSyncedEditRevisionRef.current[board]) {
+        acceptRemoteSnapshot(board, remoteItems, data.revision, fitItemsToCanvas(remoteItems, canvasSizesRef.current[board]));
+        setCollaborationConflict(current => current?.board === board ? null : current);
+      } else {
+        setCollaborationConflict({ board, items: remoteItems, revision: data.revision, message: 'A collaborator updated this board. Your local edits are preserved.' });
+      }
+    };
+    const timer = window.setInterval(() => { void poll(); }, 5000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [board, itemsBoard, remoteReadyVersion]);
+
+  useEffect(() => {
+    if (itemsBoard !== board) return;
+    saveBoard(board, items);
+    if (items !== lastLoadedItemsRef.current && remoteReadyRef.current && boardRemoteReadyRef.current[board] && passRef.current && collaborationConflict?.board !== board) {
+      const snapshot = items.map(item => ({ ...item }));
+      const baseItems = boardBaselineRef.current[board].map(item => ({ ...item }));
+      const baseRevision = boardRevisionRef.current[board];
+      const editRevision = boardEditRevisionRef.current[board];
+      remoteSave(board, snapshot, passRef.current, baseRevision, baseItems).then(result => {
+        boardRevisionRef.current[board] = result.revision;
+        boardObservedRevisionRef.current[board] = result.revision;
+        boardBaselineRef.current[board] = result.items.map(item => ({ ...item }));
+        boardSyncedEditRevisionRef.current[board] = editRevision;
+        if (boardRef.current === board) {
+          const currentItems = itemsRef.current;
+          if (boardEditRevisionRef.current[board] === editRevision) {
+            lastLoadedItemsRef.current = result.items;
+            itemsRef.current = result.items as SBItem[];
+            setItems(result.items as SBItem[]);
+            setCollaborationConflict(current => current?.board === board ? null : current);
+          } else {
+            const rebased = mergeBoardItems(snapshot, currentItems, result.items);
+            if (rebased.conflicts.length) {
+              setCollaborationConflict({ board, items: result.items as SBItem[], revision: result.revision, message: `Your latest edits overlap changes saved by a collaborator (${rebased.conflicts.join(', ')}).` });
+              lastLoadedItemsRef.current = result.items as SBItem[];
+              return;
+            }
+            lastLoadedItemsRef.current = result.items as SBItem[];
+            itemsRef.current = rebased.items as SBItem[];
+            setItems(rebased.items as SBItem[]);
+          }
+        }
+      }).catch(error => {
+        console.warn(`[styleboard] ${board} remote save failed`, error);
+        if (boardRef.current === board) {
+          if (error?.status === 409) {
+              setCollaborationConflict({ board, items: Array.isArray(error.remoteItems) ? normalizeRemoteItems(error.remoteItems, board) : null, revision: error.revision ?? boardRevisionRef.current[board], message: error.message || 'A collaborator changed this board. Your local edits were kept.' });
+            showToast('Board changed elsewhere. Review the conflict banner.', 'err');
+          } else showToast('Cloud save failed. Use Save to retry.', 'err');
+        }
+      });
+    }
+  }, [board, items, itemsBoard, collaborationConflict]);
 
   // Чистим undo/redo при смене борда
   useEffect(() => {
     historyRef.current = [];
     redoRef.current = [];
-  }, [board]);
-
-  // при смене борда — тоже пробуем удалённо
-  useEffect(() => {
-    (async () => {
-      const data = await remoteLoad(board as any);
-      if (Array.isArray(data)) setItems(data as any);
-    })();
   }, [board]);
 
   // URL-флаг для очистки всего
@@ -2089,6 +2185,15 @@ function AppInner() {
     const shouldClear = params.get('sb') === 'clear' || params.get('sbclear') === '1';
 
     if (!shouldClear) return;
+
+    params.delete('sb');
+    params.delete('sbclear');
+    const qs = params.toString();
+    window.history.replaceState({}, '', window.location.pathname + (qs ? `?${qs}` : '') + window.location.hash);
+    if (!confirm('Clear both local boards and remove their cached media?')) return;
+    editRevisionRef.current++;
+    boardRemoteReadyRef.current.moodboard = false;
+    boardRemoteReadyRef.current.styleboard = false;
 
     // 1) localStorage
     Object.keys(localStorage).forEach(k => {
@@ -2130,11 +2235,6 @@ function AppInner() {
       }
     })();
 
-    // 5) убрать флаг из URL
-    params.delete('sb');
-    params.delete('sbclear');
-    const qs = params.toString();
-    window.history.replaceState({}, '', window.location.pathname + (qs ? `?${qs}` : '') + window.location.hash);
 
     console.info('[styleboard] storage cleared via ?sb=clear');
   }, []);
@@ -2160,7 +2260,8 @@ function AppInner() {
       // не крадём у инпутов
       const tgt = e.target as HTMLElement | null;
       const isForm = !!tgt && (tgt.tagName === 'INPUT' || tgt.tagName === 'TEXTAREA' || tgt.isContentEditable);
-      if (isForm) return;
+      if (isForm || document.querySelector('dialog[open]')) return;
+      if (e.key === 'Escape') setSelectedId(null);
 
       // Redo: Cmd+Shift+Z или Ctrl+Y
       if (meta && ( (e.shiftKey && (e.key === 'z' || e.key === 'Z')) || e.key === 'y' || e.key === 'Y')) {
@@ -2181,16 +2282,17 @@ function AppInner() {
       } else if (meta && (e.key === "-")) {
         e.preventDefault(); zoomAt(1/1.1);
       } else if (meta && (e.key === "0")) {
-        e.preventDefault(); setCam({ scale: 1, tx: 0, ty: 0 }); setShouldCenter(true);
+        e.preventDefault(); setCam({ scale: defaultCameraScale(), tx: 0, ty: 0 }); setShouldCenter(true);
       }
       if ((e.key === "a" || e.key === "A") && items.length) {
-        const id = items[items.length - 1].id;
+        const id = items.find(item => item.id === selectedId)?.id ?? items[items.length - 1].id;
         setItemsUndo(arr => arr.map(i => i.id === id ? { ...i, approved: !i.approved } : i));
       }
       if (e.key === "Delete" || e.key === "Backspace") {
         setItemsUndo(arr => {
-          const next = arr.slice(0, -1);
-          return boardRef.current==='moodboard' ? reflowMoodboard(next, WRef.current, HRef.current, moodShuffleIntensity) : next;
+          const target = arr.find(item => item.id === selectedId) ?? arr[arr.length - 1];
+          const next = arr.filter(item => item !== target);
+          return boardRef.current==='moodboard' ? (reflowMoodboard(next, WRef.current, HRef.current, moodShuffleIntensity) ?? next) : next;
         });
       }
     };
@@ -2198,42 +2300,43 @@ function AppInner() {
     return () => window.removeEventListener("keydown", onKey);
   }, [items, undoLast, redoLast, board]); // ← тоже обновляемся
 
-  // Wheel zoom (Ctrl/Cmd + wheel), cursor-centered
+  // Combine high-frequency trackpad events into a single camera update per frame.
   useEffect(() => {
-      const el = containerRef.current;
-      if (!el) return;
-
-    const onWheel = (e: WheelEvent) => {
-      // Поддержка Ctrl+колесо и Cmd+колесо (для macOS Chrome)
-      if (!(e.ctrlKey || e.metaKey)) return;
-      if (!el.contains(e.target as Node)) return;
-
-      e.preventDefault();
-
-      const rect = el.getBoundingClientRect();
-      const cx = e.clientX - rect.left;
-      const cy = e.clientY - rect.top;
-
-      const wx = (cx - tx) / scale;
-      const wy = (cy - ty) / scale;
-
-      const factor = Math.exp(-e.deltaY * 0.0015); // deltaY>0 — отдаление
-      const nextScale = clamp(Math.round(scale * factor * 100) / 100, 0.05, 3);
-
-      const nextTx = cx - wx * nextScale;
-      const nextTy = cy - wy * nextScale;
-
-      setCam({ scale: nextScale, tx: nextTx, ty: nextTy });
+    const el = containerRef.current;
+    if (!el) return;
+    let frame = 0;
+    let bounds: DOMRect | undefined;
+    let events: { x: number; y: number; delta: number }[] = [];
+    function flush() {
+      frame = 0;
+      const batch = events;
+      events = [];
+      setCameraByBoard(previous => {
+        let { scale, tx, ty } = previous[board];
+        for (const { x, y, delta } of batch) {
+          const next = clamp(scale * Math.exp(-delta * 0.0015), 0.05, 3);
+          tx = x - (x - tx) * (next / scale);
+          ty = y - (y - ty) * (next / scale);
+          scale = next;
+        }
+        return { ...previous, [board]: { scale, tx, ty } };
+      });
+    }
+    const onWheel = (event: WheelEvent) => {
+      if (!(event.ctrlKey || event.metaKey)) return;
+      event.preventDefault();
+      if (!frame || !bounds) bounds = el.getBoundingClientRect();
+      const rect = bounds;
+      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? rect.height : 1;
+      events.push({ x: event.clientX - rect.left, y: event.clientY - rect.top - viewport.top, delta: event.deltaY * unit });
+      if (!frame) frame = requestAnimationFrame(flush);
     };
-
-    el.addEventListener('wheel', onWheel as EventListener, { passive: false });
-
+    el.addEventListener('wheel', onWheel, { passive: false });
     return () => {
-      el.removeEventListener('wheel', onWheel as EventListener);
+      el.removeEventListener('wheel', onWheel);
+      cancelAnimationFrame(frame);
     };
-  // 👇 ключевой момент: реакция на появление/смену DOM-узла
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [containerRef.current, board, scale, tx, ty]);
+  }, [board, viewport.top]);
 
   // Panning with Space (Miro-like)
   useEffect(() => {
@@ -2329,6 +2432,7 @@ function AppInner() {
           board: boardRef.current,
         };
         const laid = reflowMoodboard([...prev, it], curW, curH, moodShuffleIntensity);
+        if (!laid) { showToast('Canvas is full. Increase its size before adding more items.', 'err'); return prev; }
         showToast('Added', 'ok');
         // Для изображений из URL добавляем натуральные размеры асинхронно
         if (kind === 'image') {
@@ -2337,13 +2441,14 @@ function AppInner() {
             .then(blob => assignNatSizeToItem(it, blob))
             .catch(() => { /* игнорируем ошибки */ });
         }
+        selectAddedItem(it.id, laid, !prev.length);
         return laid;
       }
 
       // — styleboard: только snake-packed, без site-спец.логики —
       // gw/gh уже посчитаны (для image/video — через cellsFromPxNoCrop)
       console.time('place');
-      const pos = findPlacementSnakePacked(prev, gw, gh, curW, curH);
+      const pos = placeTile(prev, gw, gh, curW, curH, GUTTER);
       console.timeEnd('place');
       if (!pos) { console.warn('[styleboard] no space'); showToast('Canvas size is limited', 'err'); return prev; }
       const it: SBItem = { id: uid(), url: trimmed, kind, gx: pos.gx, gy: pos.gy, gw, gh, approved: false, board: boardRef.current };
@@ -2352,234 +2457,251 @@ function AppInner() {
         const idx = prev.length + 1;
         console.log(`#${idx} ${kind} ${gw}x${gh} gx=${pos.gx} gy=${pos.gy} px=(${pos.gx*GRID},${pos.gy*GRID})`);
       }
-      return [...prev, it];
+      const next = [...prev, it];
+      selectAddedItem(it.id, next, !prev.length);
+      return next;
     });
   }
 
 
 
+  function switchBoard(nextBoard: BoardKey) {
+    if (nextBoard === board) return;
+    setSelectedId(null);
+    boardRef.current = nextBoard;
+    boardRemoteReadyRef.current[nextBoard] = false;
+    const localItems = fitItemsToCanvas(loadBoard(nextBoard), canvasByBoard[nextBoard]);
+    itemsRef.current = localItems;
+    setItemsBoard(nextBoard);
+    setItems(localItems);
+    historyRef.current = [];
+    redoRef.current = [];
+    setBoard(nextBoard);
+  }
+
+  async function saveBoardToCloud() {
+    if (savingBoard) return;
+    const targetBoard = boardRef.current;
+    if (!boardRemoteReadyRef.current[targetBoard] && !confirm('The cloud board has not been verified. Replace it with the current local board?')) return;
+    const password = prompt('Database password:') || '';
+    if (!password) return;
+    const sourceSnapshot = itemsRef.current.map(item => ({ ...item }));
+    editRevisionRef.current++;
+    setSavingBoard(true);
+    passRef.current = password;
+    sessionStorage.setItem('sb:pass', password);
+    const saveEditRevision = boardEditRevisionRef.current[targetBoard];
+    try {
+      const upgraded = await upgradeIdbUrls(sourceSnapshot, targetBoard);
+      const saved = await flushToCloudNow(targetBoard, upgraded, password);
+      boardRevisionRef.current[targetBoard] = saved.revision;
+      boardObservedRevisionRef.current[targetBoard] = saved.revision;
+      boardBaselineRef.current[targetBoard] = saved.items.map(item => ({ ...item }));
+      boardSyncedEditRevisionRef.current[targetBoard] = saveEditRevision;
+      remoteReadyRef.current = true;
+      boardRemoteReadyRef.current[targetBoard] = true;
+      setRemoteReadyVersion(version => version + 1);
+      if (boardRef.current === targetBoard && itemsBoard === targetBoard) {
+        if (boardEditRevisionRef.current[targetBoard] === saveEditRevision) {
+          lastLoadedItemsRef.current = saved.items as SBItem[];
+          itemsRef.current = saved.items as SBItem[];
+          setItems(saved.items as SBItem[]);
+        } else {
+          const rebased = mergeBoardItems(sourceSnapshot, itemsRef.current, saved.items);
+          if (rebased.conflicts.length) {
+            setCollaborationConflict({ board: targetBoard, items: saved.items as SBItem[], revision: saved.revision, message: `Your new edits overlap the saved changes (${rebased.conflicts.join(', ')}).` });
+            lastLoadedItemsRef.current = saved.items as SBItem[];
+          } else {
+            lastLoadedItemsRef.current = saved.items as SBItem[];
+            itemsRef.current = rebased.items as SBItem[];
+            setItems(rebased.items as SBItem[]);
+          }
+        }
+      }
+      alert('Board synced to the database.');
+    } catch (error: any) {
+      if (error?.status === 409) setCollaborationConflict({ board: targetBoard, items: Array.isArray(error.remoteItems) ? normalizeRemoteItems(error.remoteItems, targetBoard) : null, revision: error.revision ?? boardRevisionRef.current[targetBoard], message: error.message || 'A collaborator changed this board. Your local edits were preserved.' });
+      alert('Database sync failed: ' + (error?.message || error));
+    } finally { setSavingBoard(false); }
+  }
+
+  const deleteTile = useTileHandler((id: string) => setItemsUndo(arr => {
+    const next = arr.filter(item => item.id !== id);
+    return board === 'moodboard' ? reflowMoodboard(next, W, H, moodShuffleIntensity) ?? next : next;
+  }));
+  const approveTile = useTileHandler((id: string) => setItemsUndo(arr =>
+    arr.map(item => item.id === id ? { ...item, approved: !item.approved } : item)
+  ));
+  const dragTile = useTileHandler(onEdgeDrag);
+  const finishTileDrag = useTileHandler(onEdgeDragEnd);
+
   return (
-    <div className="sb-app h-screen w-screen bg-black text-neutral-200 select-none">
-      {/* Top bar */}
-      <div className="sb-toolbar fixed top-3 left-1/2 z-50 flex -translate-x-1/2 items-center gap-3 rounded-full border px-2 py-2">
+    <div className="sb-app h-screen w-screen bg-black text-neutral-200 select-none" data-theme="dark">
+      {/* Glisse toolbar groups stay independently accessible and scroll horizontally on phones. */}
+      <Glass variant="clear" className="sb-toolbar-material sb-toolbar-position">
+      <Toolbar
+        className="sb-toolbar"
+        aria-label="Workspace controls"
+        items={[
+          <SegmentedControl
+            className="sb-tabs"
+            aria-label="Boards"
+            items={[{ value: 'moodboard', label: 'Moodboard' }, { value: 'styleboard', label: 'Styleboard' }]}
+            value={board}
+            onValueChange={value => switchBoard(value as BoardKey)}
+            size="lg"
+          />,
+          <div className="sb-canvas-size" role="group" aria-label="Canvas size">
+            <label><span>Width</span><Input value={formW} aria-label="Canvas width" onValueChange={value => editCanvasDimension('w', value)} trailing="px" inputMode="numeric" className="sb-canvas-size-input" />
+            </label>
+            <label><span>Height</span><Input value={formH} aria-label="Canvas height" onValueChange={value => editCanvasDimension('h', value)} trailing="px" inputMode="numeric" className="sb-canvas-size-input" />
+            </label>
+          </div>,
+          <Button size="sm" className="sb-recalc-button" tint="#f4cb65" aria-label="Recalc canvas size" onClick={applyCanvasSize}>Recalc</Button>,
+          <Glass className="sb-zoom-control" role="group" aria-label="Canvas zoom">
+            <button type="button" aria-label="Zoom out" onClick={() => zoomAt(1 / 1.1)}><StyleboardIcon name="zoomOut" /></button>
+            <output aria-label="Zoom level">{Math.round(scale * 100)}%</output>
+            <button type="button" aria-label="Zoom in" onClick={() => zoomAt(1.1)}><StyleboardIcon name="zoomIn" /></button>
+          </Glass>,
+          [{ label: 'Board storage', icon: <StyleboardIcon name="settings" />, onSelect: () => setSetupGuideOpen(true) }],
+        ]}
+      />
 
-        {/* Tabs */}
-        <div className="sb-tabs flex rounded-full overflow-hidden border border-neutral-800" role="tablist" aria-label="Boards">
-          {BOARD_KEYS.map((k) => (
-            <button
-              key={k}
-              onClick={() => setBoard(k)}
-              role="tab" aria-selected={board===k}
-              className={`sb-tab rounded-full px-3 py-1.5 text-sm capitalize ${board===k?"is-active":""}`}
-            >{k}</button>
-          ))}
-        </div>
+      </Glass>
 
-        {/* Canvas size controls occupy the settings slot at the top right. */}
-        <div className="sb-canvas-size ml-auto flex items-center gap-2">
-          <label className="sb-muted text-xs text-neutral-400">W</label>
-          <input
-            value={formW}
-            aria-label="Canvas width"
-            onChange={(e)=>setFormW(e.target.value.replace(/[^\d]/g,""))}
-            onBlur={()=>{
-              if (board==='moodboard') {
-                const { w, h } = sanitizeMoodFromWidth(formW);
-                setFormW(String(w)); setFormH(String(h));
-              } else {
-                setFormW(String(sanitizeStyleField(formW)));
-              }
-              // Сбрасываем пересчитанные значения при изменении полей
-              setRecalculatedW(null);
-              setRecalculatedH(null);
-            }}
-            className={`sb-input w-24 px-2 py-1.5 text-sm rounded bg-neutral-900 border outline-none focus:border-neutral-600 ${outOfRange ? "sb-input-invalid" : ""}`}
-            placeholder="px"
-            inputMode="numeric"
-          />
-          <label className="sb-muted text-xs text-neutral-400">H</label>
-          <input
-            value={formH}
-            aria-label="Canvas height"
-            onChange={(e)=>setFormH(e.target.value.replace(/[^\d]/g,""))}
-            onBlur={()=>{
-              if (board==='moodboard') {
-                const { w, h } = sanitizeMoodFromHeight(formH);
-                setFormW(String(w)); setFormH(String(h));
-              } else {
-                setFormH(String(sanitizeStyleField(formH)));
-              }
-              // Сбрасываем пересчитанные значения при изменении полей
-              setRecalculatedW(null);
-              setRecalculatedH(null);
-            }}
-            className={`sb-input w-24 px-2 py-1.5 text-sm rounded bg-neutral-900 border outline-none focus:border-neutral-600 ${outOfRange ? "sb-input-invalid" : ""}`}
-            placeholder="px"
-            inputMode="numeric"
-          />
-          <button 
-            onClick={applyCanvasSize} 
-            disabled={applyDisabled}
-            className={`sb-btn ${applyDisabled ? 'sb-btn-disabled' : hasRecalculated ? 'sb-btn-primary' : 'sb-btn-secondary'} px-3 h-8 rounded-md border text-xs ${
-              applyDisabled
-                ? "opacity-50 cursor-not-allowed border-neutral-800 bg-neutral-900 text-neutral-500"
-                : hasRecalculated
-                  ? "border-emerald-700 hover:bg-emerald-900/20 text-emerald-300"
-                  : "border-neutral-800 hover:bg-neutral-900 hover:border-red-700 hover:bg-red-900/20 hover:text-red-300"
-            }`}
-            title={
-              applyDisabled 
-                ? (smallerThanCurrent ? "Canvas cannot be smaller while items remain" : "Canvas size is out of range")
-                : hasRecalculated
-                  ? "Apply the new canvas size"
-                  : "Recalculate canvas values"
-            }
-          >
-            {hasRecalculated ? <Check size={14} aria-hidden="true" /> : <Ruler size={14} aria-hidden="true" />}
-            {hasRecalculated ? "Apply" : "Recalc"}
-          </button>
-          <div className="sb-toolbar-separator" aria-hidden="true" />
-          <div className="sb-toolbar-zoom" role="group" aria-label="Canvas zoom">
-            <button aria-label="Zoom out" title="Zoom out" onClick={() => zoomAt(1/1.1)} className="sb-btn sb-btn-ghost sb-toolbar-zoom-button"><ZoomOut size={15} aria-hidden="true" /></button>
-            <span className="sb-toolbar-zoom-value">{Math.round(scale*100)}%</span>
-            <button aria-label="Zoom in" title="Zoom in" onClick={() => zoomAt(1.1)} className="sb-btn sb-btn-ghost sb-toolbar-zoom-button"><ZoomIn size={15} aria-hidden="true" /></button>
-          </div>
-        </div>
-
-      </div>
-
-      {/* Floating tool dock keeps creation and canvas actions together. */}
-      <div className="sb-tool-dock fixed bottom-4 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2 rounded-xl border px-2 py-2" role="toolbar" aria-label="Board tools">
-        <div className="sb-dock-group" role="group" aria-label="Add media">
-          <div className="sb-add-menu" ref={mediaMenuRef}>
-            <button type="button" className="sb-btn sb-btn-primary sb-dock-add" aria-haspopup="menu" aria-expanded={mediaMenuOpen} onClick={() => setMediaMenuOpen(open => !open)}>
-              <Plus size={16} aria-hidden="true" />
-              <span>Add media</span>
-              <ChevronDown size={14} aria-hidden="true" />
-            </button>
-            {mediaMenuOpen && (
-              <div className="sb-media-menu" role="menu" aria-label="Add media options">
-                <label className="sb-media-menu-item" role="menuitem">
-                  <ImagePlus size={16} aria-hidden="true" />
-                  <span>Upload image or video</span>
-                  <input type="file" accept="image/*,video/mp4,video/webm,video/ogg,video/quicktime" className="sr-only" onChange={async e => { const file = e.currentTarget.files?.[0]; if (file) await addImageBlob(file); e.currentTarget.value = ''; setMediaMenuOpen(false); }} />
-                </label>
-                <button type="button" role="menuitem" className="sb-media-menu-item" onClick={async () => { setMediaMenuOpen(false); await pasteImageFromClipboard(); }}>
-                  <ClipboardPaste size={16} aria-hidden="true" />
-                  <span>Paste image from clipboard</span>
-                </button>
-              </div>
-            )}
-          </div>
-          <button aria-label="Paste link from clipboard" title="Paste link" onClick={pasteLinkFromClipboard} className="sb-btn sb-btn-ghost sb-dock-icon"><Link2 size={16} aria-hidden="true" /></button>
-        </div>
-
-        <div className="sb-dock-separator" aria-hidden="true" />
-
-        <div className="sb-dock-group" role="group" aria-label="Arrange board">
-          {board === 'styleboard' ? (
-            <button aria-label="Collect items" title="Collect items" onClick={() => runHeavy('collect', collectFill)} disabled={heavyBusy || heavyCooldown} className="sb-btn sb-btn-secondary sb-dock-action">
-              <Combine size={16} aria-hidden="true" /><span>{heavyBusy ? 'Collecting…' : 'Collect'}</span>
-            </button>
-          ) : (
-            <button aria-label="Shuffle layout" title="Shuffle layout" onClick={() => runHeavy('shuffle', () => setItemsUndo(prev => shuffleMoodboard(prev, WRef.current, HRef.current, moodShuffleIntensity)))} disabled={heavyBusy || heavyCooldown} className="sb-btn sb-btn-secondary sb-dock-action">
-              <Shuffle size={16} aria-hidden="true" /><span>{heavyBusy ? 'Shuffling…' : 'Shuffle'}</span>
-            </button>
-          )}
-          {board === 'moodboard' && (
-            <div className="sb-intensity-group" role="group" aria-label="Moodboard shuffle intensity" title="Higher values add more size variety and loosen the match to each item's original aspect ratio">
-              <button type="button" className="sb-btn sb-btn-ghost sb-intensity-step" aria-label="Decrease shuffle intensity by 10" title="Decrease intensity by 10" disabled={moodShuffleIntensity <= 0} onClick={() => { setIntensityDraft(null); setMoodShuffleIntensity(value => Math.max(0, value - 10)); }}><Minus size={14} aria-hidden="true" /></button>
-              <input
-                className="sb-intensity-input"
-                type="number"
-                min={0}
-                max={100}
-                step={1}
-                aria-label="Shuffle intensity from 0 to 100"
-                value={intensityDraft ?? String(moodShuffleIntensity)}
-                onChange={e => setIntensityDraft(e.target.value)}
-                onBlur={e => { if (intensityDraft !== null) commitIntensityDraft(e.currentTarget.value); }}
-                onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); commitIntensityDraft(e.currentTarget.value); e.currentTarget.blur(); } }}
-              />
-              <button type="button" className="sb-btn sb-btn-ghost sb-intensity-step" aria-label="Increase shuffle intensity by 10" title="Increase intensity by 10" disabled={moodShuffleIntensity >= 100} onClick={() => { setIntensityDraft(null); setMoodShuffleIntensity(value => Math.min(100, value + 10)); }}><Plus size={14} aria-hidden="true" /></button>
+      <Glass variant="clear" className="sb-toolbar-material sb-dock-position">
+      <Toolbar
+        className="sb-tool-dock"
+        aria-label="Board tools"
+        items={[
+          <div className="sb-add-media-slot">
+            <Button className="sb-add-media-button" {...{ popovertarget: 'sb-add-media-options' }} onClick={event => {
+              const anchor = event.currentTarget.getBoundingClientRect();
+              const popover = mediaPopoverRef.current;
+              popover?.style.setProperty('--sb-menu-left', `${anchor.left}px`);
+              popover?.style.setProperty('--sb-menu-bottom', `${window.innerHeight - anchor.top + 8}px`);
+              popover?.style.setProperty('--sb-menu-trigger-width', `${anchor.width}px`);
+            }}>
+              <span className="sb-menu-add-label"><span>Add media</span><StyleboardIcon name="chevronDown" /></span>
+            </Button>
+            <div ref={mediaPopoverRef} id="sb-add-media-options" {...{ popover: 'auto' }} className="sb-media-popover" role="group" aria-label="Add media options">
+              <Glass variant="regular" className="sb-media-popover-surface">
+                <button type="button" onClick={() => { mediaPopoverRef.current?.hidePopover(); mediaFileInputRef.current?.click(); }}><StyleboardIcon name="image" /> Upload image or video</button>
+                <button type="button" onClick={() => { mediaPopoverRef.current?.hidePopover(); void pasteImageFromClipboard(); }}><StyleboardIcon name="clipboard" /> Paste image from clipboard</button>
+              </Glass>
             </div>
-          )}
-        </div>
+            <input ref={mediaFileInputRef} type="file" accept="image/*,video/mp4,video/webm,video/ogg,video/quicktime" hidden onChange={async event => { const input = event.currentTarget; const file = input.files?.[0]; input.value = ''; if (file) await addImageBlob(file); }} />
+          </div>,
+          [{ label: 'Paste link from clipboard', icon: <StyleboardIcon name="link" />, onSelect: pasteLinkFromClipboard }],
+          board === 'styleboard'
+            ? [{ label: heavyBusy ? 'Collecting…' : 'Collect', icon: <StyleboardIcon name="combine" />, disabled: heavyBusy || heavyCooldown, onSelect: () => runHeavy('collect', collectFill) }]
+            : [{ label: heavyBusy ? 'Shuffling…' : 'Shuffle', icon: <span className="sb-shuffle-button-label"><StyleboardIcon name="shuffle" />{heavyBusy ? 'Shuffling…' : 'Shuffle'}</span>, disabled: heavyBusy || heavyCooldown, onSelect: () => runHeavy('shuffle', () => setItemsUndo(prev => {
+                const shuffled = shuffleMoodboard(prev, WRef.current, HRef.current, moodShuffleIntensity);
+                if (!shuffled) { showToast('Could not create a valid layout; the previous board was kept.', 'err'); return prev; }
+                return shuffled;
+              })) }],
+          board === 'moodboard' && <Glass className="sb-intensity-control" role="group" aria-label="Shuffle intensity">
+            <button type="button" aria-label="Decrease shuffle intensity by 10" disabled={moodShuffleIntensity === 0} onClick={() => { setIntensityDraft(null); setMoodShuffleIntensity(value => Math.max(0, value - 10)); }}><StyleboardIcon name="minus" /></button>
+            <input type="text" inputMode="numeric" aria-label="Shuffle intensity value" value={intensityDraft ?? String(moodShuffleIntensity)} onChange={event => setIntensityDraft(event.currentTarget.value)} onBlur={event => { if (intensityDraft !== null) commitIntensityDraft(event.currentTarget.value); }} onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); event.currentTarget.blur(); } }} />
+            <button type="button" aria-label="Increase shuffle intensity by 10" disabled={moodShuffleIntensity === 100} onClick={() => { setIntensityDraft(null); setMoodShuffleIntensity(value => Math.min(100, value + 10)); }}><StyleboardIcon name="plus" /></button>
+          </Glass>,
+          <Button size="sm" className="sb-reset-button" onClick={() => { setCam({ scale: defaultCameraScale(), tx: 0, ty: 0 }); setShouldCenter(true); }}>Reset view</Button>,
+          ...(board === 'styleboard' ? [[{ label: 'Export approved Styleboard references', icon: <StyleboardIcon name="download" />, disabled: !items.some(item => item.approved && /^https?:\/\//i.test(item.url)), onSelect: exportApprovedDesign }]] : []),
+          <Button className="sb-glisse-save" aria-label={savingBoard ? 'Saving board to database' : 'Save board to database'} title={savingBoard ? 'Saving board' : 'Save board to database'} disabled={savingBoard} aria-busy={savingBoard} onClick={saveBoardToCloud} tint="#30d158" loading={savingBoard}>Save</Button>,
+        ]}
+      />
 
-        <div className="sb-dock-separator" aria-hidden="true" />
-
-        <div className="sb-dock-group" role="group" aria-label="View actions">
-          <button aria-label="Reset view" title="Reset view" onClick={() => { setCam({ scale: 1, tx: 0, ty: 0 }); setShouldCenter(true); }} className="sb-btn sb-btn-ghost sb-dock-icon sb-reset-button"><RotateCcw size={16} aria-hidden="true" /></button>
-        </div>
-
-        <div className="sb-dock-separator" aria-hidden="true" />
-
-        <button
-          aria-label={savingBoard ? "Saving board to database" : "Save board to database"}
-          title={savingBoard ? "Saving board" : "Save board to database"}
-          disabled={savingBoard}
-          aria-busy={savingBoard}
-          onClick={async () => {
-            if (savingBoard) return;
-            const p = prompt('Database password:') || '';
-            if (!p) return;
-            setSavingBoard(true);
-            passRef.current = p;
-            sessionStorage.setItem('sb:pass', p);
-            remoteReadyRef.current = true;
-            try {
-              const upgraded = await upgradeIdbUrls(itemsRef.current);
-              if (upgraded !== itemsRef.current) { setItems(upgraded); itemsRef.current = upgraded; }
-              await flushToCloudNow(p);
-              alert('Board synced to the database.');
-            } catch (e:any) {
-              alert('Database sync failed: ' + (e?.message || e));
-            } finally {
-              setSavingBoard(false);
-            }
-          }}
-          className="sb-btn sb-dock-action sb-save-button"
-        >{savingBoard ? <LoaderCircle size={16} className="animate-spin" aria-hidden="true" /> : <Save size={16} aria-hidden="true" />}<span>{savingBoard ? 'Saving…' : 'Save'}</span></button>
-      </div>
-
-      {/* Progress bar under topbar */}
-      {heavyBusy && (
-        <div className="fixed top-[64px] left-0 right-0 z-40 h-2">
-          <div className="h-full sb-progress" />
-        </div>
-      )}
+      </Glass>
 
       {/* Canvas */}
-      <div ref={containerRef} className="absolute inset-0 pt-[68px] overflow-hidden touch-none">
-        <div
-              className="sb-canvas relative overflow-hidden will-change-transform bg-neutral-950"
+      <div
+        ref={containerRef}
+        className="sb-canvas-viewport absolute inset-0 pt-[68px] overflow-hidden touch-none"
+        onPointerDown={event => {
+          if (!(event.target as Element).closest('.sb-tile') && !spaceHeld && !ctrlHeld) setSelectedId(null);
+          if (event.pointerType !== 'touch') return;
+          const target = event.target as HTMLElement;
+          if (target.closest('button, a, input, textarea, select, [role="menu"]')) return;
+          event.preventDefault();
+          const rect = event.currentTarget.getBoundingClientRect();
+          const point = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+          touchPointersRef.current.set(event.pointerId, point);
+          event.currentTarget.setPointerCapture(event.pointerId);
+          if (touchPointersRef.current.size === 1) {
+            touchGestureRef.current = { kind: 'pan', startX: point.x, startY: point.y, startCam: { scale, tx, ty } };
+          } else if (touchPointersRef.current.size === 2) {
+            const points = [...touchPointersRef.current.values()];
+            const midX = (points[0].x + points[1].x) / 2;
+            const midY = (points[0].y + points[1].y) / 2;
+            const distance = Math.hypot(points[0].x - points[1].x, points[0].y - points[1].y);
+            touchGestureRef.current = {
+              kind: 'pinch', startX: midX, startY: midY,
+              startCam: { scale, tx, ty }, startDistance: Math.max(distance, 1),
+              worldX: (midX - tx) / scale, worldY: (midY - ty) / scale
+            };
+          }
+        }}
+        onPointerMove={event => {
+          if (event.pointerType !== 'touch' || !touchPointersRef.current.has(event.pointerId)) return;
+          event.preventDefault();
+          const rect = event.currentTarget.getBoundingClientRect();
+          touchPointersRef.current.set(event.pointerId, { x: event.clientX - rect.left, y: event.clientY - rect.top });
+          const gesture = touchGestureRef.current;
+          if (!gesture) return;
+          const points = [...touchPointersRef.current.values()];
+          if (points.length >= 2 && gesture.kind === 'pinch') {
+            const midX = (points[0].x + points[1].x) / 2;
+            const midY = (points[0].y + points[1].y) / 2;
+            const distance = Math.hypot(points[0].x - points[1].x, points[0].y - points[1].y);
+            const nextScale = clamp(gesture.startCam.scale * distance / (gesture.startDistance || 1), 0.05, 3);
+            setCam({ scale: nextScale, tx: midX - (gesture.worldX || 0) * nextScale, ty: midY - (gesture.worldY || 0) * nextScale });
+          } else if (points.length === 1 && gesture.kind === 'pan') {
+            setCam({ tx: gesture.startCam.tx + points[0].x - gesture.startX, ty: gesture.startCam.ty + points[0].y - gesture.startY });
+          }
+        }}
+        onPointerUp={event => {
+          if (!touchPointersRef.current.has(event.pointerId)) return;
+          touchPointersRef.current.delete(event.pointerId);
+          const remaining = [...touchPointersRef.current.values()];
+          if (remaining.length === 1) {
+            const point = remaining[0];
+            const current = cameraByBoard[board];
+            touchGestureRef.current = { kind: 'pan', startX: point.x, startY: point.y, startCam: { ...current } };
+          } else touchGestureRef.current = null;
+        }}
+        onPointerCancel={event => { touchPointersRef.current.delete(event.pointerId); touchGestureRef.current = null; }}
+      >
+        <div className="sb-canvas-window" data-glisse-backdrop={canvasW <= 3840 && canvasH <= 3840 ? '' : undefined}
           style={{
-            width: canvasW,
-            height: canvasH,
-            transform: `translate(${tx}px, ${ty}px) scale(${scale})`,
-            transformOrigin: "0 0",
-            isolation: 'isolate' // isolate stacking context for reliable z-index
-          }}
-        >
-          {items.map((it) => (
+            clipPath: `inset(${Math.max(0, ty + viewport.top)}px ${Math.max(0, viewport.width - tx - canvasW * scale)}px ${Math.max(0, viewport.height - viewport.top - ty - canvasH * scale)}px ${Math.max(0, tx)}px)`,
+            backgroundImage: GRID * scale < 4 ? 'none' : undefined,
+            backgroundSize: `${GRID * scale}px ${GRID * scale}px`,
+            backgroundPosition: `${tx}px ${ty + viewport.top}px`,
+            '--grid-dot': `${scale}px`,
+          } as React.CSSProperties}>
+        <div className="sb-canvas" style={{
+          transform: `translate(${tx}px, ${ty + viewport.top}px) scale(${scale})`,
+          transformOrigin: '0 0',
+          '--tile-px': `${1 / scale}px`, '--tile-inverse-scale': 1 / scale,
+        } as React.CSSProperties}>
+          {visibleTiles.map((it) => (
             <Tile 
               key={it.id} 
               item={it} 
-              scale={scale} 
+
               spaceHeld={spaceHeld} 
               ctrlHeld={ctrlHeld} 
               isMoodboard={board==='moodboard'}
-            onDelete={(id)=>setItemsUndo(arr=>{ 
-              const next = arr.filter(i=>i.id!==id); 
-              return boardRef.current==='moodboard' ? reflowMoodboard(next, WRef.current, HRef.current, moodShuffleIntensity) : next; 
-            })}
-              onApprove={(id)=>setItemsUndo(arr=>arr.map(i=>i.id===id?{...i, approved: !i.approved}:i))} 
-              // ↓↓↓ НОВОЕ
-              onEdgeDragStart={onEdgeDragStart}
-              onEdgeDrag={onEdgeDrag}
-              onEdgeDragEnd={onEdgeDragEnd}
+              onDelete={deleteTile}
+              onApprove={approveTile}
+              selected={selectedId === it.id}
+              onSelect={setSelectedId}
+              onEdgeDrag={dragTile}
+              onEdgeDragEnd={finishTileDrag}
             />
           ))}
+        </div>
+
         </div>
 
         {/* Keep empty-state help centered in the visible viewport, independent of board zoom. */}
@@ -2595,22 +2717,41 @@ function AppInner() {
               <span><kbd className="sb-kbd">Ctrl/Cmd + 0</kbd> Reset view</span>
               <span><kbd className="sb-kbd">Space</kbd> or <kbd className="sb-kbd">Ctrl</kbd> + drag to pan</span>
               <span><kbd className="sb-kbd">Ctrl/Cmd + scroll</kbd> Zoom at cursor</span>
-              <span><kbd className="sb-kbd">A</kbd> Approve the last item</span>
-              <span><kbd className="sb-kbd">Delete</kbd> or <kbd className="sb-kbd">Backspace</kbd> Remove the last item</span>
+              <span><kbd className="sb-kbd">A</kbd> Approve the selected or last item</span>
+              <span><kbd className="sb-kbd">Delete</kbd> or <kbd className="sb-kbd">Backspace</kbd> Remove the selected or last item</span>
             </div>
           </div>
         )}
       </div>
 
-      {/* Toast */}
+      {collaborationConflict?.board === board && (
+        <Glass variant="regular" className="sb-conflict-banner" role="alert">
+          <div><strong>Cloud changes need review</strong><p>{collaborationConflict.message}</p></div>
+          <div className="sb-conflict-actions">
+            {collaborationConflict.items && <Button size="sm" onClick={loadRemoteConflictVersion}>Use cloud version</Button>}
+            <Button size="sm" variant="filled" disabled={savingBoard} loading={savingBoard} onClick={replaceCloudWithLocalVersion}>Replace cloud with mine</Button>
+          </div>
+        </Glass>
+      )}
+
+      <BoardStorageDialog open={setupGuideOpen} onClose={() => {
+        sessionStorage.setItem('sb:setup-dismissed', '1');
+        setSetupGuideOpen(false);
+      }} />
+
+      {(heavyBusy || toast) && (
+        <div className="sb-feedback-layer">
+          {heavyBusy && (
+          <Glass variant="regular" className="sb-progress-card" role="status">
+            <span className="sb-progress-label">{heavyAction === 'collect' ? 'Collecting your board' : 'Shuffling your board'}</span>
+            <Progress aria-label={heavyAction === 'collect' ? 'Collecting board' : 'Shuffling board'} />
+          </Glass>
+          )}
       {toast && (
-        <div
-          className={`
-            fixed bottom-4 right-4 z-[100] px-3.5 py-2 text-sm rounded-md border shadow-lg
-            sb-toast ${toast.kind==='ok' ? 'sb-toast-success' : 'sb-toast-error'}
-          `}
-        >
+        <Glass variant="regular" className={`sb-toast ${toast.kind === 'ok' ? 'sb-toast-success' : 'sb-toast-error'}`} role={toast.kind === 'err' ? 'alert' : 'status'} aria-live={toast.kind === 'err' ? 'assertive' : 'polite'} aria-atomic="true">
           {toast.text}
+        </Glass>
+      )}
         </div>
       )}
     </div>
@@ -2618,22 +2759,23 @@ function AppInner() {
 }
 
 
-function Tile({
-  item, onDelete, onApprove, scale, spaceHeld, ctrlHeld, isMoodboard,
-  onEdgeDragStart, onEdgeDrag, onEdgeDragEnd
+const Tile = React.memo(function Tile({
+  item, onDelete, onApprove, spaceHeld, ctrlHeld, isMoodboard,
+  selected, onSelect, onEdgeDrag, onEdgeDragEnd
 }: {
   item: SBItem;
   onDelete: (id:string)=>void;
   onApprove: (id:string)=>void;
-  scale: number;
   spaceHeld: boolean;
   ctrlHeld: boolean;
   isMoodboard: boolean;
-  onEdgeDragStart: ()=>void;
+  selected: boolean;
+  onSelect: (id: string) => void;
   onEdgeDrag: (id:string, edge:Dir, delta:number)=>number; // вернёт применённый delta
   onEdgeDragEnd: ()=>void;
 }) {
   const [loaded, setLoaded] = useState(false);
+  const [hovered, setHovered] = useState(false);
   const [iframeActive, setIframeActive] = useState(false);
   const [resolvedSrc, setResolvedSrc] = useState<string | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -2648,6 +2790,7 @@ function Tile({
       if (item.kind === 'image' && isIdbUrl(item.url)) {
         const blob = await idbGetBlob(idFromIdbUrl(item.url));
         if (!blob) return;
+        if (canceled) return;
         created = URL.createObjectURL(blob);
         if (!canceled) setResolvedSrc(created);
         // Добавляем натуральные размеры для изображений из IndexedDB
@@ -2721,6 +2864,7 @@ function Tile({
 
   // деактивация при клике вне и по Esc
   useEffect(() => {
+    if (!iframeActive) return;
     const offClick = (e: MouseEvent) => {
       if (!rootRef.current?.contains(e.target as Node)) setIframeActive(false);
     };
@@ -2733,7 +2877,7 @@ function Tile({
       window.removeEventListener("mousedown", offClick, true);
       window.removeEventListener("keydown", offEsc);
     };
-  }, []);
+  }, [iframeActive]);
 
   // подтверждение удаления
   async function handleDelete() {
@@ -2758,43 +2902,43 @@ function Tile({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  function startEdgeDrag(edge: Dir, e: React.MouseEvent) {
-    if (!isMoodboard) return;
-    e.preventDefault();
-    e.stopPropagation();
+  const drag = useRef<{ pointer: number; unit: number; x: number; y: number; dx: number; dy: number } | null>(null);
 
-    onEdgeDragStart();
-
-    const startX = e.clientX;
-    const startY = e.clientY;
-    let applied = 0; // уже применённые «клетки»
-
-    const onMove = (ev: MouseEvent) => {
-      const dxCells = Math.round((ev.clientX - startX) / (GRID * scale));
-      const dyCells = Math.round((ev.clientY - startY) / (GRID * scale));
-      let want = 0;
-      if (edge === 'left' || edge === 'right') want = dxCells - applied;
-      else want = dyCells - applied;
-
-      if (!want) return;
-      // попросим применить; получим фактически применённый инкремент
-      const got = onEdgeDrag(item.id, edge, want);
-      if (got) applied += got;
-    };
-
-    const onUp = () => {
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
-      onEdgeDragEnd();
-    };
-
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
+  function resizeHandle(horizontal?: 'left' | 'right', vertical?: 'up' | 'down') {
+    const placement = [horizontal, vertical].filter(Boolean).join(' ');
+    return <div key={placement} className="sb-resize-handle" data-edge={placement}
+      onPointerDown={event => {
+        if (event.button !== 0 || spaceHeld || ctrlHeld || drag.current) return;
+        event.preventDefault();
+        event.stopPropagation();
+        event.currentTarget.setPointerCapture(event.pointerId);
+        drag.current = { unit: rootRef.current!.getBoundingClientRect().width / item.gw, pointer: event.pointerId, x: event.clientX, y: event.clientY, dx: 0, dy: 0 };
+      }}
+      onPointerMove={event => {
+        const d = drag.current;
+        if (!d || d.pointer !== event.pointerId) return;
+        const unit = d.unit;
+        if (horizontal) d.dx += onEdgeDrag(item.id, horizontal, Math.round((event.clientX - d.x) / unit) - d.dx);
+        if (vertical) d.dy += onEdgeDrag(item.id, vertical, Math.round((event.clientY - d.y) / unit) - d.dy);
+      }}
+      onLostPointerCapture={event => {
+        if (drag.current?.pointer !== event.pointerId) return;
+        drag.current = null;
+        onEdgeDragEnd();
+      }}
+    />;
   }
 
   return (
     <div 
       ref={rootRef}
+      onPointerEnter={event => setHovered(event.pointerType !== 'touch')}
+      onPointerLeave={() => setHovered(false)}
+      data-selected={selected}
+      tabIndex={0}
+      aria-label={`${item.kind} tile`}
+      onFocus={() => onSelect(item.id)}
+      onPointerDownCapture={event => { if (event.button === 0 && !spaceHeld && !ctrlHeld) onSelect(item.id); }}
       onDoubleClick={() => { if (item.kind === "site") setIframeActive(v => !v); }}
       style={{ left, top, width, height }}
       className={
@@ -2805,41 +2949,12 @@ function Tile({
             (item.approved ? "ring-4 ring-emerald-500" : ""))
       }
     >
-      {/* HUD: показывать только на hover, фиксированный размер (инверсный scale) */}
-      <div
-        className="pointer-events-none absolute top-2 left-2 right-2 z-10 flex items-center justify-end gap-2 opacity-0 group-hover:opacity-100 transition-opacity"
-        style={{ transform: `scale(${1/scale})`, transformOrigin: 'top right' }}
-      >
-        <div className="sb-tile-hud pointer-events-auto flex items-center gap-1 px-1.5 py-1 rounded-md bg-neutral-950/70 backdrop-blur border border-neutral-800">
-          {/* copy link icon */}
-          <button
-            onClick={() => navigator.clipboard.writeText(item.url)}
-            aria-label="Copy link"
-            title="Copy link"
-            className="sb-icon-btn p-1 rounded hover:bg-neutral-800"
-          >
-            <Copy size={16} aria-hidden="true" />
-          </button>
-          {/* approve toggle (check) — теперь и для moodboard */}
-          <button
-            onClick={() => onApprove(item.id)}
-            aria-label={item.approved ? "Unapprove item" : "Approve item"}
-            title={item.approved ? "Unapprove" : "Approve"}
-            className={`sb-icon-btn sb-icon-approve p-1 rounded hover:bg-neutral-800 ${item.approved ? "is-active" : ""}`}
-          >
-            <Check size={16} aria-hidden="true" />
-          </button>
-          {/* delete (trash) */}
-          <button
-            onClick={handleDelete}
-            aria-label="Delete item"
-            title="Delete"
-            className="sb-icon-btn sb-icon-destructive p-1 rounded hover:bg-neutral-800 text-red-400"
-          >
-            <Trash2 size={16} aria-hidden="true" />
-          </button>
-        </div>
-      </div>
+      {(selected || hovered) && <div className="sb-tile-hud" role="group" aria-label="Media actions"
+        style={{ transform: 'scale(var(--tile-inverse-scale))', transformOrigin: 'top right' }}>
+        <Button className="sb-tile-hud-button" size="md" icon={<StyleboardIcon name="copy" />} aria-label="Copy link" title="Copy link" onClick={() => navigator.clipboard.writeText(item.url)} />
+        <Button className="sb-tile-hud-button" size="md" icon={<StyleboardIcon name="check" />} aria-label={item.approved ? 'Unapprove item' : 'Approve item'} aria-pressed={item.approved} title={item.approved ? 'Unapprove' : 'Approve'} onClick={() => onApprove(item.id)} />
+        <Button className="sb-tile-hud-button" size="md" icon={<StyleboardIcon name="trash" />} tint={item.approved ? '#ff453a' : undefined} aria-label="Delete item" title="Delete" onClick={handleDelete} />
+      </div>}
 
       {!isMoodboard && item.approved && (
         <div className="absolute -left-8 top-4 -rotate-45 bg-emerald-500 text-emerald-950 text-[10px] font-bold px-8 py-1 shadow z-20">APPROVED</div>
@@ -2875,13 +2990,14 @@ function Tile({
                 loading="lazy"
                 className="w-full h-full bg-black"
                 style={{
-                  pointerEvents: (iframeActive && !spaceHeld && !ctrlHeld) ? 'auto' : 'none'
+                  pointerEvents: (iframeActive && !spaceHeld && !ctrlHeld && !matchMedia('(pointer: coarse)').matches) ? 'auto' : 'none'
                 }}
                 onLoad={() => {
                   setLoaded(true);
                   tryAttachScrollHandlers(); // восстановим скролл, если возможно
                 }}
               />
+              <a className="sb-mobile-site-open" href={item.url} target="_blank" rel="noreferrer" onPointerDown={event => event.stopPropagation()} onClick={event => event.stopPropagation()}>Open site ↗</a>
               {/* Подсказка поверх, когда iframe неактивен или заблокирован панорамой/зумом */}
               {(!iframeActive || spaceHeld || ctrlHeld) && (
                 <div className="absolute bottom-1 left-1 pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity">
@@ -2895,47 +3011,22 @@ function Tile({
         </div>
       </div>
 
-      {/* Хэндлы для перетаскивания рёбер (только для Moodboard) */}
-      {isMoodboard && (
-        <>
-          {/* вертикальные */}
-          <div
-            className="absolute inset-y-0 -left-1 w-2 cursor-ew-resize z-20"
-            onMouseDown={(e)=>startEdgeDrag('left', e)}
-          />
-          <div
-            className="absolute inset-y-0 -right-1 w-2 cursor-ew-resize z-20"
-            onMouseDown={(e)=>startEdgeDrag('right', e)}
-          />
-          {/* горизонтальные */}
-          <div
-            className="absolute inset-x-0 -top-1 h-2 cursor-ns-resize z-20"
-            onMouseDown={(e)=>startEdgeDrag('up', e)}
-          />
-          <div
-            className="absolute inset-x-0 -bottom-1 h-2 cursor-ns-resize z-20"
-            onMouseDown={(e)=>startEdgeDrag('down', e)}
-          />
-        </>
-      )}
+      {selected && <>
+        {resizeHandle('left')}{resizeHandle('right')}
+        {resizeHandle(undefined, 'up')}{resizeHandle(undefined, 'down')}
+        {resizeHandle('left', 'up')}{resizeHandle('right', 'up')}
+        {resizeHandle('left', 'down')}{resizeHandle('right', 'down')}
+      </>}
     </div>
   );
-}
+});
 
 function Skeleton() {
   return (
-    <div className="sb-skeleton absolute inset-0 bg-neutral-900 animate-pulse grid place-items-center">
-      <div className="sb-spinner w-24 h-24 rounded-full border-4 border-neutral-800 border-t-neutral-600 animate-spin" />
+    <div className="sb-skeleton absolute inset-0 grid place-items-center">
+      <Spinner size="lg" aria-label="Loading item" />
     </div>
   );
-}
-
-function detectDesktop(): boolean {
-  const ua = navigator.userAgent;
-  const isTouch = matchMedia("(hover: none), (pointer: coarse)").matches || "ontouchstart" in window;
-  const isMobileUA = /Mobi|Android|iPhone|iPad|iPod|IEMobile|BB10|PlayBook|Silk/i.test(ua);
-  const minViewport = Math.min(window.innerWidth, window.innerHeight);
-  return !isTouch && !isMobileUA && minViewport >= 900; // простое, но жёсткое правило
 }
 
 function detectChrome(): boolean {
@@ -2956,33 +3047,11 @@ function showSystemNotification(message: string) {
 }
 
 export default function App() {
-  const [allowed, setAllowed] = useState<boolean>(() => detectDesktop());
-
   useEffect(() => {
-    const onResize = () => setAllowed(detectDesktop());
-    window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
-  }, []);
-
-  // Проверка Chrome и показ системного уведомления
-  useEffect(() => {
-    if (allowed && !detectChrome()) {
+    if (!detectChrome()) {
       showSystemNotification('This app is tested in Chrome. Other browsers may behave differently.');
     }
-  }, [allowed]);
-
-  if (!allowed) {
-    return (
-    <div className="sb-system-screen h-screen w-screen bg-neutral-950 text-neutral-200 grid place-items-center">
-        <div className="sb-system-card px-4 py-3 rounded-lg border border-neutral-800 bg-neutral-900 shadow">
-          <div className="text-lg font-semibold mb-1">Desktop only</div>
-          <div className="text-sm text-neutral-400">
-            This app supports desktop browsers only. Please open it on a computer.
-          </div>
-        </div>
-      </div>
-    );
-  }
+  }, []);
   return <AppInner />;
 }
 

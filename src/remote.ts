@@ -1,5 +1,32 @@
 export type BoardKey = 'moodboard' | 'styleboard';
+export type RemoteBoard = { items: any[]; revision: number };
+export type RemoteSaveResult = { items: any[]; revision: number; merged: boolean; submittedItems?: any[] };
+export type SetupStatus = { d1Configured: boolean; r2Configured: boolean; writePasswordConfigured: boolean; ready: boolean; d1Reachable?: boolean; r2Reachable?: boolean };
 const API = import.meta.env.VITE_API_BASE || '/api';
+import { mergeBoardItems } from './collaboration';
+
+export async function remoteSetupStatus(): Promise<SetupStatus | null> {
+  try {
+    const response = await fetch(`${API}?op=setup-status`);
+    if (!response.ok) return null;
+    const status = await response.json();
+    return {
+      d1Configured: !!status.d1Configured,
+      r2Configured: !!status.r2Configured,
+      writePasswordConfigured: !!status.writePasswordConfigured,
+      ready: !!status.ready,
+    };
+  } catch { return null; }
+}
+
+export async function verifyRemoteSetup(): Promise<Pick<SetupStatus, 'd1Reachable' | 'r2Reachable' | 'writePasswordConfigured'> | null> {
+  try {
+    const response = await fetch(`${API}?op=verify-setup`);
+    if (!response.ok) return null;
+    const result = await response.json();
+    return { d1Reachable: !!result.d1Reachable, r2Reachable: !!result.r2Reachable, writePasswordConfigured: !!result.writePasswordConfigured };
+  } catch { return null; }
+}
 
 export async function uploadBlobToS3(board: BoardKey, id: string, blob: Blob, pass: string) {
   const mime = blob.type || 'application/octet-stream';
@@ -20,36 +47,96 @@ export async function uploadBlobToS3(board: BoardKey, id: string, blob: Blob, pa
   return { publicUrl };
 }
 
-export async function remoteLoad(board: BoardKey) {
+export async function remoteLoad(board: BoardKey): Promise<RemoteBoard | null> {
   try {
     const r = await fetch(`${API}?op=list&board=${board}`);
     if (!r.ok) return null;
     const j = await r.json();
-    return Array.isArray(j.items) ? j.items : null;
+    return Array.isArray(j.items) && Number.isInteger(j.revision)
+      ? { items: j.items, revision: j.revision }
+      : null;
   } catch { return null; }
 }
 
-let saveTimer: number | undefined;
+type PendingSave = { timer: number; resolve: (result: RemoteSaveResult) => void; reject: (error: Error) => void };
+const pendingSaves = new Map<BoardKey, PendingSave>();
+const saveQueues = new Map<BoardKey, Promise<RemoteSaveResult>>();
 
-export async function remoteSave(board: BoardKey, items: any[], pass: string | null) {
-  // если пароля нет — просто не отправляем (чтобы не было 401)
-  if (!pass) {
-    console.warn('[remoteSave] skipped: no password set');
-    return;
-  }
-  if (saveTimer) window.clearTimeout(saveTimer);
-  saveTimer = window.setTimeout(async () => {
-    const res = await fetch(`${API}?op=save`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-pass': pass },
-      // продублируем пароль в body (сервер его тоже понимает)
-      body: JSON.stringify({ board, items, pass })
-    });
-    if (!res.ok) {
-      const t = await res.text().catch(()=>'');
-      console.warn('[remoteSave] failed', res.status, t);
+async function saveSnapshot(board: BoardKey, items: any[], pass: string, baseItems: any[], baseRevision: number, allowMerge: boolean): Promise<RemoteSaveResult> {
+  const res = await fetch(`${API}?op=save`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-pass': pass },
+    body: JSON.stringify({ board, items, pass, baseRevision })
+  });
+  const body = await res.json().catch(() => ({}));
+  if (res.status === 409) {
+    const latest = await remoteLoad(board);
+    const error = new Error(body.error || 'This board changed elsewhere.') as Error & { status?: number; revision?: number; remoteItems?: any[] };
+    error.status = 409;
+    error.revision = latest?.revision ?? body.revision;
+    error.remoteItems = latest?.items;
+    if (allowMerge && latest) {
+      const merged = mergeBoardItems(baseItems, items, latest.items);
+      if (merged.conflicts.length === 0) {
+        const saved = await saveSnapshot(board, merged.items, pass, latest.items, latest.revision, false);
+        return { ...saved, items: merged.items, submittedItems: items, merged: true };
+      }
+      error.message = `Conflicting edits to ${merged.conflicts.join(', ')}. Review the latest board before saving.`;
     }
-  }, 300);
+    throw error;
+  }
+  if (!res.ok) throw new Error(body.error || `${res.status} ${await res.text().catch(() => '')}`);
+  if (!Number.isInteger(body.revision)) throw new Error('Server did not return the new board revision');
+  return { revision: body.revision, items, submittedItems: items, merged: false };
+}
+
+function enqueueSave(board: BoardKey, items: any[], pass: string, baseRevision: number, baseItems: any[]): Promise<RemoteSaveResult> {
+  const initial: RemoteSaveResult = { revision: baseRevision, items: baseItems, submittedItems: baseItems, merged: false };
+  const previousRequest = saveQueues.get(board) ?? Promise.resolve(initial);
+  const request: Promise<RemoteSaveResult> = previousRequest.catch(() => initial).then(async previous => {
+    const revision = Math.max(baseRevision, previous.revision);
+    const baseline = previous.revision >= baseRevision ? previous.items : baseItems;
+    const priorLocalSnapshot = previous.submittedItems || previous.items;
+    const rebased = previous.revision > baseRevision ? mergeBoardItems(priorLocalSnapshot, items, previous.items) : { items, conflicts: [] as string[] };
+    if (rebased.conflicts.length) {
+      const error = new Error(`Conflicting queued edits to ${rebased.conflicts.join(', ')}. Review the latest board before saving.`) as Error & { status?: number; revision?: number; remoteItems?: any[] };
+      error.status = 409;
+      error.revision = revision;
+      error.remoteItems = previous.items;
+      throw error;
+    }
+    return saveSnapshot(board, rebased.items, pass, baseline, revision, true);
+  });
+  saveQueues.set(board, request);
+  return request;
+}
+
+export function remoteSaveNow(board: BoardKey, items: any[], pass: string, baseRevision: number, baseItems: any[]): Promise<RemoteSaveResult> {
+  const pending = pendingSaves.get(board);
+  if (pending) {
+    window.clearTimeout(pending.timer);
+    pending.resolve({ revision: baseRevision, items: baseItems, submittedItems: baseItems, merged: false });
+    pendingSaves.delete(board);
+  }
+  return enqueueSave(board, items, pass, baseRevision, baseItems);
+}
+
+export function remoteSave(board: BoardKey, items: any[], pass: string | null, baseRevision: number, baseItems: any[]): Promise<RemoteSaveResult> {
+  if (!pass) return Promise.reject(new Error('Database password is not set'));
+  const previous = pendingSaves.get(board);
+  if (previous) {
+    window.clearTimeout(previous.timer);
+    previous.resolve({ revision: baseRevision, items: baseItems, submittedItems: baseItems, merged: false });
+  }
+
+  return new Promise<RemoteSaveResult>((resolve, reject) => {
+    const pending: PendingSave = { timer: 0, resolve, reject };
+    pending.timer = window.setTimeout(() => {
+      if (pendingSaves.get(board) === pending) pendingSaves.delete(board);
+      enqueueSave(board, items, pass, baseRevision, baseItems).then(resolve, reject);
+    }, 300);
+    pendingSaves.set(board, pending);
+  });
 }
 
 // helper: обычное чтение как есть (fallback)

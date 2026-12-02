@@ -1,32 +1,43 @@
 {
   "name": "website-styleboard",
   "private": true,
-  "version": "0.1.1",
+  "version": "1.0.0",
   "type": "module",
   "scripts": {
-    "predev": "pkill -f \"netlify.*functions:serve\" || true && pkill -f vite || true",
     "dev": "dotenv -e .env -- concurrently -k \"vite\" \"dotenv -e .env -- netlify functions:serve --port 9999\"",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "node --experimental-strip-types --test tests/*.test.mjs",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.884.0",
     "@aws-sdk/s3-request-presigner": "^3.884.0",
+    "@fontsource-variable/geist": "^5.3.0",
+    "@fontsource-variable/geist-mono": "^5.3.0",
+    "glisse": "^1.0.2",
     "lucide-react": "^1.80.0",
+    "rbush": "^4.0.1",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
   },
   "devDependencies": {
+    "@netlify/functions": "^6.1.2",
+    "@types/node": "^22.20.7",
+    "@types/rbush": "^4.0.0",
     "@types/react": "^18.3.3",
     "@types/react-dom": "^18.3.0",
-    "@vitejs/plugin-react": "^4.3.1",
+    "@vitejs/plugin-react": "^6.3.0",
     "autoprefixer": "^10.4.20",
     "concurrently": "^9.2.1",
     "dotenv-cli": "^10.0.0",
-    "netlify-cli": "^23.3.1",
+    "netlify-cli": "^27.20.1",
     "postcss": "^8.4.41",
     "tailwindcss": "^3.4.9",
     "typescript": "^5.5.3",
-    "vite": "^5.4.2"
+    "vite": "^8.3.8"
+  },
+  "engines": {
+    "node": ">=22.13.0"
   }
 }

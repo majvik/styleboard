@@ -2,3 +2,5 @@ node_modules/
 dist/
 .env
 .env.backup
+# Local Netlify folder
+.netlify

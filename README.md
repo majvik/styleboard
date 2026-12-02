@@ -13,11 +13,18 @@
 - Iframe сайтов ровно 1440×1080
 
 ## Локальный запуск
+
+Нужен Node.js 22.13 или новее. Для проверки в браузере используй Chrome на компьютере.
+
 ```bash
-npm install
+npm ci
 npm run dev
 # открой http://localhost:5173
 ```
+
+Vite проксирует запросы `/api` к локальным Netlify Functions на порту 9999.
+
+Перед релизом запусти `npm test`, `npm run typecheck` и `npm run build`.
 
 ## Cloudflare storage setup
 
@@ -35,5 +42,3 @@ The API uses Cloudflare R2 for image/video objects and D1 for board records. It 
 The R2 region defaults to `auto`. `netlify/schema.sql` defines the D1 table; the API also creates it idempotently. Configure bucket CORS for the app origins with `PUT` and `content-type`. R2 public URLs require public bucket access; Cloudflare recommends a custom domain for production and limits `r2.dev` to development. Keep all credentials out of client-side variables.
 
 The prior PostgreSQL/Supabase database and objects are untouched. Before switching the deployment, export the old `sb_items` rows and retain a backup. Import them into the new D1 table using a one-time, non-destructive `INSERT OR IGNORE` migration after configuring Cloudflare credentials; existing object URLs remain in the records and continue to reference their current storage until separately copied to R2. No migration runs automatically and no old remote data is deleted.
-
-Если будет ругаться — убедись, что у тебя Node 18+ (`node -v`). При необходимости: `rm -rf node_modules package-lock.json && npm install`.
