@@ -2842,12 +2842,14 @@ const Tile = React.memo(function Tile({
   const moveMode = selected && dragMode === 'move';
   const panMode = selected && dragMode === 'pan';
   const swapTarget = useRef<HTMLElement | null>(null);
-  const suppressMoveClick = useRef(false);
-  const swapStart = useRef<{ x: number; y: number } | null>(null);
+  const swapStart = useRef<{ pointerId: number; x: number; y: number; fromButton: boolean; dragging: boolean } | null>(null);
 
   function targetAt(x: number, y: number) {
-    const target = document.elementFromPoint(x, y)?.closest<HTMLElement>('[data-tile-id]');
-    return target && target !== rootRef.current && target.parentElement === rootRef.current?.parentElement ? target : null;
+    const source = rootRef.current;
+    const target = document.elementsFromPoint(x, y)
+      .map(element => element.closest<HTMLElement>('[data-tile-id]'))
+      .find(tile => tile && tile !== source && tile.parentElement === source?.parentElement);
+    return target ?? null;
   }
 
   function clearSwapTarget() {
@@ -2856,44 +2858,61 @@ const Tile = React.memo(function Tile({
   }
 
   useEffect(() => {
-    if (!selected) setDragMode(null);
+    if (!selected) {
+      setDragMode(null);
+      const pointerId = swapStart.current?.pointerId;
+      if (pointerId !== undefined && rootRef.current?.hasPointerCapture(pointerId)) {
+        rootRef.current.releasePointerCapture(pointerId);
+      }
+    }
     return clearSwapTarget;
   }, [selected]);
 
-  const tileSwapHandlers: React.HTMLAttributes<HTMLElement> = {
-    onPointerDown(event) {
-      if (event.button !== 0 || !event.isPrimary || spaceHeld || ctrlHeld) return;
-      suppressMoveClick.current = false;
-      event.stopPropagation();
-      swapStart.current = { x: event.clientX, y: event.clientY };
-      event.currentTarget.setPointerCapture(event.pointerId);
-    },
-    onPointerMove(event) {
-      const start = swapStart.current;
-      if (!start || !event.currentTarget.hasPointerCapture(event.pointerId)) return;
-      if (Math.hypot(event.clientX - start.x, event.clientY - start.y) < 4) return;
-      suppressMoveClick.current = true;
+  function startTileSwap(event: React.PointerEvent<HTMLElement>, fromButton: boolean) {
+    const root = rootRef.current;
+    if (!root || swapStart.current || event.button !== 0 || !event.isPrimary || spaceHeld || ctrlHeld) return;
+    event.preventDefault();
+    event.stopPropagation();
+    onSelect(item.id);
+    swapStart.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY, fromButton, dragging: false };
+    root.setPointerCapture(event.pointerId);
+  }
+
+  function trackTileSwap(event: React.PointerEvent<HTMLDivElement>) {
+    const start = swapStart.current;
+    if (!start || start.pointerId !== event.pointerId) return;
+    if (!start.dragging && Math.hypot(event.clientX - start.x, event.clientY - start.y) < 4) return;
+    if (!start.dragging) {
+      start.dragging = true;
       setDragMode('move');
-      const target = targetAt(event.clientX, event.clientY);
-      if (target === swapTarget.current) return;
-      clearSwapTarget();
-      swapTarget.current = target;
-      target?.setAttribute('data-swap-target', '');
-    },
-    onPointerUp(event) {
-      const start = swapStart.current;
-      if (!start || !event.currentTarget.hasPointerCapture(event.pointerId)) return;
-      if (!suppressMoveClick.current && Math.hypot(event.clientX - start.x, event.clientY - start.y) < 4) return;
-      suppressMoveClick.current = true;
+    }
+    const target = targetAt(event.clientX, event.clientY);
+    if (target === swapTarget.current) return;
+    clearSwapTarget();
+    swapTarget.current = target;
+    target?.setAttribute('data-swap-target', '');
+  }
+
+  function finishTileSwap(event: React.PointerEvent<HTMLDivElement>) {
+    const start = swapStart.current;
+    if (!start || start.pointerId !== event.pointerId) return;
+    swapStart.current = null;
+    clearSwapTarget();
+
+    if (start.dragging || Math.hypot(event.clientX - start.x, event.clientY - start.y) >= 4) {
       setDragMode('move');
       const targetId = targetAt(event.clientX, event.clientY)?.dataset.tileId;
       if (targetId) onSwap(item.id, targetId);
-    },
-    onLostPointerCapture() {
-      swapStart.current = null;
-      clearSwapTarget();
-    },
-  };
+    } else if (start.fromButton) {
+      setDragMode(mode => mode === 'move' ? null : 'move');
+    }
+  }
+
+  function cancelTileSwap(event: React.PointerEvent<HTMLDivElement>) {
+    if (swapStart.current?.pointerId !== event.pointerId) return;
+    swapStart.current = null;
+    clearSwapTarget();
+  }
 
   const scrollKey = `sb:iframeScroll:${item.url}`;
 
@@ -3075,6 +3094,10 @@ const Tile = React.memo(function Tile({
       onPointerLeave={() => setHovered(false)}
       data-selected={selected}
       data-tile-id={item.id}
+      onPointerMove={trackTileSwap}
+      onPointerUp={finishTileSwap}
+      onPointerCancel={cancelTileSwap}
+      onLostPointerCapture={cancelTileSwap}
       tabIndex={0}
       aria-label={`${kind} tile`}
       onFocus={() => onSelect(item.id)}
@@ -3102,8 +3125,8 @@ const Tile = React.memo(function Tile({
         <div className="sb-tile-hud sb-tile-hud-bottom-left" role="group" aria-label="Media movement"
           style={{ transform: 'scale(var(--tile-inverse-scale))', transformOrigin: 'bottom left' }}>
           <Button className="sb-tile-hud-button sb-tile-drag-toggle" size="md" icon={<Hand size={16} strokeWidth={1} absoluteStrokeWidth className="sb-control-icon" aria-hidden="true" />} aria-label="Pan media" aria-pressed={panMode} title="Move content inside tile" onClick={() => { onSelect(item.id); setDragMode(panMode ? null : 'pan'); }} />
-          <Button className="sb-tile-hud-button sb-tile-drag-toggle" size="md" icon={<StyleboardIcon name="move" />} aria-label="Move tile" aria-pressed={moveMode} title="Swap tile positions" {...tileSwapHandlers} onClick={event => {
-            if (event.detail !== 0 && suppressMoveClick.current) return;
+          <Button className="sb-tile-hud-button sb-tile-drag-toggle" size="md" icon={<StyleboardIcon name="move" />} aria-label="Move tile" aria-pressed={moveMode} title="Swap tile positions" onPointerDown={event => startTileSwap(event, true)} onClick={event => {
+            if (event.detail !== 0) return;
             onSelect(item.id);
             setDragMode(moveMode ? null : 'move');
           }} />
@@ -3182,7 +3205,7 @@ const Tile = React.memo(function Tile({
         <div className="sb-tile-swap-overlay" aria-hidden="true" {...mediaPanHandlers} />
       )}
       {moveMode && !spaceHeld && !ctrlHeld && (
-        <div className="sb-tile-swap-overlay" aria-hidden="true" {...tileSwapHandlers} />
+        <div className="sb-tile-swap-overlay" aria-hidden="true" onPointerDown={event => startTileSwap(event, false)} />
       )}
       {selected && !moveMode && !panMode && <>
         {resizeHandle('left')}{resizeHandle('right')}
