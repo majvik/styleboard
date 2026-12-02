@@ -6,7 +6,7 @@ import { remoteLoad, remoteSave, remoteSaveNow, remoteSetupStatus, blobToDataURL
 import { BoardStorageDialog } from './BoardStorageDialog';
 import { mergeBoardItems } from './collaboration';
 import { approvedStyleboardMarkdown } from './design-export';
-import { Check, ChevronDown, ClipboardPaste, Combine, Copy, Download, ImagePlus, Link2, Minus, Plus, Settings2, Shuffle, Trash2, ZoomIn, ZoomOut } from 'lucide-react';
+import { Check, ChevronDown, ClipboardPaste, Combine, Copy, Download, ImagePlus, Link2, Minus, Plus, Settings2, Shuffle, Trash2, X, ZoomIn, ZoomOut } from 'lucide-react';
 import { Button, Glass, Input, Modal, Progress, SegmentedControl, Spinner, Toolbar } from 'glisse';
 /**
  * Website Styleboard — Local (React + TS + Tailwind)
@@ -29,7 +29,7 @@ const CONTROL_ICONS = {
   check: Check, chevronDown: ChevronDown, clipboard: ClipboardPaste,
   combine: Combine, copy: Copy, download: Download, image: ImagePlus,
   link: Link2, minus: Minus, plus: Plus, settings: Settings2,
-  shuffle: Shuffle, trash: Trash2, zoomIn: ZoomIn, zoomOut: ZoomOut,
+  shuffle: Shuffle, trash: Trash2, x: X, zoomIn: ZoomIn, zoomOut: ZoomOut,
 } as const;
 
 function StyleboardIcon({ name }: { name: keyof typeof CONTROL_ICONS }) {
@@ -2552,10 +2552,9 @@ function AppInner() {
             size="lg"
           />,
           <div className="sb-canvas-size" role="group" aria-label="Canvas size">
-            <label><span>Width</span><Input value={formW} aria-label="Canvas width" onValueChange={value => editCanvasDimension('w', value)} trailing="px" inputMode="numeric" className="sb-canvas-size-input" />
-            </label>
-            <label><span>Height</span><Input value={formH} aria-label="Canvas height" onValueChange={value => editCanvasDimension('h', value)} trailing="px" inputMode="numeric" className="sb-canvas-size-input" />
-            </label>
+            <Input value={formW} aria-label="Canvas width" onValueChange={value => editCanvasDimension('w', value)} trailing="px" inputMode="numeric" className="sb-canvas-size-input" />
+            <StyleboardIcon name="x" />
+            <Input value={formH} aria-label="Canvas height" onValueChange={value => editCanvasDimension('h', value)} trailing="px" inputMode="numeric" className="sb-canvas-size-input" />
           </div>,
           <Button size="sm" className="sb-recalc-button" tint="#f4cb65" aria-label="Recalc canvas size" onClick={applyCanvasSize}>Recalc</Button>,
           <Glass className="sb-zoom-control" role="group" aria-label="Canvas zoom">
