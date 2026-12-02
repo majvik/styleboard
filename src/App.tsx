@@ -2605,8 +2605,8 @@ function AppInner() {
             <input type="text" inputMode="numeric" aria-label="Shuffle intensity value" value={intensityDraft ?? String(moodShuffleIntensity)} onChange={event => setIntensityDraft(event.currentTarget.value)} onBlur={event => { if (intensityDraft !== null) commitIntensityDraft(event.currentTarget.value); }} onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); event.currentTarget.blur(); } }} />
             <button type="button" aria-label="Increase shuffle intensity by 10" disabled={moodShuffleIntensity === 100} onClick={() => { setIntensityDraft(null); setMoodShuffleIntensity(value => Math.min(100, value + 10)); }}><StyleboardIcon name="plus" /></button>
           </Glass>,
-          <Button size="sm" className="sb-reset-button" onClick={() => { setCam({ scale: defaultCameraScale(), tx: 0, ty: 0 }); setShouldCenter(true); }}>Reset view</Button>,
           ...(board === 'styleboard' ? [[{ label: 'Export approved Styleboard references', icon: <StyleboardIcon name="download" />, disabled: !items.some(item => item.approved && /^https?:\/\//i.test(item.url)), onSelect: exportApprovedDesign }]] : []),
+          <Button size="sm" className="sb-reset-button" onClick={() => { setCam({ scale: defaultCameraScale(), tx: 0, ty: 0 }); setShouldCenter(true); }}>Reset view</Button>,
           <Button className="sb-glisse-save" aria-label={savingBoard ? 'Saving board to database' : 'Save board to database'} title={savingBoard ? 'Saving board' : 'Save board to database'} disabled={savingBoard} aria-busy={savingBoard} onClick={saveBoardToCloud} tint="#30d158" loading={savingBoard}>Save</Button>,
         ]}
       />

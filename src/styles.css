@@ -571,9 +571,14 @@ button:focus-visible, input:focus-visible, label:has(input[type="file"]:focus-vi
 .sb-resize-handle[data-edge~="right"]::before { left: auto; right: 0; }
 .sb-resize-handle[data-edge~="down"]::before { top: auto; bottom: 0; }
 
-/* Keep clipboard and shuffle actions visually distinct in the desktop dock. */
+/* Add space before each new group in the desktop toolbars. */
 @media (min-width: 1021px) {
-  .sb-tool-dock > .lg-toolbar-group:nth-child(3) { margin-left: 1rem; }
+  .sb-toolbar > .lg-toolbar-slot:has(> :is(.sb-canvas-size, .sb-zoom-control)),
+  .sb-toolbar > .lg-toolbar-group:has(.lucide-settings-2),
+  .sb-tool-dock > .lg-toolbar-group:has(:is(.sb-shuffle-button-label, .lucide-combine)),
+  .sb-tool-dock > .lg-toolbar-slot:has(> .sb-reset-button) {
+    margin-inline-start: 1rem;
+  }
 }
 .sb-tool-dock .lg-toolbar-item:has(.sb-shuffle-button-label) {
   min-height: 36px;
