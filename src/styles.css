@@ -388,6 +388,11 @@ button:focus-visible, input:focus-visible, label:has(input[type="file"]:focus-vi
   max-width: calc(100vw - 1rem);
   border-radius: 9999px;
   --lg-glass-clear: rgb(88 88 88 / .31);
+  --lg-glass-depth: .50;
+  --lg-glass-bend: 1.70;
+  --lg-glass-dispersion: 1.40;
+  --lg-glass-zoom: 1.10;
+  --lg-blur: 5px;
 }
 .lg-toolbar.sb-toolbar,
 .lg-toolbar.sb-tool-dock { max-width: 100%; padding: .5rem; }
