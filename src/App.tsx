@@ -2576,9 +2576,10 @@ function AppInner() {
           <div className="sb-add-media-slot">
             <Button className="sb-add-media-button" {...{ popovertarget: 'sb-add-media-options' }} onClick={event => {
               const anchor = event.currentTarget.getBoundingClientRect();
+              const dockTop = event.currentTarget.closest('.sb-dock-position')?.getBoundingClientRect().top ?? anchor.top;
               const popover = mediaPopoverRef.current;
               popover?.style.setProperty('--sb-menu-left', `${anchor.left}px`);
-              popover?.style.setProperty('--sb-menu-bottom', `${window.innerHeight - anchor.top + 8}px`);
+              popover?.style.setProperty('--sb-menu-bottom', `${window.innerHeight - dockTop + 4}px`);
               popover?.style.setProperty('--sb-menu-trigger-width', `${anchor.width}px`);
             }}>
               <span className="sb-menu-add-label"><span>Add media</span><StyleboardIcon name="chevronDown" /></span>
