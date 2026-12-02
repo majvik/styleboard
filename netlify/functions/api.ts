@@ -63,6 +63,12 @@ const ENSURE_SCHEMA = `CREATE TABLE IF NOT EXISTS sb_items (
   natr REAL
 );
 CREATE INDEX IF NOT EXISTS sb_items_board_id ON sb_items(board, id);
+CREATE TABLE IF NOT EXISTS sb_item_media_views (
+  item_id TEXT PRIMARY KEY REFERENCES sb_items(id) ON DELETE CASCADE,
+  zoom INTEGER NOT NULL,
+  x REAL NOT NULL,
+  y REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS sb_board_revisions (
   board TEXT PRIMARY KEY CHECK (board IN ('moodboard', 'styleboard')),
   revision INTEGER NOT NULL DEFAULT 0
@@ -175,8 +181,11 @@ export const handler: Handler = async (event) => {
 
       if (board !== 'moodboard' && board !== 'styleboard') return err(400, 'invalid board');
       await ensureD1Schema();
-      const rows = await d1Query(`SELECT i.id, i.board, i.url, i.kind, i.gx, i.gy, i.gw, i.gh, i.approved, i.natw AS natW, i.nath AS natH, i.natr AS natR, r.revision AS revision FROM sb_board_revisions r LEFT JOIN sb_items i ON i.board = r.board WHERE r.board = ? ORDER BY i.id`, [board]);
-      const items = rows.filter((row: any) => row.id !== null);
+      const rows = await d1Query(`SELECT i.id, i.board, i.url, i.kind, i.gx, i.gy, i.gw, i.gh, i.approved, i.natw AS natW, i.nath AS natH, i.natr AS natR, r.revision AS revision, v.zoom AS mediaZoom, v.x AS mediaX, v.y AS mediaY FROM sb_board_revisions r LEFT JOIN sb_items i ON i.board = r.board LEFT JOIN sb_item_media_views v ON v.item_id = i.id WHERE r.board = ? ORDER BY i.id`, [board]);
+      const items = rows.filter((row: any) => row.id !== null).map(({ mediaZoom, mediaX, mediaY, ...item }: any) => ({
+        ...item,
+        ...(mediaZoom == null ? {} : { mediaView: { zoom: mediaZoom, x: mediaX, y: mediaY } }),
+      }));
       return ok(200, JSON.stringify({ items, revision: Number(rows[0]?.revision ?? 0) }), cors());
     }
 
@@ -211,6 +220,11 @@ export const handler: Handler = async (event) => {
       const validItems = items.every((it: any) => {
         if (!it || typeof it !== 'object' || typeof it.id !== 'string' || !it.id.trim() || typeof it.url !== 'string') return false;
         if (!['image', 'video', 'site'].includes(it.kind)) return false;
+        if (it.mediaView !== undefined) {
+          const view = it.mediaView;
+          if (!view || !Number.isInteger(view.zoom) || view.zoom < 50 || view.zoom > 300 ||
+              ![view.x, view.y].every(value => Number.isFinite(value) && Math.abs(value) <= 100)) return false;
+        }
         if (![it.gx, it.gy, it.gw, it.gh].every(Number.isInteger) || it.gx < 0 || it.gy < 0 || it.gw < 1 || it.gh < 1) return false;
         try {
           const parsed = new URL(it.url);
@@ -228,6 +242,10 @@ export const handler: Handler = async (event) => {
         ...items.map((it: any) => ({
           sql: `INSERT INTO sb_items (id, board, url, kind, gx, gy, gw, gh, approved, natw, nath, natr) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM sb_board_revisions WHERE board = ? AND revision = ?)`,
           params: [it.id, board, it.url, it.kind, it.gx, it.gy, it.gw, it.gh, it.approved ? 1 : 0, it.natW ?? null, it.natH ?? null, it.natR ?? null, board, revision],
+        })),
+        ...items.filter((it: any) => it.mediaView).map((it: any) => ({
+          sql: `INSERT INTO sb_item_media_views (item_id, zoom, x, y) SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM sb_board_revisions WHERE board = ? AND revision = ?)`,
+          params: [it.id, it.mediaView.zoom, it.mediaView.x, it.mediaView.y, board, revision],
         })),
         { sql: `UPDATE sb_board_revisions SET revision = revision + 1 WHERE board = ? AND revision = ?`, params: [board, revision] },
       ];

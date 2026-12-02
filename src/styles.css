@@ -597,3 +597,37 @@ button:focus-visible, input:focus-visible, label:has(input[type="file"]:focus-vi
   line-height: 1.5;
 }
 .sb-shuffle-button-label { display: inline-flex; align-items: center; gap: .5rem; white-space: nowrap; }
+
+.sb-tile[data-selected="true"] img,
+.sb-tile-hud .sb-media-pan {
+  cursor: grab;
+  touch-action: none;
+}
+.sb-tile[data-selected="true"] img:active,
+.sb-tile-hud .sb-media-pan:active { cursor: grabbing; }
+
+.sb-tile-hud .sb-tile-move-toggle[aria-pressed="true"] {
+  --lg-within: #fff;
+  --lg-within-active: #fff;
+  --lg-glass: #fff;
+  --lg-glass-active: #fff;
+  background: #fff;
+  color: #151515;
+}
+.sb-tile-swap-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 9;
+  cursor: grab;
+  touch-action: none;
+}
+.sb-tile-swap-overlay:active { cursor: grabbing; }
+.sb-tile[data-swap-target]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 8;
+  border: calc(2 * var(--tile-px)) solid #82c8ff;
+  background: rgb(130 200 255 / .15);
+  pointer-events: none;
+}

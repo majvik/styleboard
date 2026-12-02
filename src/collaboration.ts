@@ -11,6 +11,7 @@ export type BoardItem = {
   natH?: number | null;
   natR?: number | null;
   board?: string;
+  mediaView?: { zoom: number; x: number; y: number };
 };
 
 export type MergeResult<T extends BoardItem> = { items: T[]; conflicts: string[] };
@@ -20,7 +21,10 @@ function sameItem(a: BoardItem | undefined, b: BoardItem | undefined): boolean {
   return a.id === b.id && a.url === b.url && a.kind === b.kind &&
     a.gx === b.gx && a.gy === b.gy && a.gw === b.gw && a.gh === b.gh &&
     !!a.approved === !!b.approved && (a.natW ?? null) === (b.natW ?? null) &&
-    (a.natH ?? null) === (b.natH ?? null) && (a.natR ?? null) === (b.natR ?? null);
+    (a.natH ?? null) === (b.natH ?? null) && (a.natR ?? null) === (b.natR ?? null) &&
+    (a.mediaView?.zoom ?? 100) === (b.mediaView?.zoom ?? 100) &&
+    (a.mediaView?.x ?? 0) === (b.mediaView?.x ?? 0) &&
+    (a.mediaView?.y ?? 0) === (b.mediaView?.y ?? 0);
 }
 
 function overlapsWithGap(a: BoardItem, b: BoardItem, gap = 1): boolean {

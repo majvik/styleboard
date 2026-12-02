@@ -6,7 +6,7 @@ import { remoteLoad, remoteSave, remoteSaveNow, remoteSetupStatus, blobToDataURL
 import { BoardStorageDialog } from './BoardStorageDialog';
 import { mergeBoardItems } from './collaboration';
 import { approvedStyleboardMarkdown } from './design-export';
-import { Check, ChevronDown, ClipboardPaste, Combine, Copy, Download, ImagePlus, Link2, Minus, Plus, Settings2, Shuffle, Trash2, X, ZoomIn, ZoomOut } from 'lucide-react';
+import { Check, ChevronDown, ClipboardPaste, Combine, Copy, Download, Hand, ImagePlus, Link2, Minus, Move, Plus, Settings2, Shuffle, Trash2, X, ZoomIn, ZoomOut } from 'lucide-react';
 import { Button, Glass, Input, Modal, Progress, SegmentedControl, Spinner, Toolbar } from 'glisse';
 /**
  * Website Styleboard — Local (React + TS + Tailwind)
@@ -28,7 +28,7 @@ type ItemKind = "image" | "video" | "site";
 const CONTROL_ICONS = {
   check: Check, chevronDown: ChevronDown, clipboard: ClipboardPaste,
   combine: Combine, copy: Copy, download: Download, image: ImagePlus,
-  link: Link2, minus: Minus, plus: Plus, settings: Settings2,
+  link: Link2, minus: Minus, move: Move, plus: Plus, settings: Settings2,
   shuffle: Shuffle, trash: Trash2, x: X, zoomIn: ZoomIn, zoomOut: ZoomOut,
 } as const;
 
@@ -47,6 +47,7 @@ interface SBItem {
   gw: number;
   gh: number;
   approved: boolean;
+  mediaView?: { zoom: number; x: number; y: number };
   natW?: number;       // пиксельная ширина исходного изображения
   natH?: number;       // пиксельная высота исходного изображения
   natR?: number;       // нат. аспект = natW / natH (кэш)
@@ -2529,6 +2530,20 @@ function AppInner() {
     const next = arr.filter(item => item.id !== id);
     return board === 'moodboard' ? reflowMoodboard(next, W, H, moodShuffleIntensity) ?? next : next;
   }));
+  const swapTiles = useTileHandler((sourceId: string, targetId: string) => {
+    setItemsUndo(items => {
+      const source = items.find(item => item.id === sourceId);
+      const target = items.find(item => item.id === targetId);
+      if (!source || !target || source === target) return items;
+      return items.map(item => {
+        const slot = item === source ? target : item === target ? source : null;
+        return slot ? { ...item, gx: slot.gx, gy: slot.gy, gw: slot.gw, gh: slot.gh } : item;
+      });
+    });
+  });
+  const updateMediaView = useTileHandler((id: string, mediaView: NonNullable<SBItem['mediaView']>) => {
+    setItemsUndo(items => items.map(item => item.id === id ? { ...item, mediaView } : item));
+  });
   const approveTile = useTileHandler((id: string) => setItemsUndo(arr =>
     arr.map(item => item.id === id ? { ...item, approved: !item.approved } : item)
   ));
@@ -2694,6 +2709,8 @@ function AppInner() {
               isMoodboard={board==='moodboard'}
               onDelete={deleteTile}
               onApprove={approveTile}
+              onMediaView={updateMediaView}
+              onSwap={swapTiles}
               selected={selectedId === it.id}
               onSelect={setSelectedId}
               onEdgeDrag={dragTile}
@@ -2759,13 +2776,32 @@ function AppInner() {
 }
 
 
+function videoEmbedUrl(value: string) {
+  try {
+    const url = new URL(value);
+    const host = url.hostname.replace(/^www\./, '');
+    if (host === 'youtube.com' || host === 'youtu.be') {
+      const id = host === 'youtu.be' ? url.pathname.slice(1) : url.searchParams.get('v') ?? url.pathname.match(/^\/(?:shorts|embed)\/([^/]+)/)?.[1];
+      if (id && /^[\w-]{11}$/.test(id)) return `https://www.youtube-nocookie.com/embed/${id}`;
+    }
+    if (host === 'vimeo.com') {
+      const id = url.pathname.match(/^\/(\d+)/)?.[1];
+      if (id) return `https://player.vimeo.com/video/${id}`;
+    }
+  } catch {
+    return undefined;
+  }
+}
+
 const Tile = React.memo(function Tile({
-  item, onDelete, onApprove, spaceHeld, ctrlHeld, isMoodboard,
+  item, onDelete, onApprove, onMediaView, onSwap, spaceHeld, ctrlHeld, isMoodboard,
   selected, onSelect, onEdgeDrag, onEdgeDragEnd
 }: {
   item: SBItem;
   onDelete: (id:string)=>void;
   onApprove: (id:string)=>void;
+  onSwap: (sourceId: string, targetId: string) => void;
+  onMediaView: (id: string, view: NonNullable<SBItem['mediaView']>) => void;
   spaceHeld: boolean;
   ctrlHeld: boolean;
   isMoodboard: boolean;
@@ -2775,11 +2811,38 @@ const Tile = React.memo(function Tile({
   onEdgeDragEnd: ()=>void;
 }) {
   const [loaded, setLoaded] = useState(false);
+  const [mediaDraft, setMediaDraft] = useState<SBItem['mediaView']>();
+  const mediaDrag = useRef<{ pointer: number; x: number; y: number; view: NonNullable<SBItem['mediaView']>; next?: NonNullable<SBItem['mediaView']> } | null>(null);
+  const view = mediaDraft ?? item.mediaView ?? { zoom: 100, x: 0, y: 0 };
+  const mediaZoom = view.zoom;
+  const setMediaZoom = (change: (zoom: number) => number) => onMediaView(item.id, { ...view, zoom: change(mediaZoom) });
+  const [videoFailed, setVideoFailed] = useState(false);
+  const videoEmbed = item.kind === 'video' ? videoEmbedUrl(item.url) : undefined;
+  const mediaTransform = { transform: `translate(${view.x}%, ${view.y}%) scale(${mediaZoom / 100})` };
   const [hovered, setHovered] = useState(false);
   const [iframeActive, setIframeActive] = useState(false);
   const [resolvedSrc, setResolvedSrc] = useState<string | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+
+  const [moveMode, setMoveMode] = useState(false);
+  const swapTarget = useRef<HTMLElement | null>(null);
+  const swapStart = useRef<{ x: number; y: number } | null>(null);
+
+  function targetAt(x: number, y: number) {
+    const target = document.elementFromPoint(x, y)?.closest<HTMLElement>('[data-tile-id]');
+    return target && target !== rootRef.current && target.parentElement === rootRef.current?.parentElement ? target : null;
+  }
+
+  function clearSwapTarget() {
+    swapTarget.current?.removeAttribute('data-swap-target');
+    swapTarget.current = null;
+  }
+
+  useEffect(() => {
+    if (!selected) setMoveMode(false);
+    return clearSwapTarget;
+  }, [selected]);
 
   const scrollKey = `sb:iframeScroll:${item.url}`;
 
@@ -2904,6 +2967,39 @@ const Tile = React.memo(function Tile({
 
   const drag = useRef<{ pointer: number; unit: number; x: number; y: number; dx: number; dy: number } | null>(null);
 
+  const mediaPanHandlers: React.HTMLAttributes<HTMLElement> = {
+    onPointerDown(event) {
+      if (!selected || event.button !== 0 || spaceHeld || ctrlHeld || mediaDrag.current) return;
+      event.preventDefault();
+      event.stopPropagation();
+      event.currentTarget.setPointerCapture(event.pointerId);
+      mediaDrag.current = { pointer: event.pointerId, x: event.clientX, y: event.clientY, view };
+    },
+    onPointerMove(event) {
+      const session = mediaDrag.current;
+      if (!session || event.pointerId !== session.pointer) return;
+      const bounds = rootRef.current!.getBoundingClientRect();
+      const clamp = (n: number) => Math.max(-100, Math.min(100, n));
+      session.next = {
+        ...session.view,
+        x: clamp(session.view.x + 100 * (event.clientX - session.x) / bounds.width),
+        y: clamp(session.view.y + 100 * (event.clientY - session.y) / bounds.height),
+      };
+      setMediaDraft(session.next);
+    },
+    onLostPointerCapture(event) {
+      const session = mediaDrag.current;
+      if (!session || event.pointerId !== session.pointer) return;
+      mediaDrag.current = null;
+      setMediaDraft(undefined);
+      if (session.next && (session.next.x !== session.view.x || session.next.y !== session.view.y)) onMediaView(item.id, session.next);
+    },
+    onPointerCancel() {
+      mediaDrag.current = null;
+      setMediaDraft(undefined);
+    },
+  };
+
   function resizeHandle(horizontal?: 'left' | 'right', vertical?: 'up' | 'down') {
     const placement = [horizontal, vertical].filter(Boolean).join(' ');
     return <div key={placement} className="sb-resize-handle" data-edge={placement}
@@ -2935,11 +3031,12 @@ const Tile = React.memo(function Tile({
       onPointerEnter={event => setHovered(event.pointerType !== 'touch')}
       onPointerLeave={() => setHovered(false)}
       data-selected={selected}
+      data-tile-id={item.id}
       tabIndex={0}
       aria-label={`${item.kind} tile`}
       onFocus={() => onSelect(item.id)}
       onPointerDownCapture={event => { if (event.button === 0 && !spaceHeld && !ctrlHeld) onSelect(item.id); }}
-      onDoubleClick={() => { if (item.kind === "site") setIframeActive(v => !v); }}
+      onDoubleClick={event => { if (!moveMode && item.kind === "site" && !(event.target as Element).closest('.sb-tile-hud')) setIframeActive(v => !v); }}
       style={{ left, top, width, height }}
       className={
         "group absolute overflow-hidden " +
@@ -2951,6 +3048,10 @@ const Tile = React.memo(function Tile({
     >
       {(selected || hovered) && <div className="sb-tile-hud" role="group" aria-label="Media actions"
         style={{ transform: 'scale(var(--tile-inverse-scale))', transformOrigin: 'top right' }}>
+        <Button className="sb-tile-hud-button" size="md" icon={<StyleboardIcon name="zoomOut" />} aria-label="Zoom out media" title="Zoom out media" disabled={mediaZoom === 50} onClick={() => setMediaZoom(value => Math.max(50, value - 10))} />
+        <Button className="sb-tile-hud-button" size="md" icon={<StyleboardIcon name="zoomIn" />} aria-label="Zoom in media" title="Zoom in media" disabled={mediaZoom === 300} onClick={() => setMediaZoom(value => Math.min(300, value + 10))} />
+        {selected && <Button className="sb-tile-hud-button sb-tile-move-toggle" size="md" icon={<StyleboardIcon name="move" />} aria-label="Move tile" aria-pressed={moveMode} title="Toggle tile move mode" onClick={() => setMoveMode(active => !active)} />}
+        {selected && !moveMode && item.kind !== 'image' && <Button className="sb-tile-hud-button sb-media-pan" size="md" icon={<Hand size={16} strokeWidth={1} absoluteStrokeWidth className="sb-control-icon" aria-hidden="true" />} aria-label="Drag to reposition media" title="Drag to reposition media inside tile" {...mediaPanHandlers} />}
         <Button className="sb-tile-hud-button" size="md" icon={<StyleboardIcon name="copy" />} aria-label="Copy link" title="Copy link" onClick={() => navigator.clipboard.writeText(item.url)} />
         <Button className="sb-tile-hud-button" size="md" icon={<StyleboardIcon name="check" />} aria-label={item.approved ? 'Unapprove item' : 'Approve item'} aria-pressed={item.approved} title={item.approved ? 'Unapprove' : 'Approve'} onClick={() => onApprove(item.id)} />
         <Button className="sb-tile-hud-button" size="md" icon={<StyleboardIcon name="trash" />} tint={item.approved ? '#ff453a' : undefined} aria-label="Delete item" title="Delete" onClick={handleDelete} />
@@ -2967,20 +3068,30 @@ const Tile = React.memo(function Tile({
       )}
 
       <div className="w-full h-full relative">
-        {!loaded && <Skeleton />}
-        <div className={`${loaded?"opacity-100":"opacity-0"} transition-opacity duration-300 w-full h-full`}>
+        {!loaded && item.kind !== 'video' && <Skeleton />}
+        <div className={`${loaded || item.kind === 'video' ? "opacity-100" : "opacity-0"} transition-opacity duration-300 w-full h-full`}>
           {item.kind === "image" ? (
             <img
               src={resolvedSrc || ''}
               alt=""
               className="w-full h-full object-cover bg-black"
+              style={mediaTransform}
+              draggable={false}
+              {...mediaPanHandlers}
               decoding="async"
               loading="lazy"
               onLoad={()=>setLoaded(true)}
               onError={()=>setLoaded(true)}
             />
           ) : item.kind === "video" ? (
-            <a href={item.url} target="_blank" rel="noreferrer" onClick={e=>e.stopPropagation()} className="sb-video-link flex h-full w-full items-center justify-center text-sm underline">Open video link ↗</a>
+            <div className="relative h-full w-full bg-black">
+              {!videoFailed && (videoEmbed ? (
+                <iframe src={videoEmbed} title="Video preview" loading="lazy" allowFullScreen className="h-full w-full" style={mediaTransform} />
+              ) : (
+                <video src={item.url} controls playsInline preload="metadata" className="h-full w-full object-contain" style={mediaTransform} onError={() => setVideoFailed(true)} />
+              ))}
+              <a href={item.url} target="_blank" rel="noreferrer" className="absolute bottom-1 right-1 z-10 rounded bg-black/70 px-2 py-1 text-sm underline">Open video link ↗</a>
+            </div>
           ) : (
             <div className="absolute inset-x-0 top-[4px] bottom-[4px]">
               <iframe
@@ -2990,6 +3101,7 @@ const Tile = React.memo(function Tile({
                 loading="lazy"
                 className="w-full h-full bg-black"
                 style={{
+                  ...mediaTransform,
                   pointerEvents: (iframeActive && !spaceHeld && !ctrlHeld && !matchMedia('(pointer: coarse)').matches) ? 'auto' : 'none'
                 }}
                 onLoad={() => {
@@ -3011,7 +3123,34 @@ const Tile = React.memo(function Tile({
         </div>
       </div>
 
-      {selected && <>
+      {selected && moveMode && !spaceHeld && !ctrlHeld && (
+        <div className="sb-tile-swap-overlay" aria-hidden="true"
+          onPointerDown={event => {
+            if (event.button !== 0 || !event.isPrimary) return;
+            event.preventDefault();
+            event.stopPropagation();
+            swapStart.current = { x: event.clientX, y: event.clientY };
+            event.currentTarget.setPointerCapture(event.pointerId);
+          }}
+          onPointerMove={event => {
+            if (!swapStart.current || !event.currentTarget.hasPointerCapture(event.pointerId)) return;
+            clearSwapTarget();
+            swapTarget.current = targetAt(event.clientX, event.clientY);
+            swapTarget.current?.setAttribute('data-swap-target', '');
+          }}
+          onPointerUp={event => {
+            const start = swapStart.current;
+            if (!start || !event.currentTarget.hasPointerCapture(event.pointerId)) return;
+            const targetId = targetAt(event.clientX, event.clientY)?.dataset.tileId;
+            if (targetId && Math.hypot(event.clientX - start.x, event.clientY - start.y) >= 4) onSwap(item.id, targetId);
+          }}
+          onLostPointerCapture={() => {
+            swapStart.current = null;
+            clearSwapTarget();
+          }}
+        />
+      )}
+      {selected && !moveMode && <>
         {resizeHandle('left')}{resizeHandle('right')}
         {resizeHandle(undefined, 'up')}{resizeHandle(undefined, 'down')}
         {resizeHandle('left', 'up')}{resizeHandle('right', 'up')}
