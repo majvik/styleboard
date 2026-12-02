@@ -536,13 +536,16 @@ button:focus-visible, input:focus-visible, label:has(input[type="file"]:focus-vi
 }
 .sb-tile-hud {
   position: absolute;
-  top: calc(9 * var(--tile-px));
-  right: calc(9 * var(--tile-px));
+  --sb-hud-inset: calc(9 * var(--tile-px));
   z-index: 10;
   display: flex;
   gap: 6px;
   visibility: hidden;
 }
+.sb-tile-hud-top-left { top: var(--sb-hud-inset); left: var(--sb-hud-inset); }
+.sb-tile-hud-top-right { top: var(--sb-hud-inset); right: var(--sb-hud-inset); }
+.sb-tile-hud-bottom-left { bottom: var(--sb-hud-inset); left: var(--sb-hud-inset); }
+.sb-tile-hud-bottom-right { bottom: var(--sb-hud-inset); right: var(--sb-hud-inset); }
 .sb-tile:is(:hover, :focus-within, [data-selected="true"]) .sb-tile-hud { visibility: visible; }
 .sb-tile-hud .sb-tile-hud-button {
   flex: none;
@@ -556,7 +559,20 @@ button:focus-visible, input:focus-visible, label:has(input[type="file"]:focus-vi
   --lg-control-size: 32px;
 }
 .sb-tile-hud .sb-tile-hud-button[data-tint] { color: var(--lg-tint); }
-.sb-tile-hud .sb-tile-hud-button[aria-pressed="true"] { color: #80ffba; }
+.sb-tile-hud .sb-tile-hud-button:is(.sb-tile-approve, .sb-tile-delete)[data-tint] {
+  --lg-within: color-mix(in srgb, var(--lg-tint) var(--sb-action-tint, 14%), transparent);
+  --lg-within-active: color-mix(in srgb, var(--lg-tint) var(--sb-action-tint-active, 23%), transparent);
+  --lg-glass: var(--lg-within);
+  --lg-glass-active: var(--lg-within-active);
+  color: #fff;
+}
+.sb-tile-hud :is(.sb-tile-approve, .sb-tile-delete) svg.sb-control-icon {
+  opacity: 1;
+}
+.sb-tile-hud .sb-tile-approve[aria-pressed="true"][data-tint] {
+  --sb-action-tint: 36%;
+  --sb-action-tint-active: 50%;
+}
 .sb-tile-hud .sb-tile-hud-button:focus-visible { outline: 2px solid #82c8ff; outline-offset: 2px; }
 .sb-resize-handle { position: absolute; z-index: 9; touch-action: none; }
 .sb-resize-handle:is([data-edge="left"], [data-edge="right"]) { top: 0; bottom: 0; width: calc(8 * var(--tile-px)); cursor: ew-resize; }
@@ -598,15 +614,21 @@ button:focus-visible, input:focus-visible, label:has(input[type="file"]:focus-vi
 }
 .sb-shuffle-button-label { display: inline-flex; align-items: center; gap: .5rem; white-space: nowrap; }
 
-.sb-tile[data-selected="true"] img,
-.sb-tile-hud .sb-media-pan {
-  cursor: grab;
-  touch-action: none;
+.sb-hosted-site-open {
+  position: absolute;
+  top: .25rem;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 4;
+  padding: .25rem .5rem;
+  border-radius: .25rem;
+  background: rgb(0 0 0 / .75);
+  font-size: .875rem;
+  text-decoration: underline;
 }
-.sb-tile[data-selected="true"] img:active,
-.sb-tile-hud .sb-media-pan:active { cursor: grabbing; }
 
-.sb-tile-hud .sb-tile-move-toggle[aria-pressed="true"] {
+.sb-tile-hud .sb-tile-drag-toggle { touch-action: none; }
+.sb-tile-hud .sb-tile-drag-toggle[aria-pressed="true"] {
   --lg-within: #fff;
   --lg-within-active: #fff;
   --lg-glass: #fff;

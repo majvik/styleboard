@@ -6,7 +6,7 @@ import { remoteLoad, remoteSave, remoteSaveNow, remoteSetupStatus, blobToDataURL
 import { BoardStorageDialog } from './BoardStorageDialog';
 import { mergeBoardItems } from './collaboration';
 import { approvedStyleboardMarkdown } from './design-export';
-import { Check, ChevronDown, ClipboardPaste, Combine, Copy, Download, Hand, ImagePlus, Link2, Minus, Move, Plus, Settings2, Shuffle, Trash2, X, ZoomIn, ZoomOut } from 'lucide-react';
+import { Check, ChevronDown, ClipboardPaste, Combine, Copy, Download, Hand, ImagePlus, Link2, Minus, Move, Plus, RotateCcw, Settings2, Shuffle, Trash2, X, ZoomIn, ZoomOut } from 'lucide-react';
 import { Button, Glass, Input, Modal, Progress, SegmentedControl, Spinner, Toolbar } from 'glisse';
 /**
  * Website Styleboard — Local (React + TS + Tailwind)
@@ -28,7 +28,7 @@ type ItemKind = "image" | "video" | "site";
 const CONTROL_ICONS = {
   check: Check, chevronDown: ChevronDown, clipboard: ClipboardPaste,
   combine: Combine, copy: Copy, download: Download, image: ImagePlus,
-  link: Link2, minus: Minus, move: Move, plus: Plus, settings: Settings2,
+  link: Link2, minus: Minus, move: Move, plus: Plus, reset: RotateCcw, settings: Settings2,
   shuffle: Shuffle, trash: Trash2, x: X, zoomIn: ZoomIn, zoomOut: ZoomOut,
 } as const;
 
@@ -232,13 +232,38 @@ const LOG = {
 
 function uid() { return Math.random().toString(36).slice(2, 9); }
 
+function isHostedVideoPage(value: string) {
+  try {
+    const host = new URL(value).hostname.replace(/^(www|m)\./, '');
+    return ['youtube.com', 'youtu.be', 'youtube-nocookie.com', 'vimeo.com'].includes(host);
+  } catch {
+    return false;
+  }
+}
+
+function siteFrameUrl(value: string) {
+  try {
+    const url = new URL(value);
+    const host = url.hostname.replace(/^(www|m)\./, '');
+    const id = host === 'youtu.be' ? url.pathname.split('/')[1]
+      : host === 'youtube.com' || host === 'youtube-nocookie.com'
+        ? url.searchParams.get('v') ?? url.pathname.match(/^\/(?:shorts|embed|live)\/([^/]+)/)?.[1]
+        : undefined;
+    if (id && /^[\w-]{11}$/.test(id)) {
+      return `https://www.youtube-nocookie.com/embed/${id}?autoplay=0&controls=0`;
+    }
+  } catch {
+    return value;
+  }
+  return value;
+}
+
 function detectKind(url: string): ItemKind {
   const u = url.split('?')[0].toLowerCase();
   if (u.startsWith('data:image/')) return 'image';
   if (u.startsWith('data:video/')) return 'video';
   if (/\.(png|jpe?g|gif|webp|avif|svg)$/.test(u)) return "image";
   if (/\.(mp4|webm|ogg|ogv|mov)(?:$|[?#])/.test(url.toLowerCase())) return "video";
-  if (/^(www\.)?(youtube\.com|youtu\.be|vimeo\.com)\//.test(u.replace(/^https?:\/\//, ''))) return 'video';
   return "site";
 }
 
@@ -246,12 +271,6 @@ function detectKind(url: string): ItemKind {
 const IDB_URL_PREFIX = 'idb://';
 const isIdbUrl = (u: string) => u.startsWith(IDB_URL_PREFIX);
 const idFromIdbUrl = (u: string) => u.slice(IDB_URL_PREFIX.length);
-async function maybeDeleteIdb(url: string) {
-  if (isIdbUrl(url)) {
-    try { await idbDeleteBlob(idFromIdbUrl(url)); } catch {}
-  }
-}
-
 // permissions + validation
 async function ensureClipboardReadPermission(): Promise<void> {
   try {
@@ -530,17 +549,6 @@ async function idbGetBlob(id: string): Promise<Blob | null> {
   });
   db.close();
   return blob;
-}
-
-async function idbDeleteBlob(id: string): Promise<void> {
-  const db = await idbOpen();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(IDB_STORE, 'readwrite');
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-    tx.objectStore(IDB_STORE).delete(id);
-  });
-  db.close();
 }
 
 // === fast occupancy: grid + prefix sums (O(1) проверка прямоугольника) ===
@@ -1376,19 +1384,32 @@ function reflowMoodboard(prev: SBItem[], W:number, H:number, intensity100:number
 function shuffleMoodboard(prev: SBItem[], W:number, H:number, intensity100:number): SBItem[] | null {
   const items = prev.filter(Boolean);
   const t = Math.min(1, Math.max(0, intensity100/100));
+  const previousById = new Map(items.map(item => [item.id, item]));
+  const changed = (layout: SBItem[]) => layout.some(item => {
+    const before = previousById.get(item.id);
+    return before && (before.gx !== item.gx || before.gy !== item.gy || before.gw !== item.gw || before.gh !== item.gh);
+  });
+  const usable = (layout: SBItem[]) => changed(layout) && validMoodLayout(layout, items, W, H);
   try {
-    const first = layoutMoodboard(items, W, H, { fullFill:true, intensity:t });
-    const stretched = stretchToCanvasEdges(first, W, H);
-    if (validMoodLayout(stretched, items, W, H)) return stretched;
-
-    const retry = layoutMoodboard(items, W, H, { fullFill:true, intensity:t });
-    if (validMoodLayout(retry, items, W, H)) return retry;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const layout = layoutMoodboard(items, W, H, { fullFill: true, intensity: t });
+      const stretched = stretchToCanvasEdges(layout, W, H);
+      if (usable(stretched)) return stretched;
+      if (usable(layout)) return layout;
+    }
     const safe = partitionMoodboard(items, W, H, true);
-    if (safe) return safe;
-  } catch (e) {
-    console.error('[moodboard/shuffle] layout failed:', e);
+    if (safe && changed(safe)) return safe;
+  } catch (error) {
+    console.error('[moodboard/shuffle] layout failed:', error);
   }
-  return validMoodLayout(prev, items, W, H) ? prev.map(item => ({ ...item })) : null;
+  if (!validMoodLayout(items, items, W, H)) return null;
+  if (items.length < 2) return prev;
+
+  // If aspect-based sorting reproduced the same layout, rotate the existing slots.
+  return items.map((item, index) => {
+    const { gx, gy, gw, gh } = items[(index + 1) % items.length];
+    return { ...item, gx, gy, gw, gh };
+  });
 }
 
 
@@ -1759,11 +1780,11 @@ function AppInner() {
   }
 
   function setItemsUndo(updater: (prev:SBItem[]) => SBItem[]) {
-    editRevisionRef.current++;
-    boardEditRevisionRef.current[boardRef.current]++;
     const prev = itemsRef.current;
     const next = updater(prev);
     if (next === prev) return;
+    editRevisionRef.current++;
+    boardEditRevisionRef.current[boardRef.current]++;
     pushHistory(prev);
     itemsRef.current = next;
     setItems(next);
@@ -2290,11 +2311,11 @@ function AppInner() {
         setItemsUndo(arr => arr.map(i => i.id === id ? { ...i, approved: !i.approved } : i));
       }
       if (e.key === "Delete" || e.key === "Backspace") {
-        setItemsUndo(arr => {
-          const target = arr.find(item => item.id === selectedId) ?? arr[arr.length - 1];
-          const next = arr.filter(item => item !== target);
-          return boardRef.current==='moodboard' ? (reflowMoodboard(next, WRef.current, HRef.current, moodShuffleIntensity) ?? next) : next;
-        });
+        e.preventDefault();
+        if (e.repeat) return;
+        const current = itemsRef.current;
+        const target = current.find(item => item.id === selectedId) ?? current[current.length - 1];
+        if (target) deleteTile(target.id);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -2526,10 +2547,19 @@ function AppInner() {
     } finally { setSavingBoard(false); }
   }
 
-  const deleteTile = useTileHandler((id: string) => setItemsUndo(arr => {
-    const next = arr.filter(item => item.id !== id);
-    return board === 'moodboard' ? reflowMoodboard(next, W, H, moodShuffleIntensity) ?? next : next;
-  }));
+  const deleteTile = useTileHandler((id: string) => {
+    const target = itemsRef.current.find(item => item.id === id);
+    if (!target) return;
+    if (target.approved) {
+      showToast('Unapprove this item before deleting it.', 'err');
+      return;
+    }
+    if (!window.confirm('Delete this item?')) return;
+    setItemsUndo(items => {
+      const next = items.filter(item => item.id !== id);
+      return board === 'moodboard' ? reflowMoodboard(next, W, H, moodShuffleIntensity) ?? next : next;
+    });
+  });
   const swapTiles = useTileHandler((sourceId: string, targetId: string) => {
     setItemsUndo(items => {
       const source = items.find(item => item.id === sourceId);
@@ -2776,23 +2806,6 @@ function AppInner() {
 }
 
 
-function videoEmbedUrl(value: string) {
-  try {
-    const url = new URL(value);
-    const host = url.hostname.replace(/^www\./, '');
-    if (host === 'youtube.com' || host === 'youtu.be') {
-      const id = host === 'youtu.be' ? url.pathname.slice(1) : url.searchParams.get('v') ?? url.pathname.match(/^\/(?:shorts|embed)\/([^/]+)/)?.[1];
-      if (id && /^[\w-]{11}$/.test(id)) return `https://www.youtube-nocookie.com/embed/${id}`;
-    }
-    if (host === 'vimeo.com') {
-      const id = url.pathname.match(/^\/(\d+)/)?.[1];
-      if (id) return `https://player.vimeo.com/video/${id}`;
-    }
-  } catch {
-    return undefined;
-  }
-}
-
 const Tile = React.memo(function Tile({
   item, onDelete, onApprove, onMediaView, onSwap, spaceHeld, ctrlHeld, isMoodboard,
   selected, onSelect, onEdgeDrag, onEdgeDragEnd
@@ -2817,7 +2830,7 @@ const Tile = React.memo(function Tile({
   const mediaZoom = view.zoom;
   const setMediaZoom = (change: (zoom: number) => number) => onMediaView(item.id, { ...view, zoom: change(mediaZoom) });
   const [videoFailed, setVideoFailed] = useState(false);
-  const videoEmbed = item.kind === 'video' ? videoEmbedUrl(item.url) : undefined;
+  const kind = item.kind === 'video' && isHostedVideoPage(item.url) ? 'site' : item.kind;
   const mediaTransform = { transform: `translate(${view.x}%, ${view.y}%) scale(${mediaZoom / 100})` };
   const [hovered, setHovered] = useState(false);
   const [iframeActive, setIframeActive] = useState(false);
@@ -2825,8 +2838,11 @@ const Tile = React.memo(function Tile({
   const rootRef = useRef<HTMLDivElement | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
 
-  const [moveMode, setMoveMode] = useState(false);
+  const [dragMode, setDragMode] = useState<'move' | 'pan' | null>(null);
+  const moveMode = selected && dragMode === 'move';
+  const panMode = selected && dragMode === 'pan';
   const swapTarget = useRef<HTMLElement | null>(null);
+  const suppressMoveClick = useRef(false);
   const swapStart = useRef<{ x: number; y: number } | null>(null);
 
   function targetAt(x: number, y: number) {
@@ -2840,9 +2856,44 @@ const Tile = React.memo(function Tile({
   }
 
   useEffect(() => {
-    if (!selected) setMoveMode(false);
+    if (!selected) setDragMode(null);
     return clearSwapTarget;
   }, [selected]);
+
+  const tileSwapHandlers: React.HTMLAttributes<HTMLElement> = {
+    onPointerDown(event) {
+      if (event.button !== 0 || !event.isPrimary || spaceHeld || ctrlHeld) return;
+      suppressMoveClick.current = false;
+      event.stopPropagation();
+      swapStart.current = { x: event.clientX, y: event.clientY };
+      event.currentTarget.setPointerCapture(event.pointerId);
+    },
+    onPointerMove(event) {
+      const start = swapStart.current;
+      if (!start || !event.currentTarget.hasPointerCapture(event.pointerId)) return;
+      if (Math.hypot(event.clientX - start.x, event.clientY - start.y) < 4) return;
+      suppressMoveClick.current = true;
+      setDragMode('move');
+      const target = targetAt(event.clientX, event.clientY);
+      if (target === swapTarget.current) return;
+      clearSwapTarget();
+      swapTarget.current = target;
+      target?.setAttribute('data-swap-target', '');
+    },
+    onPointerUp(event) {
+      const start = swapStart.current;
+      if (!start || !event.currentTarget.hasPointerCapture(event.pointerId)) return;
+      if (!suppressMoveClick.current && Math.hypot(event.clientX - start.x, event.clientY - start.y) < 4) return;
+      suppressMoveClick.current = true;
+      setDragMode('move');
+      const targetId = targetAt(event.clientX, event.clientY)?.dataset.tileId;
+      if (targetId) onSwap(item.id, targetId);
+    },
+    onLostPointerCapture() {
+      swapStart.current = null;
+      clearSwapTarget();
+    },
+  };
 
   const scrollKey = `sb:iframeScroll:${item.url}`;
 
@@ -2942,14 +2993,6 @@ const Tile = React.memo(function Tile({
     };
   }, [iframeActive]);
 
-  // подтверждение удаления
-  async function handleDelete() {
-        if (window.confirm("Delete this item?")) {
-      await maybeDeleteIdb(item.url);
-      onDelete(item.id);
-    }
-  }
-
   const left = item.gx * GRID;
   const top = item.gy * GRID;
   const width  = item.gw * GRID;
@@ -3033,10 +3076,10 @@ const Tile = React.memo(function Tile({
       data-selected={selected}
       data-tile-id={item.id}
       tabIndex={0}
-      aria-label={`${item.kind} tile`}
+      aria-label={`${kind} tile`}
       onFocus={() => onSelect(item.id)}
       onPointerDownCapture={event => { if (event.button === 0 && !spaceHeld && !ctrlHeld) onSelect(item.id); }}
-      onDoubleClick={event => { if (!moveMode && item.kind === "site" && !(event.target as Element).closest('.sb-tile-hud')) setIframeActive(v => !v); }}
+      onDoubleClick={event => { if (!moveMode && !panMode && kind === "site" && !(event.target as Element).closest('.sb-tile-hud')) setIframeActive(v => !v); }}
       style={{ left, top, width, height }}
       className={
         "group absolute overflow-hidden " +
@@ -3046,19 +3089,35 @@ const Tile = React.memo(function Tile({
             (item.approved ? "ring-4 ring-emerald-500" : ""))
       }
     >
-      {(selected || hovered) && <div className="sb-tile-hud" role="group" aria-label="Media actions"
-        style={{ transform: 'scale(var(--tile-inverse-scale))', transformOrigin: 'top right' }}>
-        <Button className="sb-tile-hud-button" size="md" icon={<StyleboardIcon name="zoomOut" />} aria-label="Zoom out media" title="Zoom out media" disabled={mediaZoom === 50} onClick={() => setMediaZoom(value => Math.max(50, value - 10))} />
-        <Button className="sb-tile-hud-button" size="md" icon={<StyleboardIcon name="zoomIn" />} aria-label="Zoom in media" title="Zoom in media" disabled={mediaZoom === 300} onClick={() => setMediaZoom(value => Math.min(300, value + 10))} />
-        {selected && <Button className="sb-tile-hud-button sb-tile-move-toggle" size="md" icon={<StyleboardIcon name="move" />} aria-label="Move tile" aria-pressed={moveMode} title="Toggle tile move mode" onClick={() => setMoveMode(active => !active)} />}
-        {selected && !moveMode && item.kind !== 'image' && <Button className="sb-tile-hud-button sb-media-pan" size="md" icon={<Hand size={16} strokeWidth={1} absoluteStrokeWidth className="sb-control-icon" aria-hidden="true" />} aria-label="Drag to reposition media" title="Drag to reposition media inside tile" {...mediaPanHandlers} />}
-        <Button className="sb-tile-hud-button" size="md" icon={<StyleboardIcon name="copy" />} aria-label="Copy link" title="Copy link" onClick={() => navigator.clipboard.writeText(item.url)} />
-        <Button className="sb-tile-hud-button" size="md" icon={<StyleboardIcon name="check" />} aria-label={item.approved ? 'Unapprove item' : 'Approve item'} aria-pressed={item.approved} title={item.approved ? 'Unapprove' : 'Approve'} onClick={() => onApprove(item.id)} />
-        <Button className="sb-tile-hud-button" size="md" icon={<StyleboardIcon name="trash" />} tint={item.approved ? '#ff453a' : undefined} aria-label="Delete item" title="Delete" onClick={handleDelete} />
-      </div>}
+      {(selected || hovered) && <>
+        <div className="sb-tile-hud sb-tile-hud-top-left" role="group" aria-label="Media zoom"
+          style={{ transform: 'scale(var(--tile-inverse-scale))', transformOrigin: 'top left' }}>
+          <Button className="sb-tile-hud-button" size="md" icon={<StyleboardIcon name="zoomOut" />} aria-label="Zoom out media" title="Zoom out media" disabled={mediaZoom === 50} onClick={() => setMediaZoom(value => Math.max(50, value - 10))} />
+          <Button className="sb-tile-hud-button" size="md" icon={<StyleboardIcon name="zoomIn" />} aria-label="Zoom in media" title="Zoom in media" disabled={mediaZoom === 300} onClick={() => setMediaZoom(value => Math.min(300, value + 10))} />
+        </div>
+        <div className="sb-tile-hud sb-tile-hud-top-right" role="group" aria-label="Media reset"
+          style={{ transform: 'scale(var(--tile-inverse-scale))', transformOrigin: 'top right' }}>
+          <Button className="sb-tile-hud-button" size="md" icon={<StyleboardIcon name="reset" />} aria-label="Reset media view" title="Reset media view" disabled={view.zoom === 100 && view.x === 0 && view.y === 0} onClick={() => onMediaView(item.id, { zoom: 100, x: 0, y: 0 })} />
+        </div>
+        <div className="sb-tile-hud sb-tile-hud-bottom-left" role="group" aria-label="Media movement"
+          style={{ transform: 'scale(var(--tile-inverse-scale))', transformOrigin: 'bottom left' }}>
+          <Button className="sb-tile-hud-button sb-tile-drag-toggle" size="md" icon={<Hand size={16} strokeWidth={1} absoluteStrokeWidth className="sb-control-icon" aria-hidden="true" />} aria-label="Pan media" aria-pressed={panMode} title="Move content inside tile" onClick={() => { onSelect(item.id); setDragMode(panMode ? null : 'pan'); }} />
+          <Button className="sb-tile-hud-button sb-tile-drag-toggle" size="md" icon={<StyleboardIcon name="move" />} aria-label="Move tile" aria-pressed={moveMode} title="Swap tile positions" {...tileSwapHandlers} onClick={event => {
+            if (event.detail !== 0 && suppressMoveClick.current) return;
+            onSelect(item.id);
+            setDragMode(moveMode ? null : 'move');
+          }} />
+        </div>
+        <div className="sb-tile-hud sb-tile-hud-bottom-right" role="group" aria-label="Media actions"
+          style={{ transform: 'scale(var(--tile-inverse-scale))', transformOrigin: 'bottom right' }}>
+          <Button className="sb-tile-hud-button" size="md" icon={<StyleboardIcon name="copy" />} aria-label="Copy link" title="Copy link" onClick={() => navigator.clipboard.writeText(item.url)} />
+          <Button className="sb-tile-hud-button sb-tile-approve" tint="#30d158" size="md" icon={<StyleboardIcon name="check" />} aria-label={item.approved ? 'Unapprove item' : 'Approve item'} aria-pressed={item.approved} title={item.approved ? 'Unapprove' : 'Approve'} onClick={() => onApprove(item.id)} />
+          <Button className="sb-tile-hud-button sb-tile-delete" size="md" icon={<StyleboardIcon name="trash" />} tint="#ff453a" disabled={item.approved} aria-label="Delete item" title={item.approved ? 'Unapprove before deleting' : 'Delete'} onClick={() => onDelete(item.id)} />
+        </div>
+      </>}
 
       {!isMoodboard && item.approved && (
-        <div className="absolute -left-8 top-4 -rotate-45 bg-emerald-500 text-emerald-950 text-[10px] font-bold px-8 py-1 shadow z-20">APPROVED</div>
+        <div className="pointer-events-none absolute -right-8 top-4 rotate-45 bg-emerald-500 text-emerald-950 text-[10px] font-bold px-8 py-1 shadow z-20">APPROVED</div>
       )}
 
       {/* Внутренняя зелёная обводка для moodboard */}
@@ -3068,50 +3127,46 @@ const Tile = React.memo(function Tile({
       )}
 
       <div className="w-full h-full relative">
-        {!loaded && item.kind !== 'video' && <Skeleton />}
-        <div className={`${loaded || item.kind === 'video' ? "opacity-100" : "opacity-0"} transition-opacity duration-300 w-full h-full`}>
-          {item.kind === "image" ? (
+        {!loaded && kind !== 'video' && <Skeleton />}
+        <div className={`${loaded || kind === 'video' ? "opacity-100" : "opacity-0"} transition-opacity duration-300 w-full h-full`}>
+          {kind === "image" ? (
             <img
               src={resolvedSrc || ''}
               alt=""
               className="w-full h-full object-cover bg-black"
               style={mediaTransform}
               draggable={false}
-              {...mediaPanHandlers}
               decoding="async"
               loading="lazy"
               onLoad={()=>setLoaded(true)}
               onError={()=>setLoaded(true)}
             />
-          ) : item.kind === "video" ? (
+          ) : kind === "video" ? (
             <div className="relative h-full w-full bg-black">
-              {!videoFailed && (videoEmbed ? (
-                <iframe src={videoEmbed} title="Video preview" loading="lazy" allowFullScreen className="h-full w-full" style={mediaTransform} />
-              ) : (
-                <video src={item.url} controls playsInline preload="metadata" className="h-full w-full object-contain" style={mediaTransform} onError={() => setVideoFailed(true)} />
-              ))}
-              <a href={item.url} target="_blank" rel="noreferrer" className="absolute bottom-1 right-1 z-10 rounded bg-black/70 px-2 py-1 text-sm underline">Open video link ↗</a>
+              {!videoFailed && <video src={item.url} controls autoPlay={false} playsInline preload="metadata" className="h-full w-full object-contain" style={mediaTransform} onError={() => setVideoFailed(true)} />}
+              <a href={item.url} target="_blank" rel="noreferrer" className="absolute top-1 left-1/2 -translate-x-1/2 z-10 rounded bg-black/70 px-2 py-1 text-sm underline">Open video link ↗</a>
             </div>
           ) : (
             <div className="absolute inset-x-0 top-[4px] bottom-[4px]">
               <iframe
                 ref={iframeRef}
-                src={item.url}
+                src={siteFrameUrl(item.url)}
                 title={item.url}
+                referrerPolicy="strict-origin-when-cross-origin"
                 loading="lazy"
                 className="w-full h-full bg-black"
                 style={{
                   ...mediaTransform,
-                  pointerEvents: (iframeActive && !spaceHeld && !ctrlHeld && !matchMedia('(pointer: coarse)').matches) ? 'auto' : 'none'
+                  pointerEvents: (iframeActive && !moveMode && !panMode && !spaceHeld && !ctrlHeld && !matchMedia('(pointer: coarse)').matches) ? 'auto' : 'none'
                 }}
                 onLoad={() => {
                   setLoaded(true);
                   tryAttachScrollHandlers(); // восстановим скролл, если возможно
                 }}
               />
-              <a className="sb-mobile-site-open" href={item.url} target="_blank" rel="noreferrer" onPointerDown={event => event.stopPropagation()} onClick={event => event.stopPropagation()}>Open site ↗</a>
+              <a className={isHostedVideoPage(item.url) ? "sb-hosted-site-open" : "sb-mobile-site-open"} href={item.url} target="_blank" rel="noreferrer" onPointerDown={event => event.stopPropagation()} onClick={event => event.stopPropagation()}>Open site ↗</a>
               {/* Подсказка поверх, когда iframe неактивен или заблокирован панорамой/зумом */}
-              {(!iframeActive || spaceHeld || ctrlHeld) && (
+              {(!iframeActive || moveMode || panMode || spaceHeld || ctrlHeld) && (
                 <div className="absolute bottom-1 left-1 pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity">
                   <div className="sb-iframe-hint px-3 py-1.5 text-xs rounded-md bg-neutral-950/70 border border-neutral-800 text-neutral-200">
                     Double-click to activate this embedded site
@@ -3123,34 +3178,13 @@ const Tile = React.memo(function Tile({
         </div>
       </div>
 
-      {selected && moveMode && !spaceHeld && !ctrlHeld && (
-        <div className="sb-tile-swap-overlay" aria-hidden="true"
-          onPointerDown={event => {
-            if (event.button !== 0 || !event.isPrimary) return;
-            event.preventDefault();
-            event.stopPropagation();
-            swapStart.current = { x: event.clientX, y: event.clientY };
-            event.currentTarget.setPointerCapture(event.pointerId);
-          }}
-          onPointerMove={event => {
-            if (!swapStart.current || !event.currentTarget.hasPointerCapture(event.pointerId)) return;
-            clearSwapTarget();
-            swapTarget.current = targetAt(event.clientX, event.clientY);
-            swapTarget.current?.setAttribute('data-swap-target', '');
-          }}
-          onPointerUp={event => {
-            const start = swapStart.current;
-            if (!start || !event.currentTarget.hasPointerCapture(event.pointerId)) return;
-            const targetId = targetAt(event.clientX, event.clientY)?.dataset.tileId;
-            if (targetId && Math.hypot(event.clientX - start.x, event.clientY - start.y) >= 4) onSwap(item.id, targetId);
-          }}
-          onLostPointerCapture={() => {
-            swapStart.current = null;
-            clearSwapTarget();
-          }}
-        />
+      {panMode && !spaceHeld && !ctrlHeld && (
+        <div className="sb-tile-swap-overlay" aria-hidden="true" {...mediaPanHandlers} />
       )}
-      {selected && !moveMode && <>
+      {moveMode && !spaceHeld && !ctrlHeld && (
+        <div className="sb-tile-swap-overlay" aria-hidden="true" {...tileSwapHandlers} />
+      )}
+      {selected && !moveMode && !panMode && <>
         {resizeHandle('left')}{resizeHandle('right')}
         {resizeHandle(undefined, 'up')}{resizeHandle(undefined, 'down')}
         {resizeHandle('left', 'up')}{resizeHandle('right', 'up')}
