@@ -5,7 +5,7 @@ import { createPortal } from 'react-dom';
 import { frameBetweenChrome, placeCompactTileControls, type StageFrame } from './editor-overlays';
 import { copyTileLink, copyTileMedia } from './media-clipboard';
 import { hasTileGaps, sameTileGeometry, shuffleTilesByStrength } from './shuffle';
-import { LARGE_MOODBOARD_THRESHOLD, layoutLargeMoodboard } from './mood-layout';
+import { LARGE_MOODBOARD_THRESHOLD, layoutLargeMoodboard, reseedDenseMoodboard } from './mood-layout';
 import { useVisibleTiles } from './useVisibleTiles';
 import { ViewportOverview } from './ViewportOverview';
 import { screenToWorld, worldToScreen, zoomAtScreenPoint } from './viewport-engine';
@@ -1447,6 +1447,10 @@ function shuffleMoodboard(prev: SBItem[], canvas: CanvasSize, intensity: number)
   // The normal path moves disjoint seams in place, keeping the occupied
   // area exact. Irregular old mosaics can have no movable full-width edge.
   const reshaped = shuffleTilesByStrength(prev, columns, rows, intensity);
+  if (reshaped && intensity > 40) {
+    const reseeded = reseedDenseMoodboard(prev, reshaped, intensity, getAspect);
+    if (reseeded) return reseeded;
+  }
   if (reshaped && (reshaped !== prev || hasTileGaps(prev))) return reshaped;
 
   // Repartition only the occupied cluster in the exceptional case. Expanding

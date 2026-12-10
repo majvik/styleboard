@@ -111,14 +111,16 @@ export function hasTileGaps(items: readonly Slot[]) {
 
 type Footprint = { minX: number; minY: number; maxX: number; maxY: number; index: number };
 
-function reshapeSparseTiles<T extends Slot>(items: T[], width: number, height: number, power: number, seed: number) {
+function reshapeSparseTiles<T extends Slot>(
+  items: T[], width: number, height: number, power: number, seed: number, eligible?: (index: number) => boolean,
+) {
   const tree = new RBush<Footprint>();
   const footprints = items.map(({ gx, gy, gw, gh }, index) => ({ minX: gx, minY: gy, maxX: gx + gw, maxY: gy + gh, index }));
   tree.load(footprints);
   const ranks = items.map(({ id, gx, gy, gw, gh }, index) => ({
     index, rank: tieHash(id, seed ^ Math.imul(gx + gw, 197) ^ Math.imul(gy + gh, 113)),
-  })).sort((a, b) => a.rank - b.rank || a.index - b.index);
-  let budget = Math.ceil(items.length * power);
+  })).filter(({ index }) => !eligible || eligible(index)).sort((a, b) => a.rank - b.rank || a.index - b.index);
+  let budget = Math.ceil(ranks.length * power);
   let out: T[] | undefined;
   for (const { index, rank } of ranks) {
     if (!budget) break;
@@ -189,6 +191,12 @@ export function shuffleTilesByStrength<T extends Slot>(
     const swap = difference === 0 || ((rank & 2) !== 0 && difference * delta > 0);
     out[first] = { ...a, ...(swap ? secondBox : firstBox) };
     out[second] = { ...b, ...(swap ? firstBox : secondBox) };
+  }
+  if (power > 0.60 && budget * 2 < items.length && hasTileGaps(items)) {
+    // At higher intensities also reach unpaired cards, still only via free
+    // adjacent edges. A gapped board never repacks through its empty space.
+    return reshapeSparseTiles(out, width, height, (power - 0.60) / 0.40, seed ^ 0x9e3779b9,
+      index => out[index] === items[index]);
   }
   return out;
 }

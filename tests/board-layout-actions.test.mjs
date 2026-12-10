@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { createSourceFile, forEachChild, isFunctionDeclaration, ScriptTarget, transpileModule } from 'typescript';
 import { CANVAS_RATIO, MAX_ARTBOARD_SIDE, containingCanvas, proportionalSize, validCanvasSize } from '../src/editor-artboard.ts';
-import { layoutLargeMoodboard } from '../src/mood-layout.ts';
+import { layoutLargeMoodboard, reseedDenseMoodboard } from '../src/mood-layout.ts';
 import { placeTile } from '../src/placement.ts';
 import { hasTileGaps, sameTileGeometry, shuffleTilesByStrength } from '../src/shuffle.ts';
 
@@ -29,7 +29,7 @@ const js = transpileModule(definitions.join('\n') + '\n({' + exported + '});', {
 function load(state = {}) {
   return runInNewContext(js, {
     GRID: 16, GUTTER: 1, CANVAS_RATIO, MAX_ARTBOARD_SIDE, containingCanvas, proportionalSize,
-    validCanvasSize, layoutLargeMoodboard, placeTile, hasTileGaps, sameTileGeometry, shuffleTilesByStrength, getAspect: tile => tile.natR ?? 4 / 3,
+    validCanvasSize, layoutLargeMoodboard, reseedDenseMoodboard, placeTile, hasTileGaps, sameTileGeometry, shuffleTilesByStrength, getAspect: tile => tile.natR ?? 4 / 3,
     ...state,
   });
 }
@@ -71,7 +71,7 @@ test('actual Shuffle action uses default 40 and a typed zero is a true no-op', (
     const src = js.replace('async function runHeavy(', 'async function sharedRunHeavy(');
     return runInNewContext(src, {
       GRID: 16, CANVAS_RATIO, MAX_ARTBOARD_SIDE, proportionalSize, validCanvasSize, shuffleTilesByStrength,
-      layoutLargeMoodboard, hasTileGaps, sameTileGeometry, getAspect: tile => tile.natR, ...state,
+      layoutLargeMoodboard, reseedDenseMoodboard, hasTileGaps, sameTileGeometry, getAspect: tile => tile.natR, ...state,
     })[action]();
   };
   call('shuffleFill', state);
@@ -161,7 +161,60 @@ test('only a packed board with no neighboring room is a saturated no-op', () => 
   assert.ok(moved.some(item => item.gw > 1 || item.gh > 1));
 });
 
-test('Collect keeps a near-origin cluster on a 65,536 px board and is idempotent on this cluster', () => {
+test('dense Shuffle progresses toward historical broad movement without distorting large cards', () => {
+  // Seeded local measurements of main@66a10deb at strength 100:
+  // 8 cards: median travel 0.305 (0.207–0.439), 24: 0.349 (0.292–0.390),
+  // 128: 0.361 (0.348–0.362), with a much more even large-board area fallback.
+  const { shuffleMoodboard } = load();
+  const diag = Math.hypot(240, 135);
+  for (const [cols, rows] of [[4, 2], [6, 4], [16, 8]]) {
+    const before = Array.from({ length: cols * rows }, (_, i) => {
+      const col = i % cols, row = Math.floor(i / cols);
+      const left = Math.floor(col * 240 / cols), top = Math.floor(row * 135 / rows);
+      return { ...tile('m' + i, left, top, Math.floor((col + 1) * 240 / cols) - left,
+        Math.floor((row + 1) * 135 / rows) - top), natR: [0.58, 0.78, 1, 1.25, 1.5, 1.75][i % 6] };
+    });
+    const length = before.length;
+    const footprint = new Set(slots(before));
+    let previous = 0;
+    for (const power of [10, 40, 70, 100]) {
+      const after = shuffleMoodboard(before, mood, power);
+      assertSafe(before, after, 240, 135);
+      assert.equal(after.reduce((sum, item) => sum + item.gw * item.gh, 0), 240 * 135);
+      assert.notDeepEqual(slots(after), slots(before));
+      const travel = after.reduce((sum, tile, i) => {
+        const old = before[i];
+        return sum + Math.hypot(tile.gx + tile.gw / 2 - old.gx - old.gw / 2, tile.gy + tile.gh / 2 - old.gy - old.gh / 2);
+      }, 0) / (diag * length);
+      assert.ok(travel > previous, JSON.stringify({ length, power, travel, previous }));
+      previous = travel;
+      if (power !== 100) continue;
+      assert.ok(travel >= 0.28 && travel <= 0.44, JSON.stringify({ length, travel }));
+      assert.ok(slots(after).filter(box => !footprint.has(box)).length >= length * 0.85);
+      const meanAreaDelta = after.reduce((sum, tile, i) =>
+        sum + Math.abs(Math.log(tile.gw * tile.gh / (before[i].gw * before[i].gh))), 0) / length;
+      assert.ok(length < 96 ? meanAreaDelta > 0.22 && meanAreaDelta < 1.08 : meanAreaDelta < 0.32,
+        JSON.stringify({ length, meanAreaDelta }));
+    }
+  }
+});
+
+test('high Shuffle in a gapped group also reshapes unpaired cards while preserving the long divide', () => {
+  const size = { w: 65536, h: 36864 };
+  const before = [
+    tile('left', 28, 12, 8, 8), tile('right', 36, 12, 8, 8),
+    ...Array.from({ length: 10 }, (_, i) => tile('isolated' + i, 1000 + i * 18, 30, 8, 8)),
+  ];
+  const { shuffleMoodboard } = load();
+  const low = shuffleMoodboard(before, size, 40), high = shuffleMoodboard(before, size, 100);
+  assertSafe(before, high, 1180, 50);
+  const resized = result => result.filter((item, index) => item.gw !== before[index].gw || item.gh !== before[index].gh).length;
+  assert.ok(resized(high) > resized(low));
+  assert.ok(resized(high) >= 10);
+  assert.ok(high.slice(0, 2).every(item => item.gx + item.gw <= 44));
+  assert.ok(high.slice(2).every(item => item.gx >= 997 && item.gw <= 11 && item.gh <= 11));
+});
+
 test('Shuffle changes sizes locally without filling a 1,000-cell intentional gap', () => {
   const size = { w: 65536, h: 36864 };
   const before = [tile('near', 0, 100, 2, 2), tile('far', 1000, 100, 2, 2)];
@@ -179,6 +232,7 @@ test('Shuffle changes sizes locally without filling a 1,000-cell intentional gap
   assert.equal(delta(high), 2);
 });
 
+test('Collect keeps a near-origin cluster on a 65,536 px board and is idempotent on this cluster', () => {
   const before = [tile('a', 100, 100), tile('b', 126, 115)];
   const { collectStyleboard } = load();
   const after = collectStyleboard(before, largeStyle);
