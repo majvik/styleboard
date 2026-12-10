@@ -6,7 +6,7 @@ import { createSourceFile, forEachChild, isFunctionDeclaration, ScriptTarget, tr
 import { CANVAS_RATIO, MAX_ARTBOARD_SIDE, containingCanvas, proportionalSize, validCanvasSize } from '../src/editor-artboard.ts';
 import { layoutLargeMoodboard } from '../src/mood-layout.ts';
 import { placeTile } from '../src/placement.ts';
-import { shuffleTilesByStrength } from '../src/shuffle.ts';
+import { hasTileGaps, sameTileGeometry, shuffleTilesByStrength } from '../src/shuffle.ts';
 
 const source = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
 const parsed = createSourceFile('App.tsx', source, ScriptTarget.Latest, true);
@@ -29,7 +29,7 @@ const js = transpileModule(definitions.join('\n') + '\n({' + exported + '});', {
 function load(state = {}) {
   return runInNewContext(js, {
     GRID: 16, GUTTER: 1, CANVAS_RATIO, MAX_ARTBOARD_SIDE, containingCanvas, proportionalSize,
-    validCanvasSize, layoutLargeMoodboard, placeTile, shuffleTilesByStrength, getAspect: tile => tile.natR ?? 4 / 3,
+    validCanvasSize, layoutLargeMoodboard, placeTile, hasTileGaps, sameTileGeometry, shuffleTilesByStrength, getAspect: tile => tile.natR ?? 4 / 3,
     ...state,
   });
 }
@@ -59,36 +59,40 @@ function assertSafe(before, after, cols, rows, gap = 0) {
 
 test('actual Shuffle action uses default 40 and a typed zero is a true no-op', () => {
   const tiles = Array.from({ length: 10 }, (_, i) => tile(String(i), i * 4, 0, 4, 4));
-  let output, queued = 0;
+  let output, queued = 0, transactions = 0;
   const state = {
     moodShuffleIntensity: 40, intensityDraft: null,
     canvasByBoardRef: { current: { moodboard: mood } },
     runHeavy: (label, job) => { assert.equal(label, 'shuffle'); queued++; job(); },
-    setItemsUndo: update => { output = update(tiles); }, showToast() {},
+    setItemsUndo: update => { transactions++; output = update(tiles); }, showToast() {},
   };
   // Only inject the scheduler here; the action and geometry are App's real functions.
   const call = (action, state) => {
     const src = js.replace('async function runHeavy(', 'async function sharedRunHeavy(');
     return runInNewContext(src, {
-      GRID: 16, CANVAS_RATIO, MAX_ARTBOARD_SIDE, proportionalSize, validCanvasSize, shuffleTilesByStrength, ...state,
+      GRID: 16, CANVAS_RATIO, MAX_ARTBOARD_SIDE, proportionalSize, validCanvasSize, shuffleTilesByStrength,
+      layoutLargeMoodboard, hasTileGaps, sameTileGeometry, getAspect: tile => tile.natR, ...state,
     })[action]();
   };
   call('shuffleFill', state);
   assert.equal(queued, 1);
-  assert.equal(output.filter((item, index) => item.gx !== tiles[index].gx).length, 4);
+  assert.notDeepEqual(slots(output), slots(tiles));
+  assert.ok(output.some((item, index) => item.gw !== tiles[index].gw || item.gh !== tiles[index].gh));
   call('shuffleFill', { ...state, intensityDraft: '0' });
   assert.equal(queued, 1);
+  assert.equal(transactions, 1);
   assert.match(source, /disabled: heavyBusy \|\| heavyCooldown, onSelect: shuffleFill/);
 });
 
-test('Shuffle preserves legacy nonoverlapping slots outside the local preference', () => {
+test('Shuffle reshapes legacy nonoverlapping slots near their positions outside the local preference', () => {
   const before = [tile('a', 210, 0), tile('b', 229, 0), tile('legacy', 249, 0)];
   assert.equal(shuffleTilesByStrength(before, 240, 135, 40), null);
   const { shuffleMoodboard } = load();
   const after = shuffleMoodboard(before, mood, 40);
   assertSafe(before, after, 261, 135);
-  assert.deepEqual(slots(after), slots(before));
-  assert.notDeepEqual(Array.from(after, x => x.gx), Array.from(before, x => x.gx));
+  assert.notDeepEqual(slots(after), slots(before));
+  assert.ok(after.every(item => item.gx >= 208 && item.gy >= 0 && item.gy + item.gh <= 14));
+  assert.ok(after.some(item => item.gx + item.gw > 240));
   assert.equal(mood.w, 3840);
 });
 
@@ -102,14 +106,79 @@ test('explicit positive Shuffle safely repairs overlap, negative or fractional l
   const low = shuffleMoodboard(before, mood, 20), high = shuffleMoodboard(before, mood, 100);
   assertSafe(before, low, 240, 135);
   assertSafe(before, high, 240, 135);
-  assert.deepEqual(slots(low), slots(high));
+  assert.notDeepEqual(slots(low), slots(high));
   assert.notDeepEqual(Array.from(low, item => item.gx + ',' + item.gy), Array.from(high, item => item.gx + ',' + item.gy));
   assert.deepEqual(Array.from(low), Array.from(shuffleMoodboard(before, mood, 20)));
   assert.equal(shuffleMoodboard([before[0], tile('far', 4096, 0)], mood, 40), null);
   assert.equal(shuffleMoodboard([before[0], before[0]], mood, 40), null);
 });
 
+
+test('65k Moodboard reshapes a sparse near-origin pinwheel without moving its cluster', () => {
+  const size = Object.freeze({ w: 65536, h: 36864 });
+  const a = 100, b = 105, unit = 8;
+  const from = [
+    [0, 0, 2, 1], [2, 0, 1, 2], [1, 2, 2, 1], [0, 1, 1, 2], [1, 1, 1, 1],
+  ].map(([x, y, w, h], i) => tile(String(i), a + x * unit, b + y * unit, w * unit, h * unit));
+  assert.equal(shuffleTilesByStrength(from, 4096, 2304, 40), from);
+  const { shuffleMoodboard } = load();
+  const first = shuffleMoodboard(from, size, 40);
+  assertSafe(from, first, a + 3 * unit, b + 3 * unit);
+  assert.ok(first.every(item => item.gx >= a && item.gy >= b));
+  assert.equal(first.reduce((sum, item) => sum + item.gw * item.gh, 0), 9 * unit * unit);
+  assert.notDeepEqual(slots(first), slots(from));
+  assert.ok(first.some((item, index) => item.gw !== from[index].gw || item.gh !== from[index].gh));
+  const second = shuffleMoodboard(first, size, 40);
+  assert.notDeepEqual(slots(second), slots(first));
+  assert.equal(size.w, 65536);
+});
+
+test('the actual Moodboard action scales geometry strength above the 128-card threshold', () => {
+  const before = Array.from({ length: 17 * 9 }, (_, i) =>
+    tile(String(i), 80 + (i % 17) * 8, 70 + Math.floor(i / 17) * 6, 8, 6));
+  const { shuffleMoodboard } = load();
+  const low = shuffleMoodboard(before, mood, 10), high = shuffleMoodboard(before, mood, 100);
+  const delta = after => after.reduce((sum, item, i) => sum + Math.abs(item.gw - before[i].gw)
+    + Math.abs(item.gh - before[i].gh), 0);
+  assertSafe(before, high, 216, 124);
+  assert.ok(high.every(item => item.gx >= 80 && item.gy >= 70));
+  assert.notDeepEqual(slots(low), slots(before));
+  assert.notDeepEqual(slots(high), slots(low));
+  assert.ok(delta(high) > delta(low) && delta(low) > 0);
+});
+
+test('only a packed board with no neighboring room is a saturated no-op', () => {
+  const small = { w: 1792, h: 1008 };
+  const make = (width, height) => Array.from({ length: width * height }, (_, i) =>
+    tile(String(i), i % width, Math.floor(i / width), 1, 1));
+  const { shuffleMoodboard } = load();
+  const full = make(112, 63);
+  assert.equal(shuffleMoodboard(full, small, 100), full);
+  const compact = make(3, 2);
+  const moved = shuffleMoodboard(compact, small, 100);
+  assertSafe(compact, moved, 4, 3);
+  assert.notDeepEqual(slots(moved), slots(compact));
+  assert.ok(moved.some(item => item.gw > 1 || item.gh > 1));
+});
+
 test('Collect keeps a near-origin cluster on a 65,536 px board and is idempotent on this cluster', () => {
+test('Shuffle changes sizes locally without filling a 1,000-cell intentional gap', () => {
+  const size = { w: 65536, h: 36864 };
+  const before = [tile('near', 0, 100, 2, 2), tile('far', 1000, 100, 2, 2)];
+  const { shuffleMoodboard } = load();
+  const low = shuffleMoodboard(before, size, 10), high = shuffleMoodboard(before, size, 100);
+  const delta = after => after.reduce((sum, item, i) => sum + Math.abs(item.gw - before[i].gw)
+    + Math.abs(item.gh - before[i].gh), 0);
+  assertSafe(before, low, 1003, 104);
+  assertSafe(before, high, 1003, 104);
+  assert.ok(high[0].gx < 3 && high[1].gx >= 999);
+  assert.ok(high.every(item => item.gw <= 3 && item.gh <= 3));
+  assert.notDeepEqual(slots(low), slots(before));
+  assert.notDeepEqual(slots(high), slots(low));
+  assert.equal(delta(low), 1);
+  assert.equal(delta(high), 2);
+});
+
   const before = [tile('a', 100, 100), tile('b', 126, 115)];
   const { collectStyleboard } = load();
   const after = collectStyleboard(before, largeStyle);

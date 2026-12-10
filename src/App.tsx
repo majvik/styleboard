@@ -4,7 +4,7 @@ import { CANVAS_RATIO, MAX_ARTBOARD_SIDE, canvasFromCloud, canvasToCloud, contai
 import { createPortal } from 'react-dom';
 import { frameBetweenChrome, placeCompactTileControls, type StageFrame } from './editor-overlays';
 import { copyTileLink, copyTileMedia } from './media-clipboard';
-import { shuffleTilesByStrength } from './shuffle';
+import { hasTileGaps, sameTileGeometry, shuffleTilesByStrength } from './shuffle';
 import { LARGE_MOODBOARD_THRESHOLD, layoutLargeMoodboard } from './mood-layout';
 import { useVisibleTiles } from './useVisibleTiles';
 import { ViewportOverview } from './ViewportOverview';
@@ -1444,12 +1444,55 @@ function shuffleMoodboard(prev: SBItem[], canvas: CanvasSize, intensity: number)
     rows = Math.max(rows, Math.ceil(gy + gh));
   }
 
-  const shuffled = shuffleTilesByStrength(prev, columns, rows, intensity);
-  if (shuffled) return shuffled;
-  // Repair overlapping, fractional, or negative legacy slots only on this
-  // explicit command. This deterministic partition retains each item and field.
-  const repaired = layoutLargeMoodboard(prev, columns, rows, getAspect);
-  return repaired ? shuffleTilesByStrength(repaired, columns, rows, intensity) : null;
+  // The normal path moves disjoint seams in place, keeping the occupied
+  // area exact. Irregular old mosaics can have no movable full-width edge.
+  const reshaped = shuffleTilesByStrength(prev, columns, rows, intensity);
+  if (reshaped && (reshaped !== prev || hasTileGaps(prev))) return reshaped;
+
+  // Repartition only the occupied cluster in the exceptional case. Expanding
+  // just enough for overlapping old cards avoids moving a cluster to the
+  // center/edges of a much larger artboard. Do not edit saved dimensions.
+  let left = columns, top = rows, right = 0, bottom = 0;
+  for (const { gx, gy, gw, gh } of prev) {
+    left = Math.min(left, Math.floor(gx)); top = Math.min(top, Math.floor(gy));
+    right = Math.max(right, Math.ceil(gx + gw)); bottom = Math.max(bottom, Math.ceil(gy + gh));
+  }
+  left = Math.max(0, Math.min(columns - 1, left));
+  top = Math.max(0, Math.min(rows - 1, top));
+  let width = Math.max(1, right - left), height = Math.max(1, bottom - top);
+  if (width * height < prev.length) {
+    if (columns * rows < prev.length) return null;
+    const growth = Math.sqrt(prev.length / (width * height));
+    width = Math.min(columns, Math.ceil(width * growth));
+    height = Math.min(rows, Math.max(height, Math.ceil(prev.length / width)));
+    width = Math.min(columns, Math.max(width, Math.ceil(prev.length / height)));
+    left = Math.min(left, columns - width);
+    top = Math.min(top, rows - height);
+  }
+  if (reshaped && width * height === prev.length) {
+    // All occupied cells are 1×1. Only extend the immediate cluster, and
+    // report a real no-op when the entire available board is saturated.
+    if (width === columns && height === rows) return prev;
+    const extra = Math.max(1, Math.floor(Math.min(width, height) * 0.08 * Math.min(1, intensity / 100)));
+    if (width < columns && (height === rows || width <= height)) width = Math.min(columns, width + extra);
+    else height = Math.min(rows, height + extra);
+    left = Math.min(left, columns - width);
+    top = Math.min(top, rows - height);
+  }
+
+  const partition = (seed?: number, alternate = false) => layoutLargeMoodboard(prev, width, height, getAspect,
+    seed === undefined ? undefined : { strength: intensity, seed, alternate })
+    ?.map(tile => ({ ...tile, gx: tile.gx + left, gy: tile.gy + top }));
+  for (const seed of [0x9e3779b9, 0x85ebca6b, 0xc2b2ae35]) {
+    const next = partition(seed, seed === 0xc2b2ae35);
+    if (!next) return null;
+    if (!sameTileGeometry(prev, next) && next.some((tile, index) => tile.gw !== prev[index].gw || tile.gh !== prev[index].gh)) {
+      return next;
+    }
+  }
+  // Old malformed geometry still gets repaired even if no alternate sizes
+  // are possible. A valid saturated or immovable layout stays an exact no-op.
+  return reshaped === null ? partition() ?? null : prev;
 }
 
 function growTileEdge(items: SBItem[], tile: SBItem, direction: Dir, bounds: { minX: number; minY: number; maxX: number; maxY: number }) {
@@ -1736,6 +1779,7 @@ function AppInner() {
         return prev;
       }
       if (shuffled !== prev) showToast('Shuffled', 'ok');
+      else showToast(prev.length < 2 ? 'Add at least two cards to shuffle.' : 'No safe layout change was found.', 'ok');
       return shuffled;
     }));
   }

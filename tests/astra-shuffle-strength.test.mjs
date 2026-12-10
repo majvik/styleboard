@@ -1,91 +1,100 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { shuffleTilesByStrength } from '../src/shuffle.ts';
+import { sameTileGeometry, shuffleTilesByStrength } from '../src/shuffle.ts';
 
 const rectangles = tiles => tiles.map(({ gx, gy, gw, gh }) => [gx, gy, gw, gh].join(',')).sort();
 
-function fixture(columns, rows) {
-  return Array.from({ length: columns * rows }, (_, i) => ({
-    id: 'm' + i,
-    gx: (i % columns) * 5,
-    gy: Math.floor(i / columns) * 4,
-    gw: 2 + i % 4,
-    gh: 1 + i % 4,
-    media: { reference: 'mock-' + i },
+function grid(columns, rows, gw, gh) {
+  return Array.from({ length: columns * rows }, (_, i) => Object.freeze({
+    id: 'm' + i, gx: (i % columns) * gw, gy: Math.floor(i / columns) * gh, gw, gh,
+    url: 'https://example.test/' + i, crop: { zoom: 2, x: -0.5, y: 1 }, approved: i % 2 === 0,
   }));
 }
 
+function coverage(tiles, width, height) {
+  const cells = new Uint8Array(width * height);
+  for (const { gx, gy, gw, gh } of tiles) {
+    assert.ok([gx, gy, gw, gh].every(Number.isInteger));
+    assert.ok(gx >= 0 && gy >= 0 && gw >= 1 && gh >= 1 && gx + gw <= width && gy + gh <= height);
+    for (let y = gy; y < gy + gh; y++) {
+      for (let x = gx; x < gx + gw; x++) {
+        const cell = y * width + x;
+        if (cells[cell]) throw new Error('Overlapping slot at ' + x + ',' + y);
+        cells[cell] = 1;
+      }
+    }
+  }
+  return cells;
+}
+
 function measure(before, after) {
-  let count = 0, distance = 0, max = 0;
+  assert.equal(after.length, before.length);
+  let resized = 0, dimensionDelta = 0, relocated = 0;
   after.forEach((tile, i) => {
     const from = before[i];
     assert.equal(tile.id, from.id);
-    assert.equal(tile.media, from.media);
-    const d = Math.abs(tile.gx + tile.gw / 2 - from.gx - from.gw / 2)
-      + Math.abs(tile.gy + tile.gh / 2 - from.gy - from.gh / 2);
-    if (d > 0) count++;
-    max = Math.max(max, d);
-    distance += d;
+    assert.equal(tile.url, from.url);
+    assert.equal(tile.crop, from.crop);
+    assert.equal(tile.approved, from.approved);
+    const delta = Math.abs(tile.gw - from.gw) + Math.abs(tile.gh - from.gh);
+    if (delta) resized++;
+    if (tile.gx !== from.gx || tile.gy !== from.gy) relocated++;
+    dimensionDelta += delta;
   });
-  return { count, distance, max };
+  return { resized, dimensionDelta, relocated };
 }
 
-for (const [columns, rows] of [[6, 3], [32, 24]]) {
-  test('strength moves more tiles and travels farther on ' + columns * rows + ' mixed slots', () => {
-    const source = fixture(columns, rows), width = columns * 5, height = rows * 4;
-    for (const seed of [1, 34738, 0x811c9dc5]) {
-      const expectedSlots = rectangles(source);
-      let previous = { count: -1, distance: -1, max: -1 };
-      for (const strength of [0, 20, 50, 80, 100]) {
+for (const [columns, rows, gw, gh] of [[6, 3, 18, 12], [32, 24, 8, 10], [64, 64, 4, 4]]) {
+  test('strength changes more slot geometry on ' + columns * rows + ' covered cards', () => {
+    const source = grid(columns, rows, gw, gh), width = columns * gw, height = rows * gh;
+    const occupied = coverage(source, width, height);
+    for (const seed of [1, 0x811c9dc5]) {
+      assert.equal(shuffleTilesByStrength(source, width, height, 0, seed), source);
+      let previous = { resized: 0, dimensionDelta: 0 };
+      for (const strength of [10, 40, 100]) {
         const output = shuffleTilesByStrength(source, width, height, strength, seed);
         assert.ok(output);
-        assert.deepEqual(output, shuffleTilesByStrength(source, width, height, strength, seed));
-        assert.deepEqual(rectangles(output), expectedSlots);
-        if (!strength) assert.equal(output, source);
         const metrics = measure(source, output);
-        assert.ok(metrics.count > previous.count, JSON.stringify({ strength, metrics, previous }));
-        assert.ok(metrics.distance > previous.distance, JSON.stringify({ strength, metrics, previous }));
-        assert.ok(metrics.max >= previous.max, JSON.stringify({ strength, metrics, previous }));
+        assert.ok(metrics.resized > previous.resized);
+        assert.ok(metrics.dimensionDelta > previous.dimensionDelta);
+        assert.ok(metrics.relocated > 0);
+        // This would fail if only IDs or media were exchanged in existing slots.
+        assert.notDeepEqual(rectangles(output), rectangles(source));
+        assert.deepEqual(coverage(output, width, height), occupied);
+        assert.deepEqual(output, shuffleTilesByStrength(source, width, height, strength, seed));
+        assert.ok(output.every(tile => tile.gw >= 2 && tile.gh >= 2));
         previous = metrics;
       }
     }
   });
 }
 
-test('preserves a tightly tiled integer board and refuses bad geometry rather than repacking it', () => {
-  const tiles = [
-    { id: 'a', gx: 0, gy: 0, gw: 3, gh: 2 },
-    { id: 'b', gx: 3, gy: 0, gw: 1, gh: 1 },
-    { id: 'c', gx: 3, gy: 1, gw: 1, gh: 1 },
-  ];
-  const all = shuffleTilesByStrength(tiles, 4, 2, 100);
-  assert.ok(all);
-  assert.deepEqual(rectangles(all), rectangles(tiles));
-  assert.equal(measure(tiles, all).count, 3);
-  assert.equal(measure(tiles, shuffleTilesByStrength(tiles, 4, 2, 30)).count, 2);
-  assert.notDeepEqual(shuffleTilesByStrength(all, 4, 2, 100), tiles);
-  const overlap = [tiles[0], { ...tiles[1], gx: 2 }, tiles[2]];
-  assert.equal(shuffleTilesByStrength(overlap, 4, 2, 100), null);
-  assert.equal(shuffleTilesByStrength(tiles, 3, 2, 100), null);
-  assert.equal(shuffleTilesByStrength(tiles, 4, 2, 0), tiles);
-  const single = tiles.slice(0, 1);
-  assert.equal(shuffleTilesByStrength(single, 4, 2, 100), single);
+test('repeated positive Shuffle keeps changing a movable fixture, including width and height independently', () => {
+  for (const [cols, rows, dimension] of [[2, 1, 'gw'], [1, 2, 'gh']]) {
+    const source = grid(cols, rows, 18, 18);
+    const width = cols * 18, height = rows * 18;
+    const first = shuffleTilesByStrength(source, width, height, 40);
+    const second = shuffleTilesByStrength(first, width, height, 40);
+    assert.notDeepEqual(rectangles(first), rectangles(source));
+    assert.notDeepEqual(rectangles(second), rectangles(first));
+    assert.ok(first.some((tile, i) => tile[dimension] !== source[i][dimension]));
+    assert.ok(second.some((tile, i) => tile[dimension] !== first[i][dimension]));
+    // Equal adjacent tiles get both a size change and an exchange of order.
+    assert.ok(first[0].gx > first[1].gx || first[0].gy > first[1].gy);
+  }
 });
 
-test('every positive slider step is cumulative on a dense 4,096-slot board', () => {
-  const source = Array.from({ length: 4096 }, (_, i) => ({
-    id: 'd' + i, gx: i % 64, gy: Math.floor(i / 64), gw: 1, gh: 1,
-  }));
-  let before = { count: 0, distance: 0 };
-  const expectedSlots = rectangles(source);
-  for (let strength = 10; strength <= 100; strength += 10) {
-    const out = shuffleTilesByStrength(source, 64, 64, strength);
-    assert.ok(out);
-    assert.deepEqual(rectangles(out), expectedSlots);
-    const stats = measure(source, out);
-    assert.ok(stats.count > before.count);
-    assert.ok(stats.distance >= before.distance);
-    before = stats;
-  }
-  assert.equal(before.count, source.length);
+test('saturated unit-cell boards remain the same object; malformed or overlapping inputs fail safely', () => {
+  const source = grid(64, 64, 1, 1);
+  assert.equal(shuffleTilesByStrength(source, 64, 64, 100), source);
+  assert.equal(shuffleTilesByStrength(source, 63, 64, 100), null);
+  const two = grid(2, 1, 4, 4);
+  const overlap = [two[0], { ...two[1], gx: 2 }];
+  assert.equal(shuffleTilesByStrength(overlap, 8, 4, 100), null);
+  assert.equal(shuffleTilesByStrength(overlap, 8, 4, 0), overlap);
+  const swapped = [
+    { ...two[1], gx: two[0].gx }, { ...two[0], gx: two[1].gx },
+  ];
+  assert.equal(sameTileGeometry(two, swapped), true);
+  assert.equal(sameTileGeometry(two, shuffleTilesByStrength(two, 8, 4, 40)), false);
 });

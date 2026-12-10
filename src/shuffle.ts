@@ -1,5 +1,6 @@
+import RBush from 'rbush';
+
 type Slot = { id: string; gx: number; gy: number; gw: number; gh: number };
-type Point = { index: number; x: number; y: number };
 
 function tieHash(id: string, seed: number) {
   let hash = seed | 0;
@@ -42,60 +43,126 @@ function validSlots(items: Slot[], width: number, height: number) {
     max[node] = lazy[node] + Math.max(max[node * 2], max[node * 2 + 1]);
   };
   edges.sort((a, b) => a.x - b.x || a.delta - b.delta);
+
   for (const { top, bottom, delta } of edges) {
     update(1, 0, size, ranks.get(top)!, ranks.get(bottom)!, delta);
     if (max[1] > 1) return false;
   }
   return true;
 }
+type Seam = { first: number; second: number; vertical: boolean; shift: number; rank: number };
 
-const distance = (a: Point, b: Point) => Math.abs(a.x - b.x) + Math.abs(a.y - b.y);
-
-function shufflePlan<T extends Slot>(items: T[], seed: number) {
-  const points: Point[] = [];
-  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-  for (let i = 0; i < items.length; i++) {
-    const { gx, gy, gw, gh } = items[i];
-    const x = gx + gw / 2, y = gy + gh / 2;
-    points.push({ index: i, x, y });
-    minX = Math.min(minX, x); maxX = Math.max(maxX, x);
-    minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+function planSeams(items: Slot[], seed: number) {
+  const startsX = new Map<string, number>();
+  const startsY = new Map<string, number>();
+  for (let index = 0; index < items.length; index++) {
+    const { gx, gy, gw, gh } = items[index];
+    startsX.set(gx + ':' + gy + ':' + gh, index);
+    startsY.set(gy + ':' + gx + ':' + gw, index);
   }
-  const alongX = maxX - minX >= maxY - minY;
-  points.sort((a, b) => alongX ? a.x - b.x || a.y - b.y : a.y - b.y || a.x - b.x);
 
-  // Reserve some short, disjoint local pairs for lower strengths. Seed is
-  // just a stable tie breaker: it never changes the movement budget.
-  const near: { cycle: Point[]; length: number; aspectDelta: number; tie: number }[] = [];
-  for (let i = 0; i + 1 < points.length; i += 2) {
-    const a = points[i], b = points[i + 1];
-    const first = items[a.index], second = items[b.index];
-    near.push({
-      cycle: [a, b], length: distance(a, b),
-      aspectDelta: Math.abs(Math.log(first.gw / first.gh) - Math.log(second.gw / second.gh)),
-      tie: tieHash(first.id, tieHash(second.id, seed)),
-    });
+  const candidates: Seam[] = [];
+  function add(first: number, second: number | undefined, vertical: boolean) {
+    if (second === undefined) return;
+    const a = items[first], b = items[second];
+    const left = vertical ? a.gw : a.gh, right = vertical ? b.gw : b.gh;
+    // Keep an existing one-cell legacy side, but do not make a healthy card
+    // narrower than the original Moodboard's two-cell BSP floor.
+    const desiredFloor = Math.max(2, Math.floor((left + right) * 0.18));
+    const maxMove = Math.max(1, Math.floor(Math.min(left, right) * 0.45));
+    const towardStart = Math.min(maxMove, left - Math.min(left, desiredFloor));
+    const towardEnd = Math.min(maxMove, right - Math.min(right, desiredFloor));
+    if (!towardStart && !towardEnd) return;
+    const state = Math.imul(left, 31) ^ Math.imul(right, 131) ^ (vertical ? 0x9e3779b9 : 0);
+    const rank = tieHash(a.id, tieHash(b.id, seed ^ state));
+    const preferEnd = (rank & 2) === 0 ? (rank & 1) === 0 : left >= right;
+    const towardsEnd = towardEnd > 0 && (!towardStart || preferEnd);
+    candidates.push({ first, second, vertical, shift: towardsEnd ? towardEnd : -towardStart, rank });
   }
-  near.sort((a, b) => a.length - b.length || a.aspectDelta - b.aspectDelta || a.tie - b.tie);
-  const nearCount = points.length < 4 ? 0 : Math.max(1, Math.floor(points.length / 6));
-  const localCycles = near.slice(0, nearCount).map(({ cycle }) => cycle);
-  const local = new Set(localCycles.flat().map(point => point.index));
-  const rest = points.filter(point => !local.has(point.index));
 
-  // Move across increasingly broad spans for the rest. Interleave opposite
-  // ends to generate longer cycles, then order cycles by their first jump.
-  // Three-or-more cycles don't simply undo a previous full-strength shuffle.
-  const broadCycles: Point[][] = [];
-  let lo = 0, hi = rest.length - 1;
-  while (lo < hi) {
-    const remaining = hi - lo + 1;
-    const length = remaining <= 5 ? remaining : remaining === 6 ? 3 : 4;
-    const cycle: Point[] = [];
-    for (let i = 0; i < length; i++) cycle.push(i % 2 === 0 ? rest[lo++] : rest[hi--]);
-    broadCycles.push(cycle);
+  for (let index = 0; index < items.length; index++) {
+    const { gx, gy, gw, gh } = items[index];
+    add(index, startsX.get((gx + gw) + ':' + gy + ':' + gh), true);
+    add(index, startsY.get((gy + gh) + ':' + gx + ':' + gw), false);
   }
-  broadCycles.sort((a, b) => distance(a[0], a[1]) - distance(b[0], b[1]));
-  return [...localCycles, ...broadCycles];
+
+  // The chosen groups are fixed for the same starting geometry, independent
+  // of intensity. No tile participates twice, so their unions stay disjoint.
+  candidates.sort((a, b) => a.rank - b.rank || a.first - b.first || a.second - b.second);
+  const used = new Uint8Array(items.length);
+  const seams: Seam[] = [];
+  for (const seam of candidates) {
+    if (used[seam.first] || used[seam.second]) continue;
+    used[seam.first] = used[seam.second] = 1;
+    seams.push(seam);
+  }
+  return seams;
+}
+
+export function hasTileGaps(items: readonly Slot[]) {
+  let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity, occupied = 0;
+  for (const { gx, gy, gw, gh } of items) {
+    left = Math.min(left, gx); top = Math.min(top, gy);
+    right = Math.max(right, gx + gw); bottom = Math.max(bottom, gy + gh);
+    occupied += gw * gh;
+  }
+  return items.length > 1 && occupied < (right - left) * (bottom - top);
+}
+
+type Footprint = { minX: number; minY: number; maxX: number; maxY: number; index: number };
+
+function reshapeSparseTiles<T extends Slot>(items: T[], width: number, height: number, power: number, seed: number) {
+  const tree = new RBush<Footprint>();
+  const footprints = items.map(({ gx, gy, gw, gh }, index) => ({ minX: gx, minY: gy, maxX: gx + gw, maxY: gy + gh, index }));
+  tree.load(footprints);
+  const ranks = items.map(({ id, gx, gy, gw, gh }, index) => ({
+    index, rank: tieHash(id, seed ^ Math.imul(gx + gw, 197) ^ Math.imul(gy + gh, 113)),
+  })).sort((a, b) => a.rank - b.rank || a.index - b.index);
+  let budget = Math.ceil(items.length * power);
+  let out: T[] | undefined;
+  for (const { index, rank } of ranks) {
+    if (!budget) break;
+    const tile = items[index], box = footprints[index];
+    const distance = Math.max(1, Math.floor(Math.min(tile.gw, tile.gh) * 0.45 * power));
+    // Do not fill the space between isolated cards. Change a single edge
+    // locally, alternating growth and shrinkage as geometry changes.
+    const magnitudes = distance === 1 ? [1] : [distance, 1];
+    const grow = (rank & 4) === 0;
+    const amounts = grow ? [...magnitudes, ...magnitudes.map(n => -n)] : [...magnitudes.map(n => -n), ...magnitudes];
+    let next: Footprint | undefined;
+    for (const amount of amounts) {
+      for (let side = 0; side < 4; side++) {
+        const edge = (side + rank) & 3;
+        const candidate = { ...box };
+        if (edge === 0) candidate.minX -= amount;
+        if (edge === 1) candidate.minY -= amount;
+        if (edge === 2) candidate.maxX += amount;
+        if (edge === 3) candidate.maxY += amount;
+        if (candidate.minX < 0 || candidate.minY < 0 || candidate.maxX > width || candidate.maxY > height
+          || candidate.maxX - candidate.minX < Math.min(tile.gw, 2)
+          || candidate.maxY - candidate.minY < Math.min(tile.gh, 2)) continue;
+        const blocked = tree.search(candidate).some(other => other.index !== index
+          && candidate.minX < other.maxX && candidate.maxX > other.minX
+          && candidate.minY < other.maxY && candidate.maxY > other.minY);
+        if (!blocked) { next = candidate; break; }
+      }
+      if (next) break;
+    }
+    if (!next) continue;
+    if (!out) out = items.slice();
+    out[index] = { ...tile, gx: next.minX, gy: next.minY, gw: next.maxX - next.minX, gh: next.maxY - next.minY };
+    tree.remove(box);
+    tree.insert(next);
+    budget--;
+  }
+  return out ?? items;
+}
+
+export function sameTileGeometry(before: readonly Slot[], after: readonly Slot[]) {
+  if (before.length !== after.length) return false;
+  const key = ({ gx, gy, gw, gh }: Slot) => gx + ':' + gy + ':' + gw + ':' + gh;
+  const rectangles = new Set(before.map(key));
+  return rectangles.size === before.length && after.every(tile => rectangles.delete(key(tile)));
 }
 
 export function shuffleTilesByStrength<T extends Slot>(
@@ -103,21 +170,25 @@ export function shuffleTilesByStrength<T extends Slot>(
 ): T[] | null {
   if (!Number.isFinite(strength) || strength <= 0 || items.length < 2) return items;
   if (!validSlots(items, width, height)) return null;
-  const cycles = shufflePlan(items, seed);
-  const target = Math.max(2, Math.round(items.length * Math.min(100, strength) / 100));
+  const power = Math.min(1, strength / 100);
+  const seams = planSeams(items, seed);
+  if (!seams.length) return hasTileGaps(items) ? reshapeSparseTiles(items, width, height, power, seed) : items;
+
   const out = items.slice();
-  let moved = 0;
-  for (const cycle of cycles) {
-    if (moved >= target) break;
-    const count = Math.min(cycle.length, Math.max(2, target - moved));
-    for (let i = 0; i < count; i++) {
-      const current = cycle[i], next = cycle[(i + 1) % count];
-      const { gx, gy, gw, gh } = items[next.index];
-      out[current.index] = { ...items[current.index], gx, gy, gw, gh };
-    }
-    moved += count;
+  const budget = Math.ceil(seams.length * power);
+  for (let i = 0; i < budget; i++) {
+    const { first, second, vertical, shift, rank } = seams[i];
+    const a = items[first], b = items[second];
+    const delta = Math.sign(shift) * Math.max(1, Math.floor(Math.abs(shift) * power));
+    const firstBox = { gx: a.gx, gy: a.gy, gw: a.gw + (vertical ? delta : 0), gh: a.gh + (vertical ? 0 : delta) };
+    const secondBox = { gx: b.gx + (vertical ? delta : 0), gy: b.gy + (vertical ? 0 : delta),
+      gw: b.gw - (vertical ? delta : 0), gh: b.gh - (vertical ? 0 : delta) };
+    // Also rearrange media when moving the seam away from equal sizes. That
+    // way swapping cannot cancel either size change or weaken the strength curve.
+    const difference = vertical ? a.gw - b.gw : a.gh - b.gh;
+    const swap = difference === 0 || ((rank & 2) !== 0 && difference * delta > 0);
+    out[first] = { ...a, ...(swap ? secondBox : firstBox) };
+    out[second] = { ...b, ...(swap ? firstBox : secondBox) };
   }
-  // Strength extends a fixed sequence of cycles. Appending a slot replaces
-  // one edge by a two-edge path, so total travel cannot shrink as it grows.
   return out;
 }
