@@ -77,3 +77,31 @@ export function computeEdgeShift<T extends TileBounds>(
   });
   return { next, applied };
 }
+
+// Resolve the latest absolute grid offset against the pointer-down snapshot.
+// A shared divider can have different members after an orthogonal shift,
+// so applying pointer deltas incrementally would make the final geometry
+// depend on how the pointer got there. Keep axis order stable for corners.
+export function computeResizeDraft<T extends TileBounds>(
+  base: T[],
+  id: string,
+  horizontal: 'left' | 'right' | null | undefined,
+  vertical: 'up' | 'down' | null | undefined,
+  dx: number,
+  dy: number,
+  W: number,
+  H: number,
+  sharedDividers: boolean,
+  gutter: number,
+): { next: T[]; appliedX: number; appliedY: number } {
+  let next = base;
+  let appliedX = 0;
+  let appliedY = 0;
+  if (horizontal && Number.isSafeInteger(dx) && dx !== 0) {
+    ({ next, applied: appliedX } = computeEdgeShift(base, id, horizontal, dx, W, H, sharedDividers, gutter));
+  }
+  if (vertical && Number.isSafeInteger(dy) && dy !== 0) {
+    ({ next, applied: appliedY } = computeEdgeShift(next, id, vertical, dy, W, H, sharedDividers, gutter));
+  }
+  return { next, appliedX, appliedY };
+}

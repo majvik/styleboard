@@ -44,14 +44,9 @@ button:focus-visible, input:focus-visible, label:has(input[type="file"]:focus-vi
 }
 
 .sb-app {
-  /* The board measures the middle track, never a padded window rectangle. */
+  /* Editor chrome overlays the one full-bleed viewport. */
   position: relative;
-  display: grid;
-  grid-template:
-    "toolbar" auto
-    "canvas" minmax(0, 1fr)
-    "dock" auto
-    / minmax(0, 1fr);
+  isolation: isolate;
   inline-size: 100%;
   block-size: 100vh;
   block-size: 100dvh;
@@ -69,10 +64,7 @@ button:focus-visible, input:focus-visible, label:has(input[type="file"]:focus-vi
   color: var(--lg-fg);
   z-index: 80;
 }
-.sb-toolbar-position {
-  grid-area: toolbar;
-  margin-block: calc(env(safe-area-inset-top, 0px) + var(--sb-chrome-gap)) var(--sb-chrome-gap);
-}
+
 .sb-toolbar-separator { width: 1px; height: 1.5rem; margin: 0 .1rem; background: hsl(0 0% 100% / .16); }
 .sb-toolbar-zoom { display: inline-flex; align-items: center; gap: .125rem; }
 .sb-toolbar-zoom-button { width: 1.875rem; height: 1.875rem; padding: 0; border-color: transparent; }
@@ -81,6 +73,12 @@ button:focus-visible, input:focus-visible, label:has(input[type="file"]:focus-vi
 .sb-muted { color: hsl(var(--muted-foreground)); }
 .sb-range { accent-color: hsl(var(--primary)); }
 .sb-zoom-level { color: hsl(var(--muted-foreground)); font-variant-numeric: tabular-nums; }
+.sb-artboard-surface {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  contain: paint;
+}
 .sb-canvas-window {
   position: absolute;
   inset: 0;
@@ -111,6 +109,8 @@ button:focus-visible, input:focus-visible, label:has(input[type="file"]:focus-vi
 .sb-save-button:disabled { color: hsl(0 0% 95% / .78); background: hsl(142 38% 26%); border-color: hsl(142 38% 26%); cursor: wait; }
 .sb-tile { background: hsl(var(--card)); border-color: hsl(var(--border)); box-shadow: 0 4px 12px hsl(0 0% 0% / .24); }
 .sb-tile-moodboard { background: hsl(var(--card)); }
+/* During resize, never blend a stale media decode into new tile geometry. */
+.sb-canvas-viewport[data-resize-active] .sb-tile-media { transition-duration: 0ms; }
 .sb-tile-hud { color: hsl(var(--foreground)); }
 .sb-skeleton { background: hsl(var(--secondary)); }
 .sb-spinner { border-color: hsl(var(--border)); border-top-color: hsl(var(--muted-foreground)); }
@@ -161,17 +161,27 @@ button:focus-visible, input:focus-visible, label:has(input[type="file"]:focus-vi
   max-inline-size: 100%;
   color: hsl(var(--popover-foreground));
 }
-.sb-dock-position {
-  grid-area: dock;
-  margin-block: var(--sb-chrome-gap) calc(env(safe-area-inset-bottom, 0px) + var(--sb-chrome-gap));
+.sb-editor-chrome,
+.sb-compact-hud-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
 }
-.sb-app > :is(.sb-toolbar-position, .sb-dock-position) {
-  position: relative;
-  justify-self: center;
-  min-inline-size: 0;
+.sb-editor-chrome { z-index: 80; }
+.sb-compact-hud-layer { z-index: 70; }
+.sb-editor-top,
+.sb-editor-bottom {
+  position: absolute;
+  inset-inline: var(--sb-safe-start) var(--sb-safe-end);
+  margin-inline: auto;
+  inline-size: max-content;
   max-inline-size: calc(100% - var(--sb-safe-start) - var(--sb-safe-end));
-  margin-inline: var(--sb-safe-start) var(--sb-safe-end);
+  min-inline-size: 0;
+  pointer-events: none;
 }
+.sb-editor-top { inset-block-start: calc(env(safe-area-inset-top, 0px) + .5rem); }
+.sb-editor-bottom { inset-block-end: calc(env(safe-area-inset-bottom, 0px) + .75rem); }
+.sb-editor-chrome :is(.sb-toolbar-position, .sb-dock-position) { pointer-events: auto; }
 .lg-toolbar.sb-toolbar,
 .lg-toolbar.sb-tool-dock {
   gap: .75rem;
@@ -225,7 +235,6 @@ button:focus-visible, input:focus-visible, label:has(input[type="file"]:focus-vi
 }
 .sb-feedback-layer {
   position: absolute;
-  grid-area: canvas;
   z-index: 100;
   inset: 0;
   display: grid;
@@ -255,8 +264,8 @@ button:focus-visible, input:focus-visible, label:has(input[type="file"]:focus-vi
 .sb-glisse-add > span { display: inline-flex; align-items: center; gap: .25rem; }
 .sb-glisse-reset { width: 2.25rem; height: 2.25rem; padding: 0; border-radius: 9999px; }
 .sb-canvas-viewport {
-  position: relative;
-  grid-area: canvas;
+  position: absolute;
+  inset: 0;
   min-inline-size: 0;
   min-block-size: 0;
   overflow: hidden;
@@ -332,9 +341,9 @@ button:focus-visible, input:focus-visible, label:has(input[type="file"]:focus-vi
 }
 
 .sb-conflict-banner {
-  position: absolute; grid-area: canvas; z-index: 60;
-  inset: .5rem auto auto 50%; transform: translateX(-50%);
-  max-block-size: calc(100% - 1rem);
+  position: absolute; z-index: 90;
+  inset: var(--sb-frame-top, .5rem) auto auto 50%; transform: translateX(-50%);
+  max-block-size: calc(100% - var(--sb-frame-top, .5rem) - .5rem);
   overflow: auto;
   display: flex; align-items: center; justify-content: space-between; gap: 1rem;
   width: min(46rem, calc(100vw - 2rem)); padding: .75rem 1rem;
@@ -611,7 +620,27 @@ button:focus-visible, input:focus-visible, label:has(input[type="file"]:focus-vi
 .sb-tile-hud-bottom-right { bottom: var(--sb-hud-inset); right: var(--sb-hud-inset); }
 .sb-tile:is(:hover, :focus-within, [data-selected="true"]) .sb-tile-hud { visibility: visible; }
 /* Compact tiles select normally; their missing tile HUD has no pointer or tab targets. */
-.sb-tile[data-compact-hud="true"] .sb-tile-hud { display: none; }
+.sb-compact-tile-hud {
+  position: absolute;
+  pointer-events: auto;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-content: start;
+  gap: 6px 8px;
+  padding: 6px;
+  overflow: auto;
+  min-inline-size: 0;
+  border-radius: .75rem;
+  background: rgb(26 26 30 / .92);
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / .15), 0 4px 12px rgb(0 0 0 / .25);
+}
+.sb-compact-tile-hud .sb-tile-hud {
+  position: static;
+  visibility: visible;
+  transform: none !important;
+  gap: 6px;
+}
 .sb-tile-hud .sb-tile-hud-button {
   flex: none;
   width: var(--sb-hud-button-size, 32px);
@@ -700,22 +729,6 @@ button:focus-visible, input:focus-visible, label:has(input[type="file"]:focus-vi
   --lg-glass-active: #fff;
   background: #fff;
   color: #151515;
-}
-.sb-stage-swap-instructions {
-  position: absolute;
-  inset-block-start: .5rem;
-  inset-inline-start: 50%;
-  translate: -50% 0;
-  z-index: 20;
-  pointer-events: none;
-  max-inline-size: calc(100% - 1rem);
-  inline-size: max-content;
-  padding: .35rem .65rem;
-  border-radius: .5rem;
-  background: hsl(var(--popover));
-  color: hsl(var(--popover-foreground));
-  text-align: center;
-  font-size: .75rem;
 }
 .sb-tile-swap-overlay {
   position: absolute;

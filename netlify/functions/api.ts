@@ -73,10 +73,71 @@ CREATE TABLE IF NOT EXISTS sb_board_revisions (
   board TEXT PRIMARY KEY CHECK (board IN ('moodboard', 'styleboard')),
   revision INTEGER NOT NULL DEFAULT 0
 );
-INSERT OR IGNORE INTO sb_board_revisions (board, revision) VALUES ('moodboard', 0), ('styleboard', 0);`;
+INSERT OR IGNORE INTO sb_board_revisions (board, revision) VALUES ('moodboard', 0), ('styleboard', 0);
+CREATE TABLE IF NOT EXISTS sb_board_artboards (
+  board TEXT PRIMARY KEY CHECK (board IN ('moodboard', 'styleboard')) REFERENCES sb_board_revisions(board),
+  width INTEGER NOT NULL CHECK (width BETWEEN 1000 AND 65536),
+  height INTEGER NOT NULL CHECK (height BETWEEN 1000 AND 65536),
+  CHECK ((board = 'moodboard' AND width * 9 = height * 16)
+      OR (board = 'styleboard' AND width = height AND width >= 1920))
+);`;
 async function ensureD1Schema() { await d1Query(ENSURE_SCHEMA); }
 
 type BoardKey = 'moodboard' | 'styleboard';
+type Artboard = { width: number; height: number };
+const ARTBOARD_METADATA_VERSION = 1;
+const ARTBOARD_LIMIT = 65_536;
+const LEGACY_ARTBOARD_LIMIT = 20_000;
+// Persisted tile geometry is expressed in 16px cells on both boards.
+const GRID = 16;
+
+function validArtboard(board: BoardKey, value: any): value is Artboard {
+  if (!value || typeof value !== 'object') return false;
+  const { width, height } = value;
+  if (![width, height].every(side => Number.isSafeInteger(side) && side >= 1_000 && side <= ARTBOARD_LIMIT)) return false;
+  return board === 'moodboard'
+    ? width * 9 === height * 16
+    : width === height && width >= 1_920;
+}
+
+function readArtboard(row?: { artboardWidth?: number; artboardHeight?: number }): Artboard | undefined {
+  return row?.artboardWidth != null && row.artboardHeight != null
+    ? { width: Number(row.artboardWidth), height: Number(row.artboardHeight) }
+    : undefined;
+}
+
+function isLargeArtboard(artboard?: Artboard) {
+  return artboard !== undefined && Math.max(artboard.width, artboard.height) > LEGACY_ARTBOARD_LIMIT;
+}
+
+function upgradeRequired() {
+  return ok(428, JSON.stringify({
+    code: 'upgrade_required',
+    error: 'Update the editor to save or clear a board larger than 20,000 px.',
+  }), cors());
+}
+
+// The D1 limit on any one bound string is 2 MB. Keeping JSON inputs at or below
+// 512 kB leaves margin, with every chunk in the same transactional restore.
+const JSON_CHUNK_LIMIT = 512_000;
+function jsonChunks(rows: unknown[][]): string[] | null {
+  const chunks: string[] = [];
+  let packed: string[] = [], length = 2;
+  for (const row of rows) {
+    const encoded = JSON.stringify(row);
+    const bytes = Buffer.byteLength(encoded);
+    if (bytes + 2 > JSON_CHUNK_LIMIT) return null;
+    if (length + bytes + (packed.length ? 1 : 0) > JSON_CHUNK_LIMIT) {
+      chunks.push('[' + packed.join(',') + ']');
+      packed = [];
+      length = 2;
+    }
+    length += bytes + (packed.length ? 1 : 0);
+    packed.push(encoded);
+  }
+  if (packed.length) chunks.push('[' + packed.join(',') + ']');
+  return chunks;
+}
 
 function pickHeader(headers: Record<string,string|undefined>, name: string) {
   const n = name.toLowerCase();
@@ -108,6 +169,7 @@ export const handler: Handler = async (event) => {
         r2Configured,
         writePasswordConfigured,
         ready: d1Configured && r2Configured && writePasswordConfigured,
+        artboardMetadataVersion: ARTBOARD_METADATA_VERSION,
       }), cors());
     }
     if (op === 'verify-setup') {
@@ -123,7 +185,8 @@ export const handler: Handler = async (event) => {
         writePasswordConfigured: !!process.env.WRITE_PASSWORD,
       }), cors());
     }
-    const mutating = op === 'clear' || op === 'save' || op === 'sign-upload';
+    const savesArtboard = op === 'save-artboard';
+    const mutating = op === 'clear' || op === 'save' || savesArtboard || op === 'sign-upload';
     if (mutating && event.httpMethod !== 'POST') return err(405, 'POST required');
     let body: any = {};
     if (mutating && event.body) {
@@ -189,16 +252,18 @@ export const handler: Handler = async (event) => {
       await ensureD1Schema();
       // Keep the revision and items in the same SQL snapshot. If the board is
       // unchanged, the gated LEFT JOIN only returns the revision row.
-      const rows = await d1Query(`SELECT i.id, i.board, i.url, i.kind, i.gx, i.gy, i.gw, i.gh, i.approved, i.natw AS natW, i.nath AS natH, i.natr AS natR, r.revision AS revision, v.zoom AS mediaZoom, v.x AS mediaX, v.y AS mediaY FROM sb_board_revisions r LEFT JOIN sb_items i ON i.board = CASE WHEN ? IS NULL OR r.revision <> ? THEN r.board ELSE NULL END LEFT JOIN sb_item_media_views v ON v.item_id = i.id WHERE r.board = ? ORDER BY i.id`, [knownRevision, knownRevision, board]);
+      const rows = await d1Query(`SELECT i.id, i.board, i.url, i.kind, i.gx, i.gy, i.gw, i.gh, i.approved, i.natw AS natW, i.nath AS natH, i.natr AS natR, r.revision AS revision, a.width AS artboardWidth, a.height AS artboardHeight, v.zoom AS mediaZoom, v.x AS mediaX, v.y AS mediaY FROM sb_board_revisions r LEFT JOIN sb_items i ON i.board = CASE WHEN ? IS NULL OR r.revision <> ? THEN r.board ELSE NULL END LEFT JOIN sb_item_media_views v ON v.item_id = i.id LEFT JOIN sb_board_artboards a ON a.board = r.board WHERE r.board = ? ORDER BY i.id`, [knownRevision, knownRevision, board]);
       const revision = Number(rows[0]?.revision ?? 0);
+      const artboard = readArtboard(rows[0]);
+      const metadata = { artboardMetadataVersion: ARTBOARD_METADATA_VERSION, ...(artboard ? { artboard } : {}) };
       if (rows.length && knownRevision === revision) {
-        return ok(200, JSON.stringify({ unchanged: true, revision }), { ...cors(), 'Cache-Control': 'no-store' });
+        return ok(200, JSON.stringify({ unchanged: true, revision, ...metadata }), { ...cors(), 'Cache-Control': 'no-store' });
       }
-      const items = rows.filter((row: any) => row.id !== null).map(({ mediaZoom, mediaX, mediaY, ...item }: any) => ({
+      const items = rows.filter((row: any) => row.id !== null).map(({ mediaZoom, mediaX, mediaY, artboardWidth: _width, artboardHeight: _height, ...item }: any) => ({
         ...item,
         ...(mediaZoom == null ? {} : { mediaView: { zoom: mediaZoom, x: mediaX, y: mediaY } }),
       }));
-      return ok(200, JSON.stringify({ items, revision }), { ...cors(), 'Cache-Control': 'no-store' });
+      return ok(200, JSON.stringify({ items, revision, ...metadata }), { ...cors(), 'Cache-Control': 'no-store' });
     }
 
     if (op === 'clear') {
@@ -207,28 +272,33 @@ export const handler: Handler = async (event) => {
       const board = url.searchParams.get('board'); // можно указать конкретный
       if (board && board !== 'moodboard' && board !== 'styleboard') return err(400, 'invalid board');
       await ensureD1Schema();
-      if (board) {
-        await d1Batch([
-          { sql: `DELETE FROM sb_items WHERE board = ?`, params: [board] },
-          { sql: `UPDATE sb_board_revisions SET revision = revision + 1 WHERE board = ?`, params: [board] },
-        ]);
-      } else {
-        await d1Batch([
-          { sql: `DELETE FROM sb_items` },
-          { sql: `UPDATE sb_board_revisions SET revision = revision + 1 WHERE board IN ('moodboard', 'styleboard')` },
-        ]);
-      }
+      // Legacy clear has no artboard contract. For a clear-all request, a
+      // protected board blocks both deletes and both revision bumps.
+      const guard = 'NOT EXISTS (SELECT 1 FROM sb_board_artboards WHERE (width > 20000 OR height > 20000)' + (board ? ' AND board = ?)' : ')');
+      const target = board ? 'board = ? AND ' : '';
+      const params = board ? [board, board] : [];
+      const results = await d1Batch([
+        { sql: 'DELETE FROM sb_items WHERE ' + target + guard, params },
+        { sql: "UPDATE sb_board_revisions SET revision = revision + 1 WHERE board IN ('moodboard', 'styleboard') AND " + target + guard, params },
+      ]);
+      if (results[results.length - 1]?.meta?.changes !== (board ? 1 : 2)) return upgradeRequired();
       return ok(200, JSON.stringify({ ok: true }), cors());
     }
 
-    if (op === 'save') {
+    if (op === 'save' || savesArtboard) {
       if (!authorized()) return err(401, 'Unauthorized');
 
       const { board, items } = body;
       if (!board) return err(400, 'board is required');
       if (board !== 'moodboard' && board !== 'styleboard') return err(400, 'invalid board');
       if (!Array.isArray(items)) return err(400, 'items must be an array');
-      if (!Number.isInteger(body.baseRevision) || body.baseRevision < 0) return err(428, 'baseRevision required; reload the board before saving');
+      if (!Number.isSafeInteger(body.baseRevision) || body.baseRevision < 0) return err(428, 'baseRevision required; reload the board before saving');
+      let artboard: Artboard | undefined;
+      if (savesArtboard) {
+        if (body.artboardMetadataVersion !== ARTBOARD_METADATA_VERSION) return upgradeRequired();
+        if (!validArtboard(board, body.artboard)) return err(400, 'Invalid artboard dimensions');
+        artboard = { width: body.artboard.width, height: body.artboard.height };
+      }
       const validItems = items.every((it: any) => {
         if (!it || typeof it !== 'object' || typeof it.id !== 'string' || !it.id.trim() || typeof it.url !== 'string') return false;
         if (!['image', 'video', 'site'].includes(it.kind)) return false;
@@ -237,7 +307,7 @@ export const handler: Handler = async (event) => {
           if (!view || !Number.isInteger(view.zoom) || view.zoom < 50 || view.zoom > 300 ||
               ![view.x, view.y].every(value => Number.isFinite(value) && Math.abs(value) <= 100)) return false;
         }
-        if (![it.gx, it.gy, it.gw, it.gh].every(Number.isInteger) || it.gx < 0 || it.gy < 0 || it.gw < 1 || it.gh < 1) return false;
+        if (![it.gx, it.gy, it.gw, it.gh].every(Number.isSafeInteger) || it.gx < 0 || it.gy < 0 || it.gw < 1 || it.gh < 1) return false;
         try {
           const parsed = new URL(it.url);
           return parsed.protocol === 'http:' || parsed.protocol === 'https:';
@@ -247,27 +317,77 @@ export const handler: Handler = async (event) => {
       });
       if (!validItems) return err(400, 'Invalid item; save local media through R2 and use external HTTP(S) URLs');
 
-      await ensureD1Schema();
+      const widthCells = Math.floor((artboard?.width ?? LEGACY_ARTBOARD_LIMIT) / GRID);
+      const heightCells = Math.floor((artboard?.height ?? LEGACY_ARTBOARD_LIMIT) / GRID);
+      if (items.some((it: any) => it.gx > widthCells - it.gw || it.gy > heightCells - it.gh)) {
+        return artboard ? err(400, 'An item is outside the saved artboard dimensions') : upgradeRequired();
+      }
+
+      // Keep every write, including metadata and the revision bump, in one
+      // D1 batch. Each statement is a no-op on stale revision; old clients
+      // are also blocked when the stored metadata marks a large artboard.
       const revision = body.baseRevision as number;
-      const batch = [
-        { sql: `DELETE FROM sb_items WHERE board = ? AND EXISTS (SELECT 1 FROM sb_board_revisions WHERE board = ? AND revision = ?)`, params: [board, board, revision] },
-        ...items.map((it: any) => ({
-          sql: `INSERT INTO sb_items (id, board, url, kind, gx, gy, gw, gh, approved, natw, nath, natr) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM sb_board_revisions WHERE board = ? AND revision = ?)`,
-          params: [it.id, board, it.url, it.kind, it.gx, it.gy, it.gw, it.gh, it.approved ? 1 : 0, it.natW ?? null, it.natH ?? null, it.natR ?? null, board, revision],
-        })),
-        ...items.filter((it: any) => it.mediaView).map((it: any) => ({
-          sql: `INSERT INTO sb_item_media_views (item_id, zoom, x, y) SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM sb_board_revisions WHERE board = ? AND revision = ?)`,
-          params: [it.id, it.mediaView.zoom, it.mediaView.x, it.mediaView.y, board, revision],
-        })),
-        { sql: `UPDATE sb_board_revisions SET revision = revision + 1 WHERE board = ? AND revision = ?`, params: [board, revision] },
+      const guard = 'EXISTS (SELECT 1 FROM sb_board_revisions r WHERE r.board = ? AND r.revision = ? AND (? = 1 OR NOT EXISTS (SELECT 1 FROM sb_board_artboards a WHERE a.board = r.board AND (a.width > 20000 OR a.height > 20000))))';
+      const guardParams = [board, revision, artboard ? 1 : 0];
+      const batch: Array<{ sql: string; params: unknown[] }> = [
+        { sql: 'DELETE FROM sb_items WHERE board = ? AND ' + guard, params: [board, ...guardParams] },
       ];
+      if (artboard) {
+        // Bulk prepared inputs bound total statement count, even for thousands
+        // of items. Bind every value; do not build SQL from client data.
+        const itemsJson = jsonChunks(items.map((it: any) => [
+          it.id, it.url, it.kind, it.gx, it.gy, it.gw, it.gh, it.approved ? 1 : 0, it.natW ?? null, it.natH ?? null, it.natR ?? null,
+        ]));
+        const viewsJson = jsonChunks(items.filter((it: any) => it.mediaView).map((it: any) => [it.id, it.mediaView.zoom, it.mediaView.x, it.mediaView.y]));
+        if (!itemsJson || !viewsJson) return err(413, 'An item exceeds the cloud save size limit');
+        for (const json of itemsJson) {
+          batch.push({
+            sql: "INSERT INTO sb_items (board, id, url, kind, gx, gy, gw, gh, approved, natw, nath, natr) SELECT ?, json_extract(j.value, '$[0]'), json_extract(j.value, '$[1]'), json_extract(j.value, '$[2]'), json_extract(j.value, '$[3]'), json_extract(j.value, '$[4]'), json_extract(j.value, '$[5]'), json_extract(j.value, '$[6]'), json_extract(j.value, '$[7]'), json_extract(j.value, '$[8]'), json_extract(j.value, '$[9]'), json_extract(j.value, '$[10]') FROM json_each(?) j WHERE " + guard,
+            params: [board, json, ...guardParams],
+          });
+        }
+        for (const json of viewsJson) {
+          batch.push({
+            sql: "INSERT INTO sb_item_media_views (item_id, zoom, x, y) SELECT json_extract(j.value, '$[0]'), json_extract(j.value, '$[1]'), json_extract(j.value, '$[2]'), json_extract(j.value, '$[3]') FROM json_each(?) j WHERE " + guard,
+            params: [json, ...guardParams],
+          });
+        }
+        batch.push({
+          sql: 'INSERT INTO sb_board_artboards (board, width, height) SELECT ?, ?, ? WHERE ' + guard + ' ON CONFLICT(board) DO UPDATE SET width = excluded.width, height = excluded.height',
+          params: [board, artboard.width, artboard.height, ...guardParams],
+        });
+      } else {
+        for (const it of items) {
+          batch.push({
+            sql: 'INSERT INTO sb_items (id, board, url, kind, gx, gy, gw, gh, approved, natw, nath, natr) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ' + guard,
+            params: [it.id, board, it.url, it.kind, it.gx, it.gy, it.gw, it.gh, it.approved ? 1 : 0, it.natW ?? null, it.natH ?? null, it.natR ?? null, ...guardParams],
+          });
+          if (it.mediaView) batch.push({
+            sql: 'INSERT INTO sb_item_media_views (item_id, zoom, x, y) SELECT ?, ?, ?, ? WHERE ' + guard,
+            params: [it.id, it.mediaView.zoom, it.mediaView.x, it.mediaView.y, ...guardParams],
+          });
+        }
+      }
+      batch.push({ sql: 'UPDATE sb_board_revisions SET revision = revision + 1 WHERE board = ? AND ' + guard, params: [board, ...guardParams] });
+
+      await ensureD1Schema();
       const results = await d1Batch(batch);
       const revisionChanges = results[results.length - 1]?.meta?.changes;
       if (revisionChanges !== 1) {
-        const latestRows = await d1Query(`SELECT revision FROM sb_board_revisions WHERE board = ?`, [board]);
-        return ok(409, JSON.stringify({ error: 'Board changed on the server; reload or explicitly replace with your version.', revision: Number(latestRows[0]?.revision ?? revision) }), cors());
+        const latestRows = await d1Query('SELECT r.revision, a.width AS artboardWidth, a.height AS artboardHeight FROM sb_board_revisions r LEFT JOIN sb_board_artboards a ON a.board = r.board WHERE r.board = ?', [board]);
+        const latestArtboard = readArtboard(latestRows[0]);
+        if (!artboard && isLargeArtboard(latestArtboard)) return upgradeRequired();
+        return ok(409, JSON.stringify({
+          error: 'Board changed on the server; reload or explicitly replace with your version.',
+          revision: Number(latestRows[0]?.revision ?? revision),
+          artboardMetadataVersion: ARTBOARD_METADATA_VERSION,
+          ...(latestArtboard ? { artboard: latestArtboard } : {}),
+        }), cors());
       }
-      return ok(200, JSON.stringify({ ok: true, revision: revision + 1 }), cors());
+      return ok(200, JSON.stringify({
+        ok: true, revision: revision + 1,
+        ...(artboard ? { artboardMetadataVersion: ARTBOARD_METADATA_VERSION, artboard } : {}),
+      }), cors());
     }
 
     return err(400, 'Unknown op');

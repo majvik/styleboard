@@ -29,7 +29,7 @@ function partition(width: number, height: number, count: number) {
 }
 
 export function layoutLargeMoodboard<T extends TileBounds>(
-  items: readonly T[], width: number, height: number, getAspect: (tile: T) => number, shuffle = false,
+  items: readonly T[], width: number, height: number, getAspect: (tile: T) => number,
 ): T[] | null {
   if (!items.length) return [];
   if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width < 1 || height < 1 ||
@@ -41,25 +41,6 @@ export function layoutLargeMoodboard<T extends TileBounds>(
     const ratio = getAspect(item);
     return { index, ratio: Number.isFinite(ratio) && ratio > 0 ? ratio : 4 / 3 };
   }).sort((a, b) => a.ratio - b.ratio);
-  if (shuffle) {
-    // Mix nearby aspect-rank slots instead of assigning very wide images
-    // to portrait cells. Use the current geometry as a deterministic seed.
-    let seed = 0x811c9dc5;
-    for (const tile of items) {
-      for (const value of [tile.gx, tile.gy, tile.gw, tile.gh]) seed = Math.imul(seed ^ value, 0x01000193);
-    }
-    for (let start = 0; start < slots.length; start += 8) {
-      for (let i = Math.min(start + 7, slots.length - 1); i > start; i--) {
-        seed = (Math.imul(seed, 1664525) + 1013904223) | 0;
-        const j = start + (seed >>> 0) % (i - start + 1);
-        [slots[i], slots[j]] = [slots[j], slots[i]];
-      }
-    }
-    if (slots.length > 1 && ranked.every(({ index }, i) => {
-      const tile = items[index], slot = slots[i];
-      return tile.gx === slot.x && tile.gy === slot.y && tile.gw === slot.w && tile.gh === slot.h;
-    })) [slots[0], slots[1]] = [slots[1], slots[0]];
-  }
   const out = items.slice();
   ranked.forEach(({ index }, i) => {
     const { x, y, w, h } = slots[i];

@@ -178,14 +178,14 @@ test('D1 poll snapshots return only the matching revision or the complete change
     if (token !== undefined) query.set('knownRevision', token);
     return await handler({ rawUrl: 'http://localhost/api?' + query, httpMethod: 'GET', headers: {} });
   };
-  assert.deepEqual(JSON.parse((await request()).body), { items: [], revision: 0 });
+  assert.deepEqual(JSON.parse((await request()).body), { items: [], revision: 0, artboardMetadataVersion: 1 });
   db.prepare("INSERT INTO sb_items (id,board,url,kind,gx,gy,gw,gh) VALUES ('a','moodboard','https://example.test/a','image',0,0,10,10)").run();
   db.prepare("INSERT INTO sb_item_media_views (item_id,zoom,x,y) VALUES ('a',120,2,3)").run();
   db.prepare("UPDATE sb_board_revisions SET revision=1 WHERE board='moodboard'").run();
   const unchanged = await request('1');
   assert.equal(unchanged.statusCode, 200);
   assert.equal(unchanged.headers['Cache-Control'], 'no-store');
-  assert.deepEqual(JSON.parse(unchanged.body), { unchanged: true, revision: 1 });
+  assert.deepEqual(JSON.parse(unchanged.body), { unchanged: true, revision: 1, artboardMetadataVersion: 1 });
   const changed = JSON.parse((await request('0')).body);
   assert.equal(changed.revision, 1);
   assert.deepEqual(ids(changed.items), ['a']);

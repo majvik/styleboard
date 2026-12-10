@@ -66,9 +66,6 @@ test('large mood partition fills capacity without overlap, preserves identity an
   });
   assert.ok(occ.every(v => v === 1));
   assert.deepEqual(layoutLargeMoodboard(items, 80, 63, aspect), out);
-  const shuffled = layoutLargeMoodboard(out, 80, 63, aspect, true);
-  assert.notDeepEqual(shuffled, out);
-  assert.deepEqual(shuffled.map(r => r.id), out.map(r => r.id));
   assert.equal(layoutLargeMoodboard(items, 79, 63, aspect), null);
 });
 

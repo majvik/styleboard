@@ -1,12 +1,77 @@
 export type BoardKey = 'moodboard' | 'styleboard';
-export type RemoteBoard = { items: any[]; revision: number };
-export type RemotePollResult = RemoteBoard | { unchanged: true; revision: number };
-export type RemoteSavedResult = { status: 'saved'; items: any[]; revision: number; merged: boolean; submittedItems: any[] };
+export type ArtboardDimensions = { width: number; height: number };
+export type ArtboardMetadataVersion = 1;
+export type RemoteArtboardMetadata = { artboard?: ArtboardDimensions; artboardMetadataVersion?: ArtboardMetadataVersion };
+export type RemoteSaveOptions = RemoteArtboardMetadata & {
+  baseArtboard?: ArtboardDimensions;
+  /** Explicitly replace this exact revision, rather than automatically merging. */
+  overwrite?: boolean;
+};
+export type RemoteBoard = RemoteArtboardMetadata & { items: any[]; revision: number };
+export type RemotePollResult = RemoteBoard | (RemoteArtboardMetadata & { unchanged: true; revision: number });
+export type RemoteSavedResult = RemoteArtboardMetadata & { status: 'saved'; items: any[]; revision: number; merged: boolean; submittedItems: any[]; submittedArtboard?: ArtboardDimensions };
 export type RemoteSaveResult = RemoteSavedResult | { status: 'superseded' };
-export type SetupStatus = { d1Configured: boolean; r2Configured: boolean; writePasswordConfigured: boolean; ready: boolean; d1Reachable?: boolean; r2Reachable?: boolean };
+export type SetupStatus = { d1Configured: boolean; r2Configured: boolean; writePasswordConfigured: boolean; ready: boolean; d1Reachable?: boolean; r2Reachable?: boolean; artboardMetadataVersion?: ArtboardMetadataVersion };
 import { boardItemGap, mergeBoardItems } from './collaboration';
 
 const API = import.meta.env?.VITE_API_BASE || '/api';
+const LEGACY_ARTBOARD_LIMIT = 20_000;
+const GRID = 16;
+
+export type RemoteSaveError = Error & {
+  status?: number;
+  code?: string;
+  revision?: number;
+  remoteItems?: any[];
+  remoteArtboard?: ArtboardDimensions;
+  artboardMetadataVersion?: ArtboardMetadataVersion;
+};
+
+function decodeMetadata(body: any, board: BoardKey): RemoteArtboardMetadata | null {
+  if (body?.artboardMetadataVersion !== 1) return {};
+  if (body.artboard === undefined) return { artboardMetadataVersion: 1 };
+  const artboard = body.artboard;
+  if (!artboard || ![artboard.width, artboard.height].every(side => Number.isSafeInteger(side) && side >= 1_000 && side <= 65_536) ||
+      (board === 'moodboard' ? artboard.width * 9 !== artboard.height * 16 : artboard.width !== artboard.height || artboard.width < 1_920)) {
+    return null;
+  }
+  return { artboardMetadataVersion: 1, artboard: { width: artboard.width, height: artboard.height } };
+}
+
+function sameArtboard(a?: ArtboardDimensions, b?: ArtboardDimensions) {
+  return a === b || (!!a && !!b && a.width === b.width && a.height === b.height);
+}
+
+function mergeArtboards(base?: ArtboardDimensions, mine?: ArtboardDimensions, theirs?: ArtboardDimensions) {
+  // A legacy endpoint's missing metadata is not evidence that someone reset
+  // a session's size. An explicit modern save always carries dimensions.
+  if (!mine) return { artboard: theirs, conflict: false };
+  if (!theirs || sameArtboard(mine, theirs) || sameArtboard(base, theirs)) return { artboard: mine, conflict: false };
+  if (sameArtboard(base, mine)) return { artboard: theirs, conflict: false };
+  return { artboard: mine, conflict: true };
+}
+
+function outside(items: any[], artboard: ArtboardDimensions) {
+  const x = Math.floor(artboard.width / GRID), y = Math.floor(artboard.height / GRID);
+  return items.some(item => item.gx > x - item.gw || item.gy > y - item.gh);
+}
+
+function upgradeRequired(): RemoteSaveError {
+  const error: RemoteSaveError = new Error('The cloud endpoint does not support saving this artboard size. Your edits are still on this device.');
+  error.status = 428;
+  error.code = 'upgrade_required';
+  return error;
+}
+
+function makeConflict(message: string, remote: RemoteArtboardMetadata & { revision?: number; items?: any[] }): RemoteSaveError {
+  const error: RemoteSaveError = new Error(message);
+  error.status = 409;
+  error.revision = remote.revision;
+  error.remoteItems = remote.items;
+  error.remoteArtboard = remote.artboard;
+  error.artboardMetadataVersion = remote.artboardMetadataVersion;
+  return error;
+}
 
 export async function remoteSetupStatus(): Promise<SetupStatus | null> {
   try {
@@ -18,6 +83,7 @@ export async function remoteSetupStatus(): Promise<SetupStatus | null> {
       r2Configured: !!status.r2Configured,
       writePasswordConfigured: !!status.writePasswordConfigured,
       ready: !!status.ready,
+      ...(status.artboardMetadataVersion === 1 ? { artboardMetadataVersion: 1 as const } : {}),
     };
   } catch { return null; }
 }
@@ -58,11 +124,13 @@ async function requestBoard(board: BoardKey, knownRevision?: number): Promise<Re
     const r = await fetch(API + '?' + params, { cache: 'no-store' });
     if (!r.ok) return null;
     const j = await r.json();
+    const metadata = decodeMetadata(j, board);
+    if (!metadata) return null;
     if (hasRevision && j?.unchanged === true && j.revision === knownRevision) {
-      return { unchanged: true, revision: j.revision };
+      return { unchanged: true, revision: j.revision, ...metadata };
     }
     return Array.isArray(j?.items) && Number.isInteger(j.revision)
-      ? { items: j.items, revision: j.revision }
+      ? { items: j.items, revision: j.revision, ...metadata }
       : null;
   } catch { return null; }
 }
@@ -81,69 +149,112 @@ type PendingSave = { timer: number; resolve: (result: RemoteSaveResult) => void;
 const pendingSaves = new Map<BoardKey, PendingSave>();
 const saveQueues = new Map<BoardKey, Promise<RemoteSavedResult>>();
 
-async function saveSnapshot(board: BoardKey, items: any[], pass: string, baseItems: any[], baseRevision: number, allowMerge: boolean): Promise<RemoteSavedResult> {
-  const res = await fetch(`${API}?op=save`, {
+async function saveSnapshot(
+  board: BoardKey, items: any[], pass: string, baseItems: any[], baseRevision: number,
+  options: RemoteSaveOptions, allowMerge: boolean,
+): Promise<RemoteSavedResult> {
+  const writesMetadata = options.artboardMetadataVersion === 1 && options.artboard !== undefined;
+  const legacyBounds = { width: LEGACY_ARTBOARD_LIMIT, height: LEGACY_ARTBOARD_LIMIT };
+  if (!writesMetadata && (options.artboard && Math.max(options.artboard.width, options.artboard.height) > LEGACY_ARTBOARD_LIMIT ||
+      options.baseArtboard && Math.max(options.baseArtboard.width, options.baseArtboard.height) > LEGACY_ARTBOARD_LIMIT ||
+      outside(items, legacyBounds))) throw upgradeRequired();
+  const op = writesMetadata ? 'save-artboard' : 'save';
+  const submittedArtboard = options.artboard;
+  const res = await fetch(API + '?op=' + op, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-pass': pass },
-    body: JSON.stringify({ board, items, pass, baseRevision })
+    body: JSON.stringify({
+      board, items, pass, baseRevision,
+      ...(writesMetadata ? { artboard: submittedArtboard, artboardMetadataVersion: 1 } : {}),
+    }),
   });
   const body = await res.json().catch(() => ({}));
   if (res.status === 409) {
     const latest = await remoteLoad(board);
-    const error = new Error(body.error || 'This board changed elsewhere.') as Error & { status?: number; revision?: number; remoteItems?: any[] };
-    error.status = 409;
-    error.revision = latest?.revision ?? body.revision;
-    error.remoteItems = latest?.items;
+    const error = makeConflict(body.error || 'This board changed elsewhere.',
+      latest ?? { ...decodeMetadata(body, board), revision: body.revision });
     if (allowMerge && latest) {
       const merged = mergeBoardItems(baseItems, items, latest.items, boardItemGap(board));
-      if (merged.conflicts.length === 0) {
-        const saved = await saveSnapshot(board, merged.items, pass, latest.items, latest.revision, false);
-        return { ...saved, items: merged.items, submittedItems: items, merged: true };
+      const size = mergeArtboards(options.baseArtboard, submittedArtboard, latest.artboard);
+      if (size.conflict || (size.artboard && outside(merged.items, size.artboard))) {
+        error.message = 'Conflicting artboard size and tile edits. Review the latest board before saving.';
+      } else if (merged.conflicts.length === 0) {
+        const saved = await saveSnapshot(board, merged.items, pass, latest.items, latest.revision, {
+          ...options, artboard: size.artboard, baseArtboard: latest.artboard,
+          artboardMetadataVersion: latest.artboardMetadataVersion,
+        }, false);
+        return { ...saved, merged: true };
+      } else {
+        error.message = 'Conflicting edits to ' + merged.conflicts.join(', ') + '. Review the latest board before saving.';
       }
-      error.message = `Conflicting edits to ${merged.conflicts.join(', ')}. Review the latest board before saving.`;
     }
     throw error;
   }
-  if (!res.ok) throw new Error(body.error || `${res.status} ${await res.text().catch(() => '')}`);
+  if (body.code === 'upgrade_required' || (writesMetadata && ((res.status === 400 && body.error === 'Unknown op') || res.status === 404))) {
+    throw upgradeRequired();
+  }
+  if (!res.ok) {
+    const error: RemoteSaveError = new Error(body.error || (res.status + ' ' + await res.text().catch(() => '')));
+    error.status = res.status;
+    throw error;
+  }
   if (!Number.isInteger(body.revision)) throw new Error('Server did not return the new board revision');
-  return { status: 'saved', revision: body.revision, items, submittedItems: items, merged: false };
+  const metadata = decodeMetadata(body, board);
+  if (!metadata || (writesMetadata && (metadata.artboardMetadataVersion !== 1 || !sameArtboard(metadata.artboard, submittedArtboard)))) {
+    throw new Error('The server did not confirm the saved artboard dimensions. Reload the board before retrying.');
+  }
+  return { status: 'saved', revision: body.revision, items, submittedItems: items, merged: false, ...metadata };
 }
 
-function enqueueSave(board: BoardKey, items: any[], pass: string, baseRevision: number, baseItems: any[]): Promise<RemoteSavedResult> {
-  const initial: RemoteSavedResult = { status: 'saved', revision: baseRevision, items: baseItems, submittedItems: baseItems, merged: false };
+function enqueueSave(
+  board: BoardKey, items: any[], pass: string, baseRevision: number, baseItems: any[], options: RemoteSaveOptions,
+): Promise<RemoteSavedResult> {
+  const initial: RemoteSavedResult = {
+    status: 'saved', revision: baseRevision, items: baseItems, submittedItems: baseItems, merged: false,
+    artboard: options.baseArtboard, submittedArtboard: options.baseArtboard, artboardMetadataVersion: options.artboardMetadataVersion,
+  };
   const previousRequest = saveQueues.get(board) ?? Promise.resolve(initial);
   const request: Promise<RemoteSavedResult> = previousRequest.catch(() => initial).then(async previous => {
-    const revision = Math.max(baseRevision, previous.revision);
-    const baseline = previous.revision >= baseRevision ? previous.items : baseItems;
-    const priorLocalSnapshot = previous.submittedItems;
-    const rebased = previous.revision > baseRevision ? mergeBoardItems(priorLocalSnapshot, items, previous.items, boardItemGap(board)) : { items, conflicts: [] as string[] };
-    if (rebased.conflicts.length) {
-      const error = new Error(`Conflicting queued edits to ${rebased.conflicts.join(', ')}. Review the latest board before saving.`) as Error & { status?: number; revision?: number; remoteItems?: any[] };
-      error.status = 409;
-      error.revision = revision;
-      error.remoteItems = previous.items;
-      throw error;
+    const newerQueueSave = !options.overwrite && previous.revision > baseRevision;
+    const baseline = newerQueueSave ? previous : initial;
+    const rebased = newerQueueSave
+      ? mergeBoardItems(previous.submittedItems, items, previous.items, boardItemGap(board))
+      : { items, conflicts: [] as string[] };
+    const size = newerQueueSave
+      ? mergeArtboards(previous.submittedArtboard, options.artboard, previous.artboard)
+      : { artboard: options.artboard, conflict: false };
+    if (size.conflict || (newerQueueSave && size.artboard && outside(rebased.items, size.artboard))) {
+      throw makeConflict('Conflicting queued artboard size and tile edits. Review the latest board before saving.', baseline);
     }
-    const saved = await saveSnapshot(board, rebased.items, pass, baseline, revision, true);
+    if (rebased.conflicts.length) {
+      throw makeConflict('Conflicting queued edits to ' + rebased.conflicts.join(', ') + '. Review the latest board before saving.', baseline);
+    }
+    const saved = await saveSnapshot(board, rebased.items, pass, baseline.items, baseline.revision, {
+      ...options, artboard: size.artboard, baseArtboard: baseline.artboard,
+      artboardMetadataVersion: options.artboardMetadataVersion ?? baseline.artboardMetadataVersion,
+    }, !options.overwrite);
     // Keep the caller's original local snapshot as the next queue base. Remote
     // additions introduced by a rebase must not become implicit local deletions.
-    return { ...saved, submittedItems: items, merged: saved.merged || rebased.items !== items };
+    return {
+      ...saved, submittedItems: items, submittedArtboard: options.artboard,
+      merged: saved.merged || rebased.items !== items || !sameArtboard(size.artboard, options.artboard),
+    };
   });
   saveQueues.set(board, request);
   return request;
 }
 
-export function remoteSaveNow(board: BoardKey, items: any[], pass: string, baseRevision: number, baseItems: any[]): Promise<RemoteSavedResult> {
+export function remoteSaveNow(board: BoardKey, items: any[], pass: string, baseRevision: number, baseItems: any[], options: RemoteSaveOptions = {}): Promise<RemoteSavedResult> {
   const pending = pendingSaves.get(board);
   if (pending) {
     window.clearTimeout(pending.timer);
     pending.resolve({ status: 'superseded' });
     pendingSaves.delete(board);
   }
-  return enqueueSave(board, items, pass, baseRevision, baseItems);
+  return enqueueSave(board, items, pass, baseRevision, baseItems, options);
 }
 
-export function remoteSave(board: BoardKey, items: any[], pass: string | null, baseRevision: number, baseItems: any[]): Promise<RemoteSaveResult> {
+export function remoteSave(board: BoardKey, items: any[], pass: string | null, baseRevision: number, baseItems: any[], options: RemoteSaveOptions = {}): Promise<RemoteSaveResult> {
   if (!pass) return Promise.reject(new Error('Database password is not set'));
   const previous = pendingSaves.get(board);
   if (previous) {
@@ -156,7 +267,7 @@ export function remoteSave(board: BoardKey, items: any[], pass: string | null, b
     pending.timer = window.setTimeout(() => {
       if (pendingSaves.get(board) !== pending) return;
       pendingSaves.delete(board);
-      enqueueSave(board, items, pass, baseRevision, baseItems).then(resolve, reject);
+      enqueueSave(board, items, pass, baseRevision, baseItems, options).then(resolve, reject);
     }, 300);
     pendingSaves.set(board, pending);
   });

@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import postcss from 'postcss';
+import { frameBetweenChrome, placeCompactTileControls } from '../src/editor-overlays.ts';
 
 const css = postcss.parse(readFileSync(new URL('../src/styles.css', import.meta.url), 'utf8'));
+const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
 
 function declarations(selector, media) {
   const values = new Map();
@@ -16,50 +18,82 @@ function declarations(selector, media) {
   return values;
 }
 
-test('editor chrome and measured stage occupy separate shrinkable grid tracks', () => {
-  const app = declarations('.sb-app');
-  assert.equal(app.get('display'), 'grid');
-  assert.match(app.get('grid-template'), /"toolbar"\s+auto\s+"canvas"\s+minmax\(0, 1fr\)\s+"dock"\s+auto\s+\/\s+minmax\(0, 1fr\)/);
-  assert.equal(app.get('block-size'), '100dvh');
-  for (const [selector, area] of [['.sb-toolbar-position', 'toolbar'], ['.sb-canvas-viewport', 'canvas'], ['.sb-dock-position', 'dock']]) {
-    const rule = declarations(selector);
-    assert.equal(rule.get('grid-area'), area);
-    assert.notEqual(rule.get('position'), 'fixed');
+test('the measured stage is full-bleed and visible glass overlays are not flow tracks', () => {
+  const shell = declarations('.sb-app');
+  assert.equal(shell.get('block-size'), '100dvh');
+  assert.equal(shell.has('grid-template'), false);
+  for (const selector of ['.sb-canvas-viewport', '.sb-editor-chrome', '.sb-artboard-surface']) {
+    assert.equal(declarations(selector).get('position'), 'absolute');
+    assert.equal(declarations(selector).get('inset'), '0');
   }
-  const stage = declarations('.sb-canvas-viewport');
-  assert.equal(stage.get('position'), 'relative');
-  assert.equal(stage.get('min-block-size'), '0');
-  assert.equal(stage.get('overflow'), 'hidden');
-  for (const prop of ['inset', 'padding-top', 'padding-block-start']) assert.equal(stage.has(prop), false);
+  assert.equal(declarations('.sb-artboard-surface').get('contain'), 'paint');
+  assert.equal(declarations('.sb-canvas-viewport').has('padding-top'), false);
+  assert.equal(declarations('.sb-editor-chrome').get('pointer-events'), 'none');
+  assert.equal(declarations('.sb-editor-chrome :is(.sb-toolbar-position, .sb-dock-position)').get('pointer-events'), 'auto');
+  assert.doesNotMatch(app, /viewport\.top|pt-\[68px\]|canvasW <= 3840/);
+  assert.match(app, /className="sb-canvas-viewport"[^>]+data-glisse-backdrop/);
+  assert.doesNotMatch(app, /className="sb-artboard-surface"[^>]+data-glisse-backdrop/);
 });
 
-test('phone controls wrap within the shell and short steady viewports can scroll vertically', () => {
+test('responsive overlay panels wrap without horizontal scrolling and preserve safe-area controls', () => {
   for (const selector of ['.lg-toolbar.sb-toolbar', '.lg-toolbar.sb-tool-dock']) {
-    const rule = declarations(selector, 'max-width: 700px');
-    assert.equal(rule.get('flex-wrap'), 'wrap');
-    assert.equal(rule.get('max-inline-size'), '100%');
-    assert.equal(rule.has('overflow-x'), false);
+    assert.equal(declarations(selector, 'max-width: 700px').get('flex-wrap'), 'wrap');
+    assert.equal(declarations(selector, 'max-width: 700px').has('overflow-x'), false);
   }
-  const cap = declarations('.sb-toolbar-material.lg-glass', 'max-height: 480px');
-  assert.match(cap.get('max-block-size'), /dvh/);
+  assert.match(declarations('.sb-editor-top').get('inset-block-start'), /safe-area-inset-top/);
+  assert.match(declarations('.sb-editor-bottom').get('inset-block-end'), /safe-area-inset-bottom/);
   assert.equal(declarations('.sb-toolbar-material .lg-toolbar', 'max-height: 480px').get('overflow-y'), 'auto');
-  assert.equal(declarations('.sb-add-media-button.lg-button', 'max-width: 700px').get('min-block-size'), '44px');
+  assert.match(declarations('.sb-media-popover').get('--sb-popover-gutter'), /safe-area-inset-right/);
+  assert.match(declarations('.sb-media-popover').get('--sb-popover-start'), /safe-area-inset-left/);
 });
 
-test('menus respect both side safe areas and feedback does not consume viewport grid space', () => {
-  const popover = declarations('.sb-media-popover');
-  assert.equal(popover.get('position'), 'fixed');
-  assert.match(popover.get('--sb-popover-gutter'), /safe-area-inset-right/);
-  assert.match(popover.get('--sb-popover-start'), /safe-area-inset-left/);
-  assert.match(popover.get('inset'), /clamp/);
-  for (const selector of ['.sb-feedback-layer', '.sb-conflict-banner']) {
-    const overlay = declarations(selector);
-    assert.equal(overlay.get('grid-area'), 'canvas');
-    assert.equal(overlay.get('position'), 'absolute');
+test('toolbar and dock preserve original controls and order, with keyboard Reset view', () => {
+  const toolbar = app.slice(app.indexOf('aria-label="Workspace controls"'), app.indexOf('aria-label="Board tools"'));
+  const dock = app.slice(app.indexOf('aria-label="Board tools"'), app.indexOf('ref={containerRef}', app.indexOf('aria-label="Board tools"')));
+  for (const [section, labels] of [
+    [toolbar, ['aria-label="Boards"', 'aria-label="Canvas width"', 'aria-label="Recalc canvas size"', 'aria-label="Canvas zoom"', "label: 'Board storage'"]],
+    [dock, ['Add media', 'Paste link from clipboard', "'Collect'", "'Shuffle'", 'Shuffle intensity', 'Export approved Styleboard references', '>Reset view<', '>Save<']],
+  ]) {
+    let last = -1;
+    for (const label of labels) {
+      const match = section.indexOf(label);
+      assert.ok(match > last, label + ' present and in original order');
+      last = match;
+    }
   }
+  assert.doesNotMatch(dock, /Fit board|Fit selection|Swap selected/);
+  assert.match(app, /e\.key === '0'[\s\S]{0,80}resetView\(\)/);
 });
 
-test('compact tile HUD cannot overlap or receive input on a selected tile', () => {
-  assert.equal(declarations('.sb-tile[data-compact-hud="true"] .sb-tile-hud').get('display'), 'none');
-  assert.equal(declarations('.sb-stage-swap-instructions').get('pointer-events'), 'none');
+test('original compact tile actions portal in one keyboard-accessible screen overlay', () => {
+  assert.match(app, /compactHud[\s\S]+?selected && compactHudAnchor && compactHudHostRef\.current && createPortal/);
+  assert.match(app, /event\.key === 'Tab' && !event\.shiftKey/);
+  assert.match(app, /event\.key === 'Tab' && event\.shiftKey/);
+  for (const label of ['Zoom out media', 'Zoom in media', 'Reset media view', 'Pan media', 'Move tile', 'Copy media or link', 'Delete item']) {
+    assert.ok(app.includes('aria-label="' + label + '"'), label);
+  }
+  assert.equal(declarations('.sb-compact-tile-hud').get('flex-wrap'), 'wrap');
+  assert.equal(declarations('.sb-compact-tile-hud .sb-tile-hud').get('position'), 'static');
+  assert.equal(declarations('.sb-compact-hud-layer').get('pointer-events'), 'none');
+});
+
+test('measured overlay fit never shifts the stage origin; compact controls stay reachable', () => {
+  const stage = { left: 30, top: 20, right: 350, bottom: 620 };
+  const top = { left: 40, top: 28, right: 340, bottom: 100 };
+  const bottom = { left: 45, top: 535, right: 335, bottom: 607 };
+  const frame = frameBetweenChrome(stage, top, bottom);
+  assert.deepEqual(frame, { x: 12, y: 92, width: 296, height: 411 });
+  const tile = { x: 270, y: 480, width: 4, height: 4 };
+  const hud = placeCompactTileControls(tile, frame);
+  assert.ok(hud.width <= frame.width);
+  assert.ok(hud.x >= frame.x && hud.x + hud.width <= frame.x + frame.width);
+  assert.ok(hud.y + hud.height <= tile.y, 'dock avoidance chooses above the tile');
+  assert.equal(stage.top, 20, 'physical input origin is unchanged');
+});
+
+test('only media opacity is suppressed while a current resize draft is active', () => {
+  assert.equal(declarations('.sb-canvas-viewport[data-resize-active] .sb-tile-media').get('transition-duration'), '0ms');
+  assert.match(app, /data-resize-active=\{resizeDraft\?\.board === board && resizeDraft\.base === items/);
+  assert.match(app, /function endStagePointer[\s\S]*?cancelResizeFrame\(edit\);\s*setResizeDraft\(null\)/);
+  assert.match(app, /function clearStageGestures[\s\S]*?setResizeDraft\(null\)/);
 });

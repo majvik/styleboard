@@ -24,3 +24,10 @@ CREATE TABLE IF NOT EXISTS sb_board_revisions (
   revision INTEGER NOT NULL DEFAULT 0
 );
 INSERT OR IGNORE INTO sb_board_revisions (board, revision) VALUES ('moodboard', 0), ('styleboard', 0);
+CREATE TABLE IF NOT EXISTS sb_board_artboards (
+  board TEXT PRIMARY KEY CHECK (board IN ('moodboard', 'styleboard')) REFERENCES sb_board_revisions(board),
+  width INTEGER NOT NULL CHECK (width BETWEEN 1000 AND 65536),
+  height INTEGER NOT NULL CHECK (height BETWEEN 1000 AND 65536),
+  CHECK ((board = 'moodboard' AND width * 9 = height * 16)
+      OR (board = 'styleboard' AND width = height AND width >= 1920))
+);
