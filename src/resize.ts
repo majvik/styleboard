@@ -19,8 +19,31 @@ export function computeEdgeShift<T extends TileBounds>(
   const leading = edge === 'left' || edge === 'up';
   const line = leading ? tile[origin] : end(tile);
   const moving = new Set([tile]);
-  // Follow only contiguous shared dividers, including T junctions.
-  if (sharedDividers) {
+  // Only cards that end or start on this divider can join a shared
+  // resize. Index those cards by their perpendicular spans instead of
+  // scanning the whole artboard for every member of a T-junction.
+  if (sharedDividers && prev.length >= 128) {
+    const index = (items: T[]) => {
+      items.sort((a, b) => a[cross] - b[cross]);
+      let max = -Infinity;
+      const ends = items.map(item => (max = Math.max(max, item[cross] + item[span])));
+      return { items, ends };
+    };
+    const leadingMembers = index(prev.filter(item => item[origin] === line));
+    const trailingMembers = index(prev.filter(item => end(item) === line));
+    for (const member of moving) {
+      const { items, ends } = member[origin] === line ? trailingMembers : leadingMembers;
+      let lo = 0, hi = items.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (ends[mid] <= member[cross]) lo = mid + 1;
+        else hi = mid;
+      }
+      for (let i = lo; i < items.length && items[i][cross] < member[cross] + member[span]; i++) {
+        if (overlaps(member, items[i], 0)) moving.add(items[i]);
+      }
+    }
+  } else if (sharedDividers) {
     for (const member of moving) {
       const leadingEdge = member[origin] === line;
       for (const other of prev) {
@@ -31,11 +54,14 @@ export function computeEdgeShift<T extends TileBounds>(
 
   let low = -line;
   let high = limit - line;
+  // Cards on the other side of a moving edge cannot constrain that edge.
+  const before = moving.size > 1 ? prev.filter(item => !moving.has(item) && end(item) <= line) : prev;
+  const after = moving.size > 1 ? prev.filter(item => !moving.has(item) && item[origin] >= line) : prev;
   for (const member of moving) {
     const leadingEdge = member[origin] === line;
     if (leadingEdge) high = Math.min(high, member[size] - 1);
     else low = Math.max(low, 1 - member[size]);
-    for (const other of prev) {
+    for (const other of leadingEdge ? before : after) {
       if (moving.has(other) || !overlaps(member, other, gutter)) continue;
       if (leadingEdge && end(other) <= line) low = Math.max(low, Math.min(0, end(other) + gutter - line));
       if (!leadingEdge && other[origin] >= line) high = Math.min(high, Math.max(0, other[origin] - gutter - line));

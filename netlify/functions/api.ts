@@ -180,13 +180,25 @@ export const handler: Handler = async (event) => {
       if (!board) return err(400, 'board is required');
 
       if (board !== 'moodboard' && board !== 'styleboard') return err(400, 'invalid board');
+      const knownRevisionParam = url.searchParams.get('knownRevision');
+      const knownRevision = knownRevisionParam === null ? null : Number(knownRevisionParam);
+      if (knownRevisionParam !== null && (!/^(0|[1-9]\d*)$/.test(knownRevisionParam) || !Number.isSafeInteger(knownRevision))) {
+        return err(400, 'invalid knownRevision');
+      }
+
       await ensureD1Schema();
-      const rows = await d1Query(`SELECT i.id, i.board, i.url, i.kind, i.gx, i.gy, i.gw, i.gh, i.approved, i.natw AS natW, i.nath AS natH, i.natr AS natR, r.revision AS revision, v.zoom AS mediaZoom, v.x AS mediaX, v.y AS mediaY FROM sb_board_revisions r LEFT JOIN sb_items i ON i.board = r.board LEFT JOIN sb_item_media_views v ON v.item_id = i.id WHERE r.board = ? ORDER BY i.id`, [board]);
+      // Keep the revision and items in the same SQL snapshot. If the board is
+      // unchanged, the gated LEFT JOIN only returns the revision row.
+      const rows = await d1Query(`SELECT i.id, i.board, i.url, i.kind, i.gx, i.gy, i.gw, i.gh, i.approved, i.natw AS natW, i.nath AS natH, i.natr AS natR, r.revision AS revision, v.zoom AS mediaZoom, v.x AS mediaX, v.y AS mediaY FROM sb_board_revisions r LEFT JOIN sb_items i ON i.board = CASE WHEN ? IS NULL OR r.revision <> ? THEN r.board ELSE NULL END LEFT JOIN sb_item_media_views v ON v.item_id = i.id WHERE r.board = ? ORDER BY i.id`, [knownRevision, knownRevision, board]);
+      const revision = Number(rows[0]?.revision ?? 0);
+      if (rows.length && knownRevision === revision) {
+        return ok(200, JSON.stringify({ unchanged: true, revision }), { ...cors(), 'Cache-Control': 'no-store' });
+      }
       const items = rows.filter((row: any) => row.id !== null).map(({ mediaZoom, mediaX, mediaY, ...item }: any) => ({
         ...item,
         ...(mediaZoom == null ? {} : { mediaView: { zoom: mediaZoom, x: mediaX, y: mediaY } }),
       }));
-      return ok(200, JSON.stringify({ items, revision: Number(rows[0]?.revision ?? 0) }), cors());
+      return ok(200, JSON.stringify({ items, revision }), { ...cors(), 'Cache-Control': 'no-store' });
     }
 
     if (op === 'clear') {

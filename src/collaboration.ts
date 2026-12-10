@@ -1,3 +1,5 @@
+import RBush from 'rbush';
+
 export type BoardItem = {
   id: string;
   url: string;
@@ -27,13 +29,17 @@ function sameItem(a: BoardItem | undefined, b: BoardItem | undefined): boolean {
     (a.mediaView?.y ?? 0) === (b.mediaView?.y ?? 0);
 }
 
-function overlapsWithGap(a: BoardItem, b: BoardItem, gap = 1): boolean {
+export function boardItemGap(board: string): number {
+  return board === 'moodboard' ? 0 : 1;
+}
+
+function overlapsWithGap(a: BoardItem, b: BoardItem, gap: number): boolean {
   return a.gx < b.gx + b.gw + gap && b.gx < a.gx + a.gw + gap &&
     a.gy < b.gy + b.gh + gap && b.gy < a.gy + a.gh + gap;
 }
 
 /** Merge independent edits by item ID; unresolved same-item or layout collisions are returned explicitly. */
-export function mergeBoardItems<T extends BoardItem>(base: T[], local: T[], remote: T[]): MergeResult<T> {
+export function mergeBoardItems<T extends BoardItem>(base: T[], local: T[], remote: T[], gap = 1): MergeResult<T> {
   const baseById = new Map(base.map(item => [item.id, item]));
   const localById = new Map(local.map(item => [item.id, item]));
   const remoteById = new Map(remote.map(item => [item.id, item]));
@@ -64,9 +70,19 @@ export function mergeBoardItems<T extends BoardItem>(base: T[], local: T[], remo
   });
 
   if (conflicts.length === 0) {
-    for (let i = 0; i < items.length; i++) {
-      for (let j = i + 1; j < items.length; j++) {
-        if (overlapsWithGap(items[i], items[j])) conflicts.push([items[i].id, items[j].id].sort().join(','));
+    const bounds = items.map((item, index) => ({
+      index, minX: item.gx, minY: item.gy, maxX: item.gx + item.gw, maxY: item.gy + item.gh,
+    }));
+    const spatialIndex = new RBush<(typeof bounds)[number]>().load(bounds);
+    for (const { index, minX, minY, maxX, maxY } of bounds) {
+      const item = items[index];
+      const candidates = spatialIndex.search({ minX: minX - gap, minY: minY - gap, maxX: maxX + gap, maxY: maxY + gap });
+      for (const candidate of candidates) {
+        if (candidate.index <= index) continue;
+        const other = items[candidate.index];
+        // The R-tree's inclusive bounds are a broad phase; exact comparison
+        // preserves the strict model geometry, including touching mood tiles.
+        if (overlapsWithGap(item, other, gap)) conflicts.push([item.id, other.id].sort().join(','));
       }
     }
   }

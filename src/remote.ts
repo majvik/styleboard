@@ -1,9 +1,12 @@
 export type BoardKey = 'moodboard' | 'styleboard';
 export type RemoteBoard = { items: any[]; revision: number };
-export type RemoteSaveResult = { items: any[]; revision: number; merged: boolean; submittedItems?: any[] };
+export type RemotePollResult = RemoteBoard | { unchanged: true; revision: number };
+export type RemoteSavedResult = { status: 'saved'; items: any[]; revision: number; merged: boolean; submittedItems: any[] };
+export type RemoteSaveResult = RemoteSavedResult | { status: 'superseded' };
 export type SetupStatus = { d1Configured: boolean; r2Configured: boolean; writePasswordConfigured: boolean; ready: boolean; d1Reachable?: boolean; r2Reachable?: boolean };
-const API = import.meta.env.VITE_API_BASE || '/api';
-import { mergeBoardItems } from './collaboration';
+import { boardItemGap, mergeBoardItems } from './collaboration';
+
+const API = import.meta.env?.VITE_API_BASE || '/api';
 
 export async function remoteSetupStatus(): Promise<SetupStatus | null> {
   try {
@@ -47,22 +50,38 @@ export async function uploadBlobToS3(board: BoardKey, id: string, blob: Blob, pa
   return { publicUrl };
 }
 
-export async function remoteLoad(board: BoardKey): Promise<RemoteBoard | null> {
+async function requestBoard(board: BoardKey, knownRevision?: number): Promise<RemotePollResult | null> {
+  const params = new URLSearchParams({ op: 'list', board });
+  const hasRevision = knownRevision !== undefined && Number.isSafeInteger(knownRevision) && knownRevision >= 0;
+  if (hasRevision) params.set('knownRevision', String(knownRevision));
   try {
-    const r = await fetch(`${API}?op=list&board=${board}`);
+    const r = await fetch(API + '?' + params, { cache: 'no-store' });
     if (!r.ok) return null;
     const j = await r.json();
-    return Array.isArray(j.items) && Number.isInteger(j.revision)
+    if (hasRevision && j?.unchanged === true && j.revision === knownRevision) {
+      return { unchanged: true, revision: j.revision };
+    }
+    return Array.isArray(j?.items) && Number.isInteger(j.revision)
       ? { items: j.items, revision: j.revision }
       : null;
   } catch { return null; }
 }
 
+export async function remoteLoad(board: BoardKey): Promise<RemoteBoard | null> {
+  const data = await requestBoard(board);
+  return data && !('unchanged' in data) ? data : null;
+}
+
+/** Polls by revision; old API versions may still return a full snapshot. */
+export function remotePoll(board: BoardKey, knownRevision: number): Promise<RemotePollResult | null> {
+  return requestBoard(board, knownRevision);
+}
+
 type PendingSave = { timer: number; resolve: (result: RemoteSaveResult) => void; reject: (error: Error) => void };
 const pendingSaves = new Map<BoardKey, PendingSave>();
-const saveQueues = new Map<BoardKey, Promise<RemoteSaveResult>>();
+const saveQueues = new Map<BoardKey, Promise<RemoteSavedResult>>();
 
-async function saveSnapshot(board: BoardKey, items: any[], pass: string, baseItems: any[], baseRevision: number, allowMerge: boolean): Promise<RemoteSaveResult> {
+async function saveSnapshot(board: BoardKey, items: any[], pass: string, baseItems: any[], baseRevision: number, allowMerge: boolean): Promise<RemoteSavedResult> {
   const res = await fetch(`${API}?op=save`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-pass': pass },
@@ -76,7 +95,7 @@ async function saveSnapshot(board: BoardKey, items: any[], pass: string, baseIte
     error.revision = latest?.revision ?? body.revision;
     error.remoteItems = latest?.items;
     if (allowMerge && latest) {
-      const merged = mergeBoardItems(baseItems, items, latest.items);
+      const merged = mergeBoardItems(baseItems, items, latest.items, boardItemGap(board));
       if (merged.conflicts.length === 0) {
         const saved = await saveSnapshot(board, merged.items, pass, latest.items, latest.revision, false);
         return { ...saved, items: merged.items, submittedItems: items, merged: true };
@@ -87,17 +106,17 @@ async function saveSnapshot(board: BoardKey, items: any[], pass: string, baseIte
   }
   if (!res.ok) throw new Error(body.error || `${res.status} ${await res.text().catch(() => '')}`);
   if (!Number.isInteger(body.revision)) throw new Error('Server did not return the new board revision');
-  return { revision: body.revision, items, submittedItems: items, merged: false };
+  return { status: 'saved', revision: body.revision, items, submittedItems: items, merged: false };
 }
 
-function enqueueSave(board: BoardKey, items: any[], pass: string, baseRevision: number, baseItems: any[]): Promise<RemoteSaveResult> {
-  const initial: RemoteSaveResult = { revision: baseRevision, items: baseItems, submittedItems: baseItems, merged: false };
+function enqueueSave(board: BoardKey, items: any[], pass: string, baseRevision: number, baseItems: any[]): Promise<RemoteSavedResult> {
+  const initial: RemoteSavedResult = { status: 'saved', revision: baseRevision, items: baseItems, submittedItems: baseItems, merged: false };
   const previousRequest = saveQueues.get(board) ?? Promise.resolve(initial);
-  const request: Promise<RemoteSaveResult> = previousRequest.catch(() => initial).then(async previous => {
+  const request: Promise<RemoteSavedResult> = previousRequest.catch(() => initial).then(async previous => {
     const revision = Math.max(baseRevision, previous.revision);
     const baseline = previous.revision >= baseRevision ? previous.items : baseItems;
-    const priorLocalSnapshot = previous.submittedItems || previous.items;
-    const rebased = previous.revision > baseRevision ? mergeBoardItems(priorLocalSnapshot, items, previous.items) : { items, conflicts: [] as string[] };
+    const priorLocalSnapshot = previous.submittedItems;
+    const rebased = previous.revision > baseRevision ? mergeBoardItems(priorLocalSnapshot, items, previous.items, boardItemGap(board)) : { items, conflicts: [] as string[] };
     if (rebased.conflicts.length) {
       const error = new Error(`Conflicting queued edits to ${rebased.conflicts.join(', ')}. Review the latest board before saving.`) as Error & { status?: number; revision?: number; remoteItems?: any[] };
       error.status = 409;
@@ -105,17 +124,20 @@ function enqueueSave(board: BoardKey, items: any[], pass: string, baseRevision: 
       error.remoteItems = previous.items;
       throw error;
     }
-    return saveSnapshot(board, rebased.items, pass, baseline, revision, true);
+    const saved = await saveSnapshot(board, rebased.items, pass, baseline, revision, true);
+    // Keep the caller's original local snapshot as the next queue base. Remote
+    // additions introduced by a rebase must not become implicit local deletions.
+    return { ...saved, submittedItems: items, merged: saved.merged || rebased.items !== items };
   });
   saveQueues.set(board, request);
   return request;
 }
 
-export function remoteSaveNow(board: BoardKey, items: any[], pass: string, baseRevision: number, baseItems: any[]): Promise<RemoteSaveResult> {
+export function remoteSaveNow(board: BoardKey, items: any[], pass: string, baseRevision: number, baseItems: any[]): Promise<RemoteSavedResult> {
   const pending = pendingSaves.get(board);
   if (pending) {
     window.clearTimeout(pending.timer);
-    pending.resolve({ revision: baseRevision, items: baseItems, submittedItems: baseItems, merged: false });
+    pending.resolve({ status: 'superseded' });
     pendingSaves.delete(board);
   }
   return enqueueSave(board, items, pass, baseRevision, baseItems);
@@ -126,13 +148,14 @@ export function remoteSave(board: BoardKey, items: any[], pass: string | null, b
   const previous = pendingSaves.get(board);
   if (previous) {
     window.clearTimeout(previous.timer);
-    previous.resolve({ revision: baseRevision, items: baseItems, submittedItems: baseItems, merged: false });
+    previous.resolve({ status: 'superseded' });
   }
 
   return new Promise<RemoteSaveResult>((resolve, reject) => {
     const pending: PendingSave = { timer: 0, resolve, reject };
     pending.timer = window.setTimeout(() => {
-      if (pendingSaves.get(board) === pending) pendingSaves.delete(board);
+      if (pendingSaves.get(board) !== pending) return;
+      pendingSaves.delete(board);
       enqueueSave(board, items, pass, baseRevision, baseItems).then(resolve, reject);
     }, 300);
     pendingSaves.set(board, pending);

@@ -1,20 +1,28 @@
 import { useLayoutEffect, useMemo, useState, type RefObject } from 'react';
 import RBush from 'rbush';
+import {
+  collectTileMediaBudget,
+  type TileMediaBounds,
+  type TileMediaCamera,
+  type TileMediaKind,
+} from './tile-media';
 
-type Bounds = { id: string; gx: number; gy: number; gw: number; gh: number };
-type Camera = { scale: number; tx: number; ty: number };
-
-export function useVisibleTiles<T extends Bounds>(
-  items: T[], camera: Camera, cell: number, container: RefObject<HTMLDivElement>, selectedId: string | null,
+export function useVisibleTiles<T extends TileMediaBounds>(
+  items: T[], camera: TileMediaCamera, cell: number, container: RefObject<HTMLDivElement>,
+  selectedId: string | null, getMediaKind?: (item: T) => TileMediaKind | undefined,
+  activeMediaId: string | null = null,
 ) {
   const [viewport, setViewport] = useState({ width: 0, height: 0, top: 0 });
   useLayoutEffect(() => {
     const element = container.current;
     if (!element) return;
-    const measure = () => setViewport({
-      width: element.clientWidth, height: element.clientHeight,
-      top: parseFloat(getComputedStyle(element).paddingTop) || 0,
-    });
+    const measure = () => {
+      const width = element.clientWidth;
+      const height = element.clientHeight;
+      const top = parseFloat(getComputedStyle(element).paddingTop) || 0;
+      setViewport(current => current.width === width && current.height === height && current.top === top
+        ? current : { width, height, top });
+    };
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(element);
@@ -34,16 +42,24 @@ export function useVisibleTiles<T extends Bounds>(
   const visibleTiles = useMemo(() => {
     const padding = 128;
     const unit = camera.scale * cell;
-    const visible = tree.search({
+    const visible = new Set<number>(Number.isFinite(unit) && unit > 0 ? tree.search({
       minX: (-padding - camera.tx) / unit,
       maxX: (viewport.width + padding - camera.tx) / unit,
       minY: (-padding - camera.ty - viewport.top) / unit,
       maxY: (viewport.height + padding - camera.ty - viewport.top) / unit,
-    }).map(entry => entry.index);
-    // Keep pointer capture and keyboard focus while the selected tile leaves view.
-    const selected = selectedId === null ? undefined : indices.get(selectedId);
-    if (selected !== undefined && !visible.includes(selected)) visible.push(selected);
-    return visible.sort((a, b) => a - b).map(index => items[index]);
-  }, [items, tree, indices, camera, cell, viewport, selectedId]);
-  return { visibleTiles, viewport };
+    }).map(entry => entry.index) : []);
+    // Keep pointer capture, keyboard focus and intentional playback/interaction.
+    for (const id of [selectedId, activeMediaId]) {
+      const index = id === null ? undefined : indices.get(id);
+      if (index !== undefined) visible.add(index);
+    }
+    return [...visible].sort((a, b) => a - b).map(index => items[index]);
+  }, [items, tree, indices, camera, cell, viewport, selectedId, activeMediaId]);
+
+  const mediaTileIds = useMemo(() => getMediaKind
+    ? collectTileMediaBudget(visibleTiles, camera, cell, viewport, getMediaKind, selectedId, activeMediaId)
+    : new Set(visibleTiles.map(item => item.id)),
+    [visibleTiles, camera, cell, viewport, getMediaKind, selectedId, activeMediaId]);
+
+  return { visibleTiles, viewport, mediaTileIds };
 }

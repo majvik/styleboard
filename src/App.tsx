@@ -1,8 +1,9 @@
 import { placeTile } from './placement';
+import { LARGE_MOODBOARD_THRESHOLD, layoutLargeMoodboard } from './mood-layout';
 import { useVisibleTiles } from './useVisibleTiles';
 import { computeEdgeShift, type Dir } from './resize';
 import React, { useEffect, useRef, useState, useLayoutEffect } from "react";
-import { remoteLoad, remoteSave, remoteSaveNow, remoteSetupStatus, blobToDataURL, uploadBlobToS3 } from './remote';
+import { remoteLoad, remotePoll, remoteSave, remoteSaveNow, remoteSetupStatus, uploadBlobToS3 } from './remote';
 import { BoardStorageDialog } from './BoardStorageDialog';
 import { mergeBoardItems } from './collaboration';
 import { approvedStyleboardMarkdown } from './design-export';
@@ -239,6 +240,10 @@ function isHostedVideoPage(value: string) {
   } catch {
     return false;
   }
+}
+
+function effectiveMediaKind(item: SBItem): ItemKind {
+  return item.kind === 'video' && isHostedVideoPage(item.url) ? 'site' : item.kind;
 }
 
 function siteFrameUrl(value: string) {
@@ -1373,6 +1378,7 @@ function partitionMoodboard(itemsIn: SBItem[], W:number, H:number, fullFill:bool
 
 function reflowMoodboard(prev: SBItem[], W:number, H:number, intensity100:number=40): SBItem[] | null {
   const items = prev.filter(Boolean);
+  if (items.length >= LARGE_MOODBOARD_THRESHOLD) return layoutLargeMoodboard(items, W, H, getAspect);
   const t = Math.min(1, Math.max(0, intensity100/100));
   for (const fullFill of [false, true]) {
     const candidate = layoutMoodboard(items, W, H, { fullFill, intensity: t });
@@ -1383,6 +1389,7 @@ function reflowMoodboard(prev: SBItem[], W:number, H:number, intensity100:number
 
 function shuffleMoodboard(prev: SBItem[], W:number, H:number, intensity100:number): SBItem[] | null {
   const items = prev.filter(Boolean);
+  if (items.length >= LARGE_MOODBOARD_THRESHOLD) return layoutLargeMoodboard(items, W, H, getAspect, true);
   const t = Math.min(1, Math.max(0, intensity100/100));
   const previousById = new Map(items.map(item => [item.id, item]));
   const changed = (layout: SBItem[]) => layout.some(item => {
@@ -1474,6 +1481,10 @@ function AppInner() {
   const [board, setBoard] = useState<BoardKey>("moodboard");
   const [items, setItems] = useState<SBItem[]>(() => loadBoard("moodboard"));
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [activeMediaId, setActiveMediaId] = useState<string | null>(null);
+  const onActiveMediaChange = React.useCallback((id: string, active: boolean) => {
+    setActiveMediaId(current => active ? id : current === id ? null : current);
+  }, []);
   const [itemsBoard, setItemsBoard] = useState<BoardKey>("moodboard");
   const [setupGuideOpen, setSetupGuideOpen] = useState(false);
   const [collaborationConflict, setCollaborationConflict] = useState<{ board: BoardKey; items: SBItem[] | null; revision: number; message: string } | null>(null);
@@ -1943,7 +1954,7 @@ function AppInner() {
   const isPanningRef = useRef(false);
   const startRef = useRef<{x:number;y:number;tx:number;ty:number}|null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const { visibleTiles, viewport } = useVisibleTiles(items, cam, GRID, containerRef, selectedId);
+  const { visibleTiles, viewport, mediaTileIds } = useVisibleTiles(items, cam, GRID, containerRef, selectedId, effectiveMediaKind, activeMediaId);
   const touchPointersRef = useRef(new Map<number, { x: number; y: number }>());
   const touchGestureRef = useRef<{ kind: 'pan' | 'pinch'; startX: number; startY: number; startCam: { scale: number; tx: number; ty: number }; startDistance?: number; worldX?: number; worldY?: number } | null>(null);
 
@@ -2023,7 +2034,7 @@ function AppInner() {
         setItems(result.items as SBItem[]);
         setCollaborationConflict(null);
       } else {
-        const latest = mergeBoardItems(snapshot, itemsRef.current, result.items);
+        const latest = mergeBoardItems(snapshot, itemsRef.current, result.items, board === 'moodboard' ? 0 : GUTTER);
         if (latest.conflicts.length) {
           setCollaborationConflict({ board, items: result.items as SBItem[], revision: result.revision, message: `New edits overlap the cloud version (${latest.conflicts.join(', ')}).` });
         } else {
@@ -2108,7 +2119,7 @@ function AppInner() {
       const fittedItems = fitItemsToCanvas(loadedItems, canvasSizesRef.current[requestedBoard]);
       if (editRevisionRef.current !== editRevision) {
         const localCurrent = itemsRef.current;
-        const merged = mergeBoardItems(localItems, localCurrent, loadedItems);
+        const merged = mergeBoardItems(localItems, localCurrent, loadedItems, requestedBoard === 'moodboard' ? 0 : GUTTER);
         if (merged.conflicts.length) {
           boardRevisionRef.current[requestedBoard] = data.revision;
           boardObservedRevisionRef.current[requestedBoard] = data.revision;
@@ -2133,22 +2144,30 @@ function AppInner() {
   }, [board]);
 
   useEffect(() => {
-    if (!boardRemoteReadyRef.current[board]) return;
+    if (itemsBoard !== board || !boardRemoteReadyRef.current[board]) return;
     let active = true;
+    let timer: number;
     const poll = async () => {
-      const data = await remoteLoad(board);
-      if (!active || !data || boardRef.current !== board || data.revision <= boardObservedRevisionRef.current[board]) return;
-      const remoteItems = normalizeRemoteItems(data.items, board);
-      boardObservedRevisionRef.current[board] = data.revision;
-      if (boardEditRevisionRef.current[board] === boardSyncedEditRevisionRef.current[board]) {
-        acceptRemoteSnapshot(board, remoteItems, data.revision, fitItemsToCanvas(remoteItems, canvasSizesRef.current[board]));
-        setCollaborationConflict(current => current?.board === board ? null : current);
-      } else {
-        setCollaborationConflict({ board, items: remoteItems, revision: data.revision, message: 'A collaborator updated this board. Your local edits are preserved.' });
+      if (!active || boardRef.current !== board) return;
+      try {
+        const data = await remotePoll(board, boardObservedRevisionRef.current[board]);
+        if (!active || !data || 'unchanged' in data || boardRef.current !== board || data.revision <= boardObservedRevisionRef.current[board]) return;
+        const remoteItems = normalizeRemoteItems(data.items, board);
+        boardObservedRevisionRef.current[board] = data.revision;
+        if (boardEditRevisionRef.current[board] === boardSyncedEditRevisionRef.current[board]) {
+          acceptRemoteSnapshot(board, remoteItems, data.revision, fitItemsToCanvas(remoteItems, canvasSizesRef.current[board]));
+          setCollaborationConflict(current => current?.board === board ? null : current);
+        } else {
+          setCollaborationConflict({ board, items: remoteItems, revision: data.revision, message: 'A collaborator updated this board. Your local edits are preserved.' });
+        }
+      } catch (error) {
+        if (active) console.warn(`[styleboard] ${board} remote poll failed`, error);
+      } finally {
+        if (active) timer = window.setTimeout(poll, 5000);
       }
     };
-    const timer = window.setInterval(() => { void poll(); }, 5000);
-    return () => { active = false; window.clearInterval(timer); };
+    timer = window.setTimeout(poll, 5000);
+    return () => { active = false; window.clearTimeout(timer); };
   }, [board, itemsBoard, remoteReadyVersion]);
 
   useEffect(() => {
@@ -2160,6 +2179,7 @@ function AppInner() {
       const baseRevision = boardRevisionRef.current[board];
       const editRevision = boardEditRevisionRef.current[board];
       remoteSave(board, snapshot, passRef.current, baseRevision, baseItems).then(result => {
+        if (result.status === 'superseded') return;
         boardRevisionRef.current[board] = result.revision;
         boardObservedRevisionRef.current[board] = result.revision;
         boardBaselineRef.current[board] = result.items.map(item => ({ ...item }));
@@ -2172,7 +2192,7 @@ function AppInner() {
             setItems(result.items as SBItem[]);
             setCollaborationConflict(current => current?.board === board ? null : current);
           } else {
-            const rebased = mergeBoardItems(snapshot, currentItems, result.items);
+            const rebased = mergeBoardItems(snapshot, currentItems, result.items, board === 'moodboard' ? 0 : GUTTER);
             if (rebased.conflicts.length) {
               setCollaborationConflict({ board, items: result.items as SBItem[], revision: result.revision, message: `Your latest edits overlap changes saved by a collaborator (${rebased.conflicts.join(', ')}).` });
               lastLoadedItemsRef.current = result.items as SBItem[];
@@ -2490,6 +2510,7 @@ function AppInner() {
   function switchBoard(nextBoard: BoardKey) {
     if (nextBoard === board) return;
     setSelectedId(null);
+    setActiveMediaId(null);
     boardRef.current = nextBoard;
     boardRemoteReadyRef.current[nextBoard] = false;
     const localItems = fitItemsToCanvas(loadBoard(nextBoard), canvasByBoard[nextBoard]);
@@ -2529,7 +2550,7 @@ function AppInner() {
           itemsRef.current = saved.items as SBItem[];
           setItems(saved.items as SBItem[]);
         } else {
-          const rebased = mergeBoardItems(sourceSnapshot, itemsRef.current, saved.items);
+          const rebased = mergeBoardItems(sourceSnapshot, itemsRef.current, saved.items, targetBoard === 'moodboard' ? 0 : GUTTER);
           if (rebased.conflicts.length) {
             setCollaborationConflict({ board: targetBoard, items: saved.items as SBItem[], revision: saved.revision, message: `Your new edits overlap the saved changes (${rebased.conflicts.join(', ')}).` });
             lastLoadedItemsRef.current = saved.items as SBItem[];
@@ -2555,6 +2576,7 @@ function AppInner() {
       return;
     }
     if (!window.confirm('Delete this item?')) return;
+    onActiveMediaChange(id, false);
     setItemsUndo(items => {
       const next = items.filter(item => item.id !== id);
       return board === 'moodboard' ? reflowMoodboard(next, W, H, moodShuffleIntensity) ?? next : next;
@@ -2742,6 +2764,9 @@ function AppInner() {
               onMediaView={updateMediaView}
               onSwap={swapTiles}
               selected={selectedId === it.id}
+              mediaAllowed={mediaTileIds.has(it.id)}
+              mediaActive={activeMediaId === it.id}
+              onActiveMediaChange={onActiveMediaChange}
               onSelect={setSelectedId}
               onEdgeDrag={dragTile}
               onEdgeDragEnd={finishTileDrag}
@@ -2808,7 +2833,7 @@ function AppInner() {
 
 const Tile = React.memo(function Tile({
   item, onDelete, onApprove, onMediaView, onSwap, spaceHeld, ctrlHeld, isMoodboard,
-  selected, onSelect, onEdgeDrag, onEdgeDragEnd
+  selected, mediaAllowed, mediaActive, onActiveMediaChange, onSelect, onEdgeDrag, onEdgeDragEnd
 }: {
   item: SBItem;
   onDelete: (id:string)=>void;
@@ -2819,6 +2844,9 @@ const Tile = React.memo(function Tile({
   ctrlHeld: boolean;
   isMoodboard: boolean;
   selected: boolean;
+  mediaAllowed: boolean;
+  mediaActive: boolean;
+  onActiveMediaChange: (id: string, active: boolean) => void;
   onSelect: (id: string) => void;
   onEdgeDrag: (id:string, edge:Dir, delta:number)=>number; // вернёт применённый delta
   onEdgeDragEnd: ()=>void;
@@ -2830,11 +2858,14 @@ const Tile = React.memo(function Tile({
   const mediaZoom = view.zoom;
   const setMediaZoom = (change: (zoom: number) => number) => onMediaView(item.id, { ...view, zoom: change(mediaZoom) });
   const [videoFailed, setVideoFailed] = useState(false);
-  const kind = item.kind === 'video' && isHostedVideoPage(item.url) ? 'site' : item.kind;
+  const kind = effectiveMediaKind(item);
   const mediaTransform = { transform: `translate(${view.x}%, ${view.y}%) scale(${mediaZoom / 100})` };
   const [hovered, setHovered] = useState(false);
-  const [iframeActive, setIframeActive] = useState(false);
-  const [resolvedSrc, setResolvedSrc] = useState<string | null>(null);
+  const iframeActive = kind === 'site' && mediaActive;
+  const [idbSource, setIdbSource] = useState<{ url: string; src: string | null } | null>(null);
+  const localImage = kind === 'image' && isIdbUrl(item.url);
+  const resolvedSrc = localImage ? (idbSource?.url === item.url ? idbSource.src : null) : item.url;
+  const imageUnavailable = localImage && idbSource?.url === item.url && idbSource.src === null;
   const rootRef = useRef<HTMLDivElement | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
 
@@ -2916,29 +2947,28 @@ const Tile = React.memo(function Tile({
 
   const scrollKey = `sb:iframeScroll:${item.url}`;
 
+  useLayoutEffect(() => {
+    setLoaded(false);
+    setVideoFailed(false);
+  }, [item.url, kind, mediaAllowed]);
+
   useEffect(() => {
+    setIdbSource(null);
+    if (!mediaAllowed || !localImage) return;
     let canceled = false;
     let created: string | null = null;
-    (async () => {
-      if (item.kind === 'image' && isIdbUrl(item.url)) {
-        const blob = await idbGetBlob(idFromIdbUrl(item.url));
-        if (!blob) return;
-        if (canceled) return;
-        created = URL.createObjectURL(blob);
-        if (!canceled) setResolvedSrc(created);
-        // Добавляем натуральные размеры для изображений из IndexedDB
-        if (!item.natW && !item.natH) {
-          assignNatSizeToItem(item, blob);
-        }
-      } else {
-        setResolvedSrc(item.url);
-      }
-    })();
+    void idbGetBlob(idFromIdbUrl(item.url)).then(blob => {
+      if (canceled) return;
+      created = blob ? URL.createObjectURL(blob) : null;
+      setIdbSource({ url: item.url, src: created });
+    }).catch(() => {
+      if (!canceled) setIdbSource({ url: item.url, src: null });
+    });
     return () => {
       canceled = true;
       if (created) URL.revokeObjectURL(created);
     };
-  }, [item.url, item.kind]);
+  }, [item.url, localImage, mediaAllowed]);
 
   function tryAttachScrollHandlers() {
     const frame = iframeRef.current;
@@ -2999,10 +3029,10 @@ const Tile = React.memo(function Tile({
   useEffect(() => {
     if (!iframeActive) return;
     const offClick = (e: MouseEvent) => {
-      if (!rootRef.current?.contains(e.target as Node)) setIframeActive(false);
+      if (!rootRef.current?.contains(e.target as Node)) onActiveMediaChange(item.id, false);
     };
     const offEsc = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setIframeActive(false);
+      if (e.key === "Escape") onActiveMediaChange(item.id, false);
     };
     window.addEventListener("mousedown", offClick, true);
     window.addEventListener("keydown", offEsc);
@@ -3010,7 +3040,7 @@ const Tile = React.memo(function Tile({
       window.removeEventListener("mousedown", offClick, true);
       window.removeEventListener("keydown", offEsc);
     };
-  }, [iframeActive]);
+  }, [iframeActive, item.id, onActiveMediaChange]);
 
   const left = item.gx * GRID;
   const top = item.gy * GRID;
@@ -3102,7 +3132,13 @@ const Tile = React.memo(function Tile({
       aria-label={`${kind} tile`}
       onFocus={() => onSelect(item.id)}
       onPointerDownCapture={event => { if (event.button === 0 && !spaceHeld && !ctrlHeld) onSelect(item.id); }}
-      onDoubleClick={event => { if (!moveMode && !panMode && kind === "site" && !(event.target as Element).closest('.sb-tile-hud')) setIframeActive(v => !v); }}
+      onDoubleClick={event => { if (!moveMode && !panMode && kind === "site" && !(event.target as Element).closest('.sb-tile-hud')) onActiveMediaChange(item.id, !iframeActive); }}
+      onKeyDown={event => {
+        if (event.key === 'Enter' && event.target === event.currentTarget && kind === 'site' && !moveMode && !panMode) {
+          event.preventDefault();
+          onActiveMediaChange(item.id, !iframeActive);
+        }
+      }}
       style={{ left, top, width, height }}
       className={
         "group absolute overflow-hidden " +
@@ -3150,11 +3186,19 @@ const Tile = React.memo(function Tile({
       )}
 
       <div className="w-full h-full relative">
-        {!loaded && kind !== 'video' && <Skeleton />}
-        <div className={`${loaded || kind === 'video' ? "opacity-100" : "opacity-0"} transition-opacity duration-300 w-full h-full`}>
+        {!mediaAllowed ? (
+          <div className="sb-media-placeholder h-full w-full grid place-items-center overflow-hidden bg-neutral-900 px-2 text-center text-sm text-neutral-300">
+            {kind === 'site' ? 'Double-click or press Enter to open' : kind === 'video' ? 'Select to load video' : 'Select to load image'}
+          </div>
+        ) : <>
+        {!loaded && kind !== 'video' && !imageUnavailable && <Skeleton />}
+        <div className={`${loaded || kind === 'video' || imageUnavailable ? "opacity-100" : "opacity-0"} transition-opacity duration-300 w-full h-full`}>
           {kind === "image" ? (
-            <img
-              src={resolvedSrc || ''}
+            imageUnavailable ? (
+              <div className="sb-media-placeholder h-full w-full grid place-items-center bg-neutral-900 text-neutral-300">Image unavailable</div>
+            ) : resolvedSrc && <img
+              key={resolvedSrc}
+              src={resolvedSrc}
               alt=""
               className="w-full h-full object-cover bg-black"
               style={mediaTransform}
@@ -3166,12 +3210,18 @@ const Tile = React.memo(function Tile({
             />
           ) : kind === "video" ? (
             <div className="relative h-full w-full bg-black">
-              {!videoFailed && <video src={item.url} controls autoPlay={false} playsInline preload="metadata" className="h-full w-full object-contain" style={mediaTransform} onError={() => setVideoFailed(true)} />}
+              {!videoFailed && <video key={item.url} src={item.url} controls autoPlay={false} playsInline preload="none" className="h-full w-full object-contain" style={mediaTransform}
+                onPlay={() => onActiveMediaChange(item.id, true)}
+                onPause={() => onActiveMediaChange(item.id, false)}
+                onEnded={() => onActiveMediaChange(item.id, false)}
+                onError={() => { setVideoFailed(true); onActiveMediaChange(item.id, false); }}
+              />}
               <a href={item.url} target="_blank" rel="noreferrer" className="absolute top-1 left-1/2 -translate-x-1/2 z-10 rounded bg-black/70 px-2 py-1 text-sm underline">Open video link ↗</a>
             </div>
           ) : (
             <div className="absolute inset-x-0 top-[4px] bottom-[4px]">
               <iframe
+                key={item.url}
                 ref={iframeRef}
                 src={siteFrameUrl(item.url)}
                 title={item.url}
@@ -3199,6 +3249,7 @@ const Tile = React.memo(function Tile({
             </div>
           )}
         </div>
+        </>}
       </div>
 
       {panMode && !spaceHeld && !ctrlHeld && (
