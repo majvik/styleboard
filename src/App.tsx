@@ -1425,8 +1425,31 @@ function reflowMoodboard(prev: SBItem[], W:number, H:number, intensity100:number
   return partitionMoodboard(items, W, H, false) ?? (validMoodLayout(items, items, W, H) ? items.map(item => ({ ...item })) : null);
 }
 
-function shuffleMoodboard(prev: SBItem[], W:number, H:number, intensity100:number): SBItem[] | null {
-  return shuffleTilesByStrength(prev, W, H, intensity100);
+function shuffleMoodboard(prev: SBItem[], canvas: CanvasSize, intensity: number): SBItem[] | null {
+  if (!Number.isFinite(intensity) || intensity <= 0 || prev.length < 2) return prev;
+  if (!validCanvasSize('moodboard', canvas)) return null;
+
+  // Older saves can have tiles beyond this device's stored dimensions. Preserve
+  // those slots without changing the saved size; use only supported grid extents.
+  const maximum = proportionalSize('moodboard', Math.floor(MAX_ARTBOARD_SIDE / CANVAS_RATIO.moodboard.w));
+  const maxColumns = Math.floor(maximum.w / GRID);
+  const maxRows = Math.floor(maximum.h / GRID);
+  let columns = Math.floor(canvas.w / GRID);
+  let rows = Math.floor(canvas.h / GRID);
+  for (const { gx, gy, gw, gh } of prev) {
+    if (![gx, gy, gw, gh].every(Number.isFinite) || gw <= 0 || gh <= 0
+      || gx < -maxColumns || gy < -maxRows || gw > maxColumns || gh > maxRows
+      || gx + gw > maxColumns || gy + gh > maxRows) return null;
+    columns = Math.max(columns, Math.ceil(gx + gw));
+    rows = Math.max(rows, Math.ceil(gy + gh));
+  }
+
+  const shuffled = shuffleTilesByStrength(prev, columns, rows, intensity);
+  if (shuffled) return shuffled;
+  // Repair overlapping, fractional, or negative legacy slots only on this
+  // explicit command. This deterministic partition retains each item and field.
+  const repaired = layoutLargeMoodboard(prev, columns, rows, getAspect);
+  return repaired ? shuffleTilesByStrength(repaired, columns, rows, intensity) : null;
 }
 
 function growTileEdge(items: SBItem[], tile: SBItem, direction: Dir, bounds: { minX: number; minY: number; maxX: number; maxY: number }) {
@@ -1505,13 +1528,14 @@ function AppInner() {
   const [moodShuffleIntensity, setMoodShuffleIntensity] = useState<number>(40); // 0..100
   const [intensityDraft, setIntensityDraft] = useState<string | null>(null);
 
+  function readShuffleIntensity(rawValue: string) {
+    if (!rawValue.trim() || !Number.isFinite(Number(rawValue))) return null;
+    return Math.max(0, Math.min(100, Math.round(Number(rawValue) / 10) * 10));
+  }
+
   function commitIntensityDraft(rawValue: string) {
-    if (!rawValue.trim() || !Number.isFinite(Number(rawValue))) {
-      setIntensityDraft(null);
-      return;
-    }
-    const rounded = Math.round(Number(rawValue) / 10) * 10;
-    setMoodShuffleIntensity(Math.max(0, Math.min(100, rounded)));
+    const strength = readShuffleIntensity(rawValue);
+    if (strength !== null) setMoodShuffleIntensity(strength);
     setIntensityDraft(null);
   }
 
@@ -1614,11 +1638,13 @@ function AppInner() {
   }
 
   // ——— репакет "как при авто-подстановке" (в текущем порядке items) ———
-  function repackLikeAuto(prev: SBItem[], W:number, H:number): SBItem[] | null {
+  function repackLikeAuto(prev: SBItem[], W:number, H:number, firstAnchor?: Pick<SBItem, 'gx' | 'gy'>): SBItem[] | null {
     const placed: SBItem[] = [];
     for (const it of prev) {
       if (it.gw > W || it.gh > H) return null;
-      const pos = placeTile(placed, it.gw, it.gh, W, H, GUTTER);
+      const pos = !placed.length && firstAnchor
+        ? { gx: Math.max(0, Math.min(W - it.gw, firstAnchor.gx)), gy: Math.max(0, Math.min(H - it.gh, firstAnchor.gy)) }
+        : placeTile(placed, it.gw, it.gh, W, H, GUTTER);
       if (!pos) return null;
       placed.push({ ...it, gx: pos.gx, gy: pos.gy });
     }
@@ -1658,14 +1684,60 @@ function AppInner() {
       { ...saveOptions(boardKey, size, current.artboard), overwrite: true });
   }
 
+  function collectStyleboard(prev: SBItem[], canvas: CanvasSize): SBItem[] | null {
+    if (prev.length < 2) return prev;
+    const size = containingCanvas('styleboard', canvas, prev);
+    if (!size) return null;
+    const cols = Math.floor(size.w / GRID);
+    const rows = Math.floor(size.h / GRID);
+    let repacked = repackLikeAuto(prev, cols, rows);
+    if (!repacked) {
+      // A centered first tile can divide the remaining space so nothing fits.
+      // Retry once at the existing cluster's anchor instead.
+      const first = prev[0];
+      const center = placeTile([], first.gw, first.gh, cols, rows, GUTTER);
+      if (center && (center.gx !== first.gx || center.gy !== first.gy)) repacked = repackLikeAuto(prev, cols, rows, first);
+      if (!repacked) return null;
+    }
+    const compact = collectCompute(repacked);
+    const bounds = getBBoxTight(compact);
+    // Packing starts at the artboard center. Anchor the whole compacted group
+    // at its original first tile instead of moving it away from the user's view.
+    const dx = Math.max(-bounds.minX, Math.min(cols - 1 - bounds.maxX, prev[0].gx - compact[0].gx));
+    const dy = Math.max(-bounds.minY, Math.min(rows - 1 - bounds.maxY, prev[0].gy - compact[0].gy));
+    const collected = compact.map(tile => ({ ...tile, gx: tile.gx + dx, gy: tile.gy + dy }));
+    const changed = collected.some((tile, index) => {
+      const current = prev[index];
+      return tile.gx !== current.gx || tile.gy !== current.gy || tile.gw !== current.gw || tile.gh !== current.gh;
+    });
+    return changed ? collected : prev;
+  }
+
   function collectFill() {
     setItemsUndo(prev => {
-      if (!prev.length) return prev;
-      const repacked  = repackLikeAuto(prev, W, H);         // 1) убрать «дыры»
-      const collected = collectCompute(repacked ?? prev);     // 2) растянуть
+      const collected = collectStyleboard(prev, canvasByBoardRef.current.styleboard);
+      if (!collected) {
+        showToast('These items could not be collected within the artboard. The previous layout was kept.', 'err');
+        return prev;
+      }
+      showToast(collected === prev ? 'No layout changes needed.' : 'Collected', 'ok');
       return collected;
     });
-    showToast('Collected', 'ok');
+  }
+
+  function shuffleFill() {
+    const strength = intensityDraft === null ? moodShuffleIntensity
+      : readShuffleIntensity(intensityDraft) ?? moodShuffleIntensity;
+    if (strength === 0) return;
+    void runHeavy('shuffle', () => setItemsUndo(prev => {
+      const shuffled = shuffleMoodboard(prev, canvasByBoardRef.current.moodboard, strength);
+      if (!shuffled) {
+        showToast('Could not create a valid layout; the previous board was kept.', 'err');
+        return prev;
+      }
+      if (shuffled !== prev) showToast('Shuffled', 'ok');
+      return shuffled;
+    }));
   }
 
   // ——— чистая "растяжка до tight-бокса" с учётом стандартного GUTTER ———
@@ -1866,26 +1938,39 @@ function AppInner() {
   const [heavyBusy, setHeavyBusy] = useState(false);
   const [heavyAction, setHeavyAction] = useState<'collect'|'shuffle'|null>(null);
   const [heavyCooldown, setHeavyCooldown] = useState(false);
+  const heavyPendingRef = useRef(false);
+  const boardSelectionEpochRef = useRef(0);
 
   async function runHeavy(label: 'collect'|'shuffle', job: () => void) {
-    if (heavyBusy || heavyCooldown) {
-      showToast(heavyBusy ? 'Working…' : 'Please wait…', 'err');
-      return;
-    }
+    if (heavyPendingRef.current) return;
+    const target = label === 'collect' ? 'styleboard' : 'moodboard';
+    if (boardRef.current !== target) return;
+    const epoch = boardSelectionEpochRef.current;
+    heavyPendingRef.current = true;
     setHeavyBusy(true);
     setHeavyAction(label);
-    // дать React прорендерить прогресс-бар
-    await new Promise(requestAnimationFrame);
-    await new Promise(res => setTimeout(res, 0));
     try {
-      job(); // сам тяжёлый расчёт (синхронный)
+      // Let the progress card paint, without depending on an animation frame
+      // (which may be suspended) to release both layout commands.
+      await new Promise<void>(resolve => {
+        const timeout = window.setTimeout(resolve, 50);
+        try {
+          window.requestAnimationFrame(() => { resolve(); window.clearTimeout(timeout); });
+        } catch { /* The timer still releases the job. */ }
+      });
+      if (boardRef.current === target && boardSelectionEpochRef.current === epoch) job();
+    } catch (error) {
+      console.error('[board layout]', error);
+      showToast('Layout failed. The previous board was kept.', 'err');
     } finally {
-      // небольшая пауза, чтобы «бегущая» полоса не мигала
-      await new Promise(res => setTimeout(res, 200));
       setHeavyBusy(false);
       setHeavyAction(null);
       setHeavyCooldown(true);
-      setTimeout(() => setHeavyCooldown(false), 500); // 500ms «анти-дребезг»
+      const release = () => {
+        heavyPendingRef.current = false;
+        setHeavyCooldown(false);
+      };
+      try { window.setTimeout(release, 500); } catch { release(); }
     }
   }
   useLayoutEffect(() => {
@@ -2612,6 +2697,7 @@ function AppInner() {
     setSelectedId(null);
     setActiveMediaId(null);
     saveBoard(board, itemsRef.current);
+    ++boardSelectionEpochRef.current;
     boardRef.current = nextBoard;
     boardRemoteReadyRef.current[nextBoard] = false;
     const localItems = loadBoard(nextBoard);
@@ -2981,11 +3067,7 @@ function AppInner() {
           [{ label: 'Paste link from clipboard', icon: <StyleboardIcon name="link" />, onSelect: pasteLinkFromClipboard }],
           board === 'styleboard'
             ? [{ label: heavyBusy ? 'Collecting…' : 'Collect', icon: <StyleboardIcon name="combine" />, disabled: heavyBusy || heavyCooldown, onSelect: () => runHeavy('collect', collectFill) }]
-            : [{ label: heavyBusy ? 'Shuffling…' : 'Shuffle', icon: <span className="sb-shuffle-button-label"><StyleboardIcon name="shuffle" />{heavyBusy ? 'Shuffling…' : 'Shuffle'}</span>, disabled: heavyBusy || heavyCooldown, onSelect: () => runHeavy('shuffle', () => setItemsUndo(prev => {
-                const shuffled = shuffleMoodboard(prev, WRef.current, HRef.current, moodShuffleIntensity);
-                if (!shuffled) { showToast('Could not create a valid layout; the previous board was kept.', 'err'); return prev; }
-                return shuffled;
-              })) }],
+            : [{ label: heavyBusy ? 'Shuffling…' : 'Shuffle', icon: <span className="sb-shuffle-button-label"><StyleboardIcon name="shuffle" />{heavyBusy ? 'Shuffling…' : 'Shuffle'}</span>, disabled: heavyBusy || heavyCooldown, onSelect: shuffleFill }],
           board === 'moodboard' && <Glass className="sb-intensity-control" role="group" aria-label="Shuffle intensity">
             <button type="button" aria-label="Decrease shuffle intensity by 10" disabled={moodShuffleIntensity === 0} onClick={() => { setIntensityDraft(null); setMoodShuffleIntensity(value => Math.max(0, value - 10)); }}><StyleboardIcon name="minus" /></button>
             <input type="text" inputMode="numeric" aria-label="Shuffle intensity value" value={intensityDraft ?? String(moodShuffleIntensity)} onChange={event => setIntensityDraft(event.currentTarget.value)} onBlur={event => { if (intensityDraft !== null) commitIntensityDraft(event.currentTarget.value); }} onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); event.currentTarget.blur(); } }} />
