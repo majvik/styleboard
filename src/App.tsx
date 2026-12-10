@@ -1,6 +1,8 @@
 import { placeTile } from './placement';
 import { LARGE_MOODBOARD_THRESHOLD, layoutLargeMoodboard } from './mood-layout';
 import { useVisibleTiles } from './useVisibleTiles';
+import { ViewportOverview } from './ViewportOverview';
+import { fitWorldRect, screenToWorld, worldToScreen, zoomAtScreenPoint } from './viewport-engine';
 import { computeEdgeShift, type Dir } from './resize';
 import React, { useEffect, useRef, useState, useLayoutEffect } from "react";
 import { remoteLoad, remotePoll, remoteSave, remoteSaveNow, remoteSetupStatus, uploadBlobToS3 } from './remote';
@@ -330,31 +332,74 @@ function saveBoard(key: BoardKey, items: SBItem[]) {
   try { localStorage.setItem(`styleboard:${key}`, JSON.stringify(items)); } catch {}
 }
 
-// Keep legacy placements visible after the supported canvas bounds change.
-// Items that already fit are returned untouched so loading a board is not an edit.
-function fitItemsToCanvas(items: SBItem[], canvas: CanvasSize): SBItem[] {
-  const W = Math.floor(canvas.w / GRID);
-  const H = Math.floor(canvas.h / GRID);
-  if (!items.length) return items;
-  const bounds = items.reduce((box, item) => ({
-    left: Math.min(box.left, item.gx), top: Math.min(box.top, item.gy),
-    right: Math.max(box.right, item.gx + item.gw), bottom: Math.max(box.bottom, item.gy + item.gh),
-  }), { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity });
-  const width = bounds.right - bounds.left;
-  const height = bounds.bottom - bounds.top;
-  if (bounds.left >= 0 && bounds.top >= 0 && bounds.right <= W && bounds.bottom <= H) return items;
-
-  // Round shared edges identically so adjacent tiles keep the same divider.
-  const scale = Math.min(1, W / width, H / height);
-  return items.map(item => {
-    const left = Math.min(W - 1, Math.round((item.gx - bounds.left) * scale));
-    const top = Math.min(H - 1, Math.round((item.gy - bounds.top) * scale));
-    const right = Math.round((item.gx + item.gw - bounds.left) * scale);
-    const bottom = Math.round((item.gy + item.gh - bounds.top) * scale);
-    return { ...item, gx: left, gy: top, gw: Math.max(1, right - left), gh: Math.max(1, bottom - top) };
-  });
+// Only viewport bounds expand to show saved placements. Loading should never edit
+// tile coordinates to match a local artboard preference or trigger a cloud overwrite.
+function getBoardViewportBounds(items: readonly SBItem[], canvas: CanvasSize) {
+  let left = 0, top = 0, right = canvas.w, bottom = canvas.h;
+  for (const { gx, gy, gw, gh } of items) {
+    const x = gx * GRID, y = gy * GRID, w = gw * GRID, h = gh * GRID;
+    if (![x, y, w, h, x + w, y + h].every(Number.isFinite) || w <= 0 || h <= 0) continue;
+    left = Math.min(left, x);
+    top = Math.min(top, y);
+    right = Math.max(right, x + w);
+    bottom = Math.max(bottom, y + h);
+  }
+  return { x: left, y: top, width: right - left, height: bottom - top };
 }
 
+// The resize solver assumes every input tile is inside a finite integer grid.
+// Honor valid legacy extents without changing the saved artboard preference.
+function editableResizeBounds(items: readonly Pick<SBItem, 'gx' | 'gy' | 'gw' | 'gh'>[], W: number, H: number) {
+  const maxCells = Math.floor(CANVAS_LIMITS.MAX / GRID);
+  let columns = W, rows = H;
+  for (const { gx, gy, gw, gh } of items) {
+    if (![gx, gy, gw, gh].every(Number.isSafeInteger) || gx < 0 || gy < 0 || gw < 1 || gh < 1
+      || gx + gw > maxCells || gy + gh > maxCells) return null;
+    columns = Math.max(columns, gx + gw);
+    rows = Math.max(rows, gy + gh);
+  }
+  return { columns, rows };
+}
+
+type BoardCamera = { scale: number; tx: number; ty: number };
+type StagePoint = { x: number; y: number };
+const TILE_HUD_INSET = 9;
+const TILE_HUD_BUTTON = 32;
+const TILE_HUD_GAP = 6;
+const TILE_RESIZE_MIN_SIDE = 40;
+
+function tileHudFits(width: number, height: number, border: number) {
+  // Opposite bottom groups contain two and three buttons. A 1px world border
+  // is scaled with the tile, while the HUD and its insets stay in screen pixels.
+  const rowWidth = 5 * TILE_HUD_BUTTON + 3 * TILE_HUD_GAP;
+  const rowsHeight = 2 * TILE_HUD_BUTTON;
+  const padding = 2 * (TILE_HUD_INSET + border);
+  return width >= rowWidth + padding && height >= rowsHeight + padding;
+}
+
+
+const MIN_CAMERA_SCALE = 0.00001;
+const MAX_CAMERA_SCALE = 3;
+function stagePoint(clientX: number, clientY: number, rect: Pick<DOMRect, 'left' | 'top'>): StagePoint {
+  return { x: clientX - rect.left, y: clientY - rect.top };
+}
+function itemWorldRect(item: SBItem) {
+  return { x: item.gx * GRID, y: item.gy * GRID, width: item.gw * GRID, height: item.gh * GRID };
+}
+function stageFitPadding(width: number, height: number) {
+  return Math.min(24, Math.min(width, height) * 0.08);
+}
+type StageResize = {
+  kind: 'resize'; pointer: number; id: string; start: StagePoint; unit: number;
+  horizontal?: 'left' | 'right'; vertical?: 'up' | 'down'; dx: number; dy: number;
+  board: BoardKey; base: SBItem[]; draft: SBItem[]; columns: number; rows: number;
+};
+type StageEdit = StageResize
+  | { kind: 'swap'; pointer: number; id: string; start: StagePoint;
+    dragging: boolean; fromButton: boolean; onMode: (moving: boolean) => void };
+type StageTouch =
+  | { kind: 'pan'; start: StagePoint; camera: BoardCamera }
+  | { kind: 'pinch'; world: StagePoint; distance: number; camera: BoardCamera };
 
 function canPlaceRect(gx:number, gy:number, gw:number, gh:number, items:SBItem[], W:number, H:number) {
   // границы полотна
@@ -1550,15 +1595,10 @@ function AppInner() {
   function selectAddedItem(id: string, next: SBItem[], first: boolean) {
     setSelectedId(id);
     const tile = next.find(item => item.id === id);
-    const viewport = containerRef.current;
-    if (!first || !tile || !viewport) return;
-    const availableHeight = Math.max(80, viewport.clientHeight - 208);
-    const zoom = Math.min(scale, (viewport.clientWidth - 32) / (tile.gw * GRID), availableHeight / (tile.gh * GRID));
-    setCam({
-      scale: zoom,
-      tx: viewport.clientWidth / 2 - (tile.gx + tile.gw / 2) * GRID * zoom,
-      ty: viewport.clientHeight / 2 - (tile.gy + tile.gh / 2) * GRID * zoom - 68,
-    });
+    if (first && tile) {
+      // Only zoom in enough to make a first item readable, without ever clipping it.
+      zoomToItem(tile, Math.max(cameraRef.current[board].scale, 1));
+    }
   }
 
   async function addImageBlob(blob: Blob) {
@@ -1719,16 +1759,22 @@ function AppInner() {
     return () => window.removeEventListener('paste', onPaste as any);
   }, [board]); // ← теперь хэндлер перевешивается при смене борда
 
-  // camera
-  const [cameraByBoard, setCameraByBoard] = useState<{[K in BoardKey]: {scale:number; tx:number; ty:number}}>(() => ({
+  const [cameraByBoard, setCameraByBoard] = useState<Record<BoardKey, BoardCamera>>(() => ({
     moodboard:  { scale: 1, tx: 0, ty: 0 },
     styleboard: { scale: 1, tx: 0, ty: 0 },
   }));
+  const cameraRef = useRef(cameraByBoard);
+  const fitModeRef = useRef<Record<BoardKey, boolean>>({ moodboard: true, styleboard: true });
   const cam = cameraByBoard[board];
-  const scale = cam.scale, tx = cam.tx, ty = cam.ty;
+  const { scale, tx, ty } = cam;
 
-  function setCam(patch: Partial<{scale:number;tx:number;ty:number}>) {
-    setCameraByBoard(prev => ({ ...prev, [board]: { ...prev[board], ...patch }}));
+  function setCam(patch: Partial<BoardCamera>, manual = true) {
+    if (manual) fitModeRef.current[board] = false;
+    const previous = cameraRef.current[board];
+    const next = { ...previous, ...patch };
+    if (previous.scale === next.scale && previous.tx === next.tx && previous.ty === next.ty) return;
+    cameraRef.current = { ...cameraRef.current, [board]: next };
+    setCameraByBoard(cameraRef.current);
   }
 
   const [spaceHeld, setSpaceHeld] = useState(false);
@@ -1757,27 +1803,9 @@ function AppInner() {
   const boardLoadRevisionRef = useRef(0);
   const [savingBoard, setSavingBoard] = useState(false);
 
-  // единичный пуш в историю на старте перетаскивания
-  const resizingRef = useRef(false);
-  function onEdgeDragEnd() {
-    resizingRef.current = false;
-  }
-
-  // live-сдвиг линии; возвращает реально применённый delta (0, если упёрлись)
-  function onEdgeDrag(id: string, edge: Dir, delta: number): number {
-    if (!delta) return 0;
-    const sharedDividers = boardRef.current === 'moodboard';
-    const { next, applied } = computeEdgeShift(itemsRef.current, id, edge, delta, W, H, sharedDividers, sharedDividers ? 0 : GUTTER);
-    if (applied) {
-      if (!resizingRef.current) pushHistory(itemsRef.current);
-      resizingRef.current = true;
-      editRevisionRef.current++;
-      boardEditRevisionRef.current[boardRef.current]++;
-      itemsRef.current = next;
-      setItems(next);
-    }
-    return applied;
-  }
+  // The transient resize model is never exposed to save, export, or history.
+  const [resizeDraft, setResizeDraft] = useState<{ board: BoardKey; base: SBItem[]; items: SBItem[] } | null>(null);
+  const displayItems = resizeDraft?.board === board && resizeDraft.base === items ? resizeDraft.items : items;
 
   function cloneSnap(arr: SBItem[]): BoardSnapshot {
     return { items: arr.map(i => ({ ...i })), canvas };
@@ -1829,8 +1857,6 @@ function AppInner() {
     styleboard: loadCanvasSize('styleboard', { w: 3840, h: 3840 }),
   }));
 
-  const canvasSizesRef = useRef(canvasByBoard);
-  useLayoutEffect(() => { canvasSizesRef.current = canvasByBoard; }, [canvasByBoard]);
   const canvas = canvasByBoard[board];
   const canvasW = canvas.w;
   const canvasH = canvas.h;
@@ -1930,37 +1956,74 @@ function AppInner() {
       setItems(layout);
     }
     setCanvasByBoard(prev => ({ ...prev, [board]: size }));
-    if (board === 'moodboard' || !current.length || layout !== current) {
-      setCam({ tx: tx + (canvasW - size.w) * scale / 2, ty: ty + (canvasH - size.h) * scale / 2 });
+    if (!fitModeRef.current[board] && (board === 'moodboard' || !current.length || layout !== current)) {
+      const currentCam = cameraRef.current[board];
+      setCam({ tx: currentCam.tx + (canvasW - size.w) * currentCam.scale / 2,
+        ty: currentCam.ty + (canvasH - size.h) * currentCam.scale / 2 });
     }
     showToast('Canvas updated', 'ok');
   }
 
-  // внутри AppInner, рядом с другими хелперами
-  function zoomAt(factor: number) {
-    const el = containerRef.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    const cx = rect.width / 2;
-    const cy = rect.height / 2;
-    const wx = (cx - tx) / scale;
-    const wy = (cy - ty) / scale;
-    const nextScale = clamp(round2(scale * factor), 0.05, 3);
-    const nextTx = cx - wx * nextScale;
-    const nextTy = cy - wy * nextScale;
-    setCam({ scale: nextScale, tx: nextTx, ty: nextTy });
-  }
-
-  const isPanningRef = useRef(false);
-  const startRef = useRef<{x:number;y:number;tx:number;ty:number}|null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const { visibleTiles, viewport, mediaTileIds } = useVisibleTiles(items, cam, GRID, containerRef, selectedId, effectiveMediaKind, activeMediaId);
-  const touchPointersRef = useRef(new Map<number, { x: number; y: number }>());
-  const touchGestureRef = useRef<{ kind: 'pan' | 'pinch'; startX: number; startY: number; startCam: { scale: number; tx: number; ty: number }; startDistance?: number; worldX?: number; worldY?: number } | null>(null);
+  const contentBounds = React.useMemo(() => getBoardViewportBounds(items, canvas), [items, canvas]);
+  const { visibleTiles, viewport, mediaTileIds, overviewRects, pickTileAt } =
+    useVisibleTiles(displayItems, cam, GRID, containerRef, selectedId, effectiveMediaKind, activeMediaId, contentBounds, board);
+  const touchPointersRef = useRef(new Map<number, StagePoint>());
+  const touchGestureRef = useRef<StageTouch | null>(null);
+  const touchMovedRef = useRef(false);
+  const mouseGestureRef = useRef<{ pointer: number; kind: 'pan' | 'inspect'; start: StagePoint; camera: BoardCamera } | null>(null);
+  const editGestureRef = useRef<StageEdit | null>(null);
+  const [swapTargetId, setSwapTargetId] = useState<string | null>(null);
+  const [compactSwapId, setCompactSwapId] = useState<string | null>(null);
+  useEffect(() => {
+    if (compactSwapId && !items.some(item => item.id === compactSwapId)) setCompactSwapId(null);
+  }, [compactSwapId, items]);
+  const focusedTileRef = useRef<string | null>(null);
+  const modifiersRef = useRef({ space: false, ctrl: false });
 
-  function defaultCameraScale() {
-    return window.matchMedia('(max-width: 680px), (pointer: coarse)').matches ? 0.42 : 1;
+  function fitBoard() {
+    const stage = containerRef.current;
+    fitModeRef.current[board] = true;
+    if (!stage?.clientWidth || !stage.clientHeight) return;
+    setCam(fitWorldRect(contentBounds, { width: stage.clientWidth, height: stage.clientHeight },
+      stageFitPadding(stage.clientWidth, stage.clientHeight), 0, MAX_CAMERA_SCALE), false);
   }
+
+  function zoomToItem(item: SBItem, maxScale = MAX_CAMERA_SCALE) {
+    const stage = containerRef.current;
+    if (!stage?.clientWidth || !stage.clientHeight) return;
+    setCam(fitWorldRect(itemWorldRect(item), { width: stage.clientWidth, height: stage.clientHeight },
+      stageFitPadding(stage.clientWidth, stage.clientHeight), 0, maxScale));
+  }
+
+  function zoomToSelected() {
+    const item = itemsRef.current.find(tile => tile.id === selectedId);
+    if (item) zoomToItem(item);
+  }
+
+  function zoomAt(factor: number) {
+    const stage = containerRef.current;
+    if (!stage?.clientWidth || !stage.clientHeight) return;
+    const current = cameraRef.current[board];
+    setCam(zoomAtScreenPoint(current, { x: stage.clientWidth / 2, y: stage.clientHeight / 2 },
+      clamp(current.scale * factor, MIN_CAMERA_SCALE, MAX_CAMERA_SCALE)));
+  }
+
+  useLayoutEffect(() => {
+    if (fitModeRef.current[board]) fitBoard();
+  }, [board, contentBounds.x, contentBounds.y, contentBounds.width, contentBounds.height,
+    viewport.width, viewport.height]);
+
+  useLayoutEffect(() => {
+    if (activeMediaId && !mediaTileIds.has(activeMediaId)) {
+      setActiveMediaId(current => current === activeMediaId ? null : current);
+    }
+    const focusedTile = focusedTileRef.current;
+    if (focusedTile && !visibleTiles.some(tile => tile.id === focusedTile)) {
+      if (document.activeElement === document.body) containerRef.current?.focus({ preventScroll: true });
+      focusedTileRef.current = null;
+    }
+  }, [activeMediaId, mediaTileIds, visibleTiles]);
 
   // === toast ===
   type ToastKind = 'ok' | 'err';
@@ -2006,7 +2069,7 @@ function AppInner() {
     if (!conflict || conflict.board !== board || !conflict.items) return;
     historyRef.current = [];
     redoRef.current = [];
-    acceptRemoteSnapshot(conflict.board, conflict.items, conflict.revision, fitItemsToCanvas(conflict.items, canvasByBoard[conflict.board]));
+    acceptRemoteSnapshot(conflict.board, conflict.items, conflict.revision);
     setCollaborationConflict(null);
     showToast('Loaded the latest cloud board.', 'ok');
   }
@@ -2053,7 +2116,7 @@ function AppInner() {
 
   function exportApprovedDesign() {
     if (board !== 'styleboard') return;
-    const markdown = approvedStyleboardMarkdown(board, items);
+    const markdown = approvedStyleboardMarkdown(board, itemsRef.current);
     const url = URL.createObjectURL(new Blob([markdown], { type: 'text/markdown;charset=utf-8' }));
     const link = document.createElement('a');
     link.href = url;
@@ -2063,42 +2126,6 @@ function AppInner() {
     showToast('Downloaded design.md', 'ok');
   }
 
-  // Стартовая центровка «происхождения» полотна (а не верхний левый угол)
-  useLayoutEffect(() => {
-    const el = containerRef.current;
-    if (!el) return;
-    
-    // Центрируем только при смене доски или если камера в исходном положении
-    if (tx !== 0 || ty !== 0) return;
-
-    const HEADER = 52;
-    const rect = el.getBoundingClientRect();
-    const viewportCx = rect.width / 2;
-    const viewportCy = HEADER + (rect.height - HEADER) / 2;
-
-    // Keep the board origin centered while making one tile readable on phones.
-    const initialScale = defaultCameraScale();
-    setCam({ scale: initialScale, tx: viewportCx - canvasW * initialScale / 2, ty: viewportCy - canvasH * initialScale / 2 });
-  }, [board, canvasW, canvasH]);
-
-  // Отдельный эффект для центрирования при Reset
-  const [shouldCenter, setShouldCenter] = useState(false);
-  useLayoutEffect(() => {
-    if (!shouldCenter) return;
-    
-    const el = containerRef.current;
-    if (!el) return;
-
-    const HEADER = 52;
-    const rect = el.getBoundingClientRect();
-    const viewportCx = rect.width / 2;
-    const viewportCy = HEADER + (rect.height - HEADER) / 2;
-
-    const resetScale = defaultCameraScale();
-    setCam({ scale: resetScale, tx: viewportCx - canvasW * resetScale / 2, ty: viewportCy - canvasH * resetScale / 2 });
-    setShouldCenter(false);
-  }, [shouldCenter, canvasW, canvasH]);
-
   useEffect(() => {
     const requestedBoard = board;
     const loadRevision = ++boardLoadRevisionRef.current;
@@ -2107,7 +2134,7 @@ function AppInner() {
     let active = true;
     boardRef.current = requestedBoard;
     boardRemoteReadyRef.current[requestedBoard] = false;
-    const localItems = fitItemsToCanvas(loadBoard(requestedBoard), canvasByBoard[requestedBoard]);
+    const localItems = loadBoard(requestedBoard);
     setItemsBoard(requestedBoard);
     itemsRef.current = localItems;
     setItems(localItems);
@@ -2116,7 +2143,6 @@ function AppInner() {
       if (!active || loadRevision !== boardLoadRevisionRef.current || boardRef.current !== requestedBoard) return;
       if (!data) return;
       const loadedItems = normalizeRemoteItems(data.items, requestedBoard);
-      const fittedItems = fitItemsToCanvas(loadedItems, canvasSizesRef.current[requestedBoard]);
       if (editRevisionRef.current !== editRevision) {
         const localCurrent = itemsRef.current;
         const merged = mergeBoardItems(localItems, localCurrent, loadedItems, requestedBoard === 'moodboard' ? 0 : GUTTER);
@@ -2132,11 +2158,11 @@ function AppInner() {
           setCollaborationConflict({ board: requestedBoard, items: loadedItems, revision: data.revision, message: `Local and cloud edits overlap (${merged.conflicts.join(', ')}). Your local version is preserved.` });
           return;
         }
-        acceptRemoteSnapshot(requestedBoard, loadedItems, data.revision, fitItemsToCanvas(merged.items as SBItem[], canvasSizesRef.current[requestedBoard]), true);
+        acceptRemoteSnapshot(requestedBoard, loadedItems, data.revision, merged.items as SBItem[], true);
         boardSyncedEditRevisionRef.current[requestedBoard] = boardEditRevision;
         return;
       }
-      acceptRemoteSnapshot(requestedBoard, loadedItems, data.revision, fittedItems);
+      acceptRemoteSnapshot(requestedBoard, loadedItems, data.revision);
     }).catch(error => {
       console.warn(`[styleboard] ${requestedBoard} remote load failed; using local board`, error);
     });
@@ -2155,7 +2181,7 @@ function AppInner() {
         const remoteItems = normalizeRemoteItems(data.items, board);
         boardObservedRevisionRef.current[board] = data.revision;
         if (boardEditRevisionRef.current[board] === boardSyncedEditRevisionRef.current[board]) {
-          acceptRemoteSnapshot(board, remoteItems, data.revision, fitItemsToCanvas(remoteItems, canvasSizesRef.current[board]));
+          acceptRemoteSnapshot(board, remoteItems, data.revision);
           setCollaborationConflict(current => current?.board === board ? null : current);
         } else {
           setCollaborationConflict({ board, items: remoteItems, revision: data.revision, message: 'A collaborator updated this board. Your local edits are preserved.' });
@@ -2294,149 +2320,124 @@ function AppInner() {
     console.groupEnd();
   }, [items, board]);
 
-  // Keyboard shortcuts
+  const onBoardKey = useTileHandler((e: KeyboardEvent) => {
+    const meta = e.metaKey || e.ctrlKey;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])')
+      || document.querySelector('dialog[open]')) return;
+
+    if (e.key === 'Escape') {
+      clearStageGestures();
+      setSelectedId(null);
+      setActiveMediaId(null);
+    }
+    if (e.key === 'Enter' && target === containerRef.current && selectedId && !meta) {
+      e.preventDefault();
+      zoomToSelected();
+      return;
+    }
+    if (meta && ((e.shiftKey && e.key.toLowerCase() === 'z') || e.key.toLowerCase() === 'y')) {
+      e.preventDefault();
+      clearStageGestures();
+      redoLast();
+      return;
+    }
+    if (meta && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+      e.preventDefault();
+      clearStageGestures();
+      undoLast();
+      return;
+    }
+
+    if (meta && (e.key === '+' || e.key === '=')) {
+      e.preventDefault();
+      zoomAt(1.1);
+    } else if (meta && e.key === '-') {
+      e.preventDefault();
+      zoomAt(1 / 1.1);
+    } else if (meta && e.key === '0') {
+      e.preventDefault();
+      fitBoard();
+    }
+    const current = itemsRef.current;
+    if (!meta && e.key.toLowerCase() === 'a' && current.length) {
+      const id = current.find(item => item.id === selectedId)?.id ?? current[current.length - 1].id;
+      setItemsUndo(arr => arr.map(item => item.id === id ? { ...item, approved: !item.approved } : item));
+    }
+    if (e.key === 'Delete' || e.key === 'Backspace') {
+      e.preventDefault();
+      if (e.repeat) return;
+      const item = current.find(tile => tile.id === selectedId) ?? current[current.length - 1];
+      if (item) deleteTile(item.id);
+    }
+  });
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      const meta = e.metaKey || e.ctrlKey;
+    window.addEventListener('keydown', onBoardKey);
+    return () => window.removeEventListener('keydown', onBoardKey);
+  }, [onBoardKey]);
 
-      // не крадём у инпутов
-      const tgt = e.target as HTMLElement | null;
-      const isForm = !!tgt && (tgt.tagName === 'INPUT' || tgt.tagName === 'TEXTAREA' || tgt.isContentEditable);
-      if (isForm || document.querySelector('dialog[open]')) return;
-      if (e.key === 'Escape') setSelectedId(null);
-
-      // Redo: Cmd+Shift+Z или Ctrl+Y
-      if (meta && ( (e.shiftKey && (e.key === 'z' || e.key === 'Z')) || e.key === 'y' || e.key === 'Y')) {
-        e.preventDefault();
-        redoLast();
-        return;
-      }
-
-      // Undo: Cmd/Ctrl+Z
-      if (meta && (e.key === 'z' || e.key === 'Z') && !e.shiftKey) {
-        e.preventDefault();
-        undoLast();
-        return;
-      }
-
-      if (meta && (e.key === "+" || e.key === "=")) {
-        e.preventDefault(); zoomAt(1.1);
-      } else if (meta && (e.key === "-")) {
-        e.preventDefault(); zoomAt(1/1.1);
-      } else if (meta && (e.key === "0")) {
-        e.preventDefault(); setCam({ scale: defaultCameraScale(), tx: 0, ty: 0 }); setShouldCenter(true);
-      }
-      if ((e.key === "a" || e.key === "A") && items.length) {
-        const id = items.find(item => item.id === selectedId)?.id ?? items[items.length - 1].id;
-        setItemsUndo(arr => arr.map(i => i.id === id ? { ...i, approved: !i.approved } : i));
-      }
-      if (e.key === "Delete" || e.key === "Backspace") {
-        e.preventDefault();
-        if (e.repeat) return;
-        const current = itemsRef.current;
-        const target = current.find(item => item.id === selectedId) ?? current[current.length - 1];
-        if (target) deleteTile(target.id);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [items, undoLast, redoLast, board]); // ← тоже обновляемся
-
-  // Combine high-frequency trackpad events into a single camera update per frame.
+  // Combine high-frequency trackpad events into one stage-local camera update per frame.
   useEffect(() => {
-    const el = containerRef.current;
-    if (!el) return;
+    const stage = containerRef.current;
+    if (!stage) return;
     let frame = 0;
     let bounds: DOMRect | undefined;
-    let events: { x: number; y: number; delta: number }[] = [];
+    let events: { point: StagePoint; delta: number }[] = [];
     function flush() {
       frame = 0;
       const batch = events;
       events = [];
-      setCameraByBoard(previous => {
-        let { scale, tx, ty } = previous[board];
-        for (const { x, y, delta } of batch) {
-          const next = clamp(scale * Math.exp(-delta * 0.0015), 0.05, 3);
-          tx = x - (x - tx) * (next / scale);
-          ty = y - (y - ty) * (next / scale);
-          scale = next;
-        }
-        return { ...previous, [board]: { scale, tx, ty } };
-      });
+      let next = cameraRef.current[board];
+      for (const { point, delta } of batch) {
+        next = zoomAtScreenPoint(next, point,
+          clamp(next.scale * Math.exp(-delta * 0.0015), MIN_CAMERA_SCALE, MAX_CAMERA_SCALE));
+      }
+      setCam(next);
     }
     const onWheel = (event: WheelEvent) => {
       if (!(event.ctrlKey || event.metaKey)) return;
       event.preventDefault();
-      if (!frame || !bounds) bounds = el.getBoundingClientRect();
-      const rect = bounds;
-      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? rect.height : 1;
-      events.push({ x: event.clientX - rect.left, y: event.clientY - rect.top - viewport.top, delta: event.deltaY * unit });
+      if (editGestureRef.current || touchGestureRef.current || mouseGestureRef.current?.kind === 'pan') return;
+      if (!frame || !bounds) bounds = stage.getBoundingClientRect();
+      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? bounds.height : 1;
+      events.push({ point: stagePoint(event.clientX, event.clientY, bounds), delta: event.deltaY * unit });
       if (!frame) frame = requestAnimationFrame(flush);
     };
-    el.addEventListener('wheel', onWheel, { passive: false });
+    stage.addEventListener('wheel', onWheel, { passive: false });
     return () => {
-      el.removeEventListener('wheel', onWheel);
+      stage.removeEventListener('wheel', onWheel);
       cancelAnimationFrame(frame);
     };
-  }, [board, viewport.top]);
+  }, [board]);
 
-  // Panning with Space (Miro-like)
   useEffect(() => {
-    const onDown = (e: MouseEvent) => {
-      const target = e.target as HTMLElement;
-      const spaceActive = (window as any)._sb_spaceHeld === true;
-      const ctrlActive = (window as any)._sb_ctrlHeld === true || e.ctrlKey === true;
-      if (!(spaceActive || ctrlActive)) return;
-      if (containerRef.current && containerRef.current.contains(target)) {
-        e.preventDefault();
-        isPanningRef.current = true;
-        startRef.current = { x: e.clientX, y: e.clientY, tx, ty };
-        (document.body as any).style.cursor = "grabbing";
-      }
-    };
-    const onMove = (e: MouseEvent) => {
-      if (!isPanningRef.current || !startRef.current) return;
-      const dx = e.clientX - startRef.current.x;
-      const dy = e.clientY - startRef.current.y;
-      setCam({ tx: startRef.current.tx + dx, ty: startRef.current.ty + dy });
-    };
-    const onUp = () => {
-      isPanningRef.current = false;
-      startRef.current = null;
-      (document.body as any).style.cursor = "default";
-    };
-    const onKey = (e: KeyboardEvent) => {
-      // Space — как было
-      if (e.code === "Space") {
-        const held = e.type === "keydown";
-        (window as any)._sb_spaceHeld = held;
+    const onKey = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      const editing = !!target?.closest('input, textarea, select, button, a, [contenteditable]:not([contenteditable="false"])')
+        || !!document.querySelector('dialog[open]');
+      const held = event.type === 'keydown';
+      if (event.code === 'Space' && (!held || !editing)) {
+        modifiersRef.current.space = held;
         setSpaceHeld(held);
-        if (held) e.preventDefault();
+        if (held) event.preventDefault();
       }
-      // Ctrl — панорамирование и блок iframe (как Space)
-      (window as any)._sb_ctrlHeld = e.ctrlKey;
-      setCtrlHeld(e.ctrlKey);
+      modifiersRef.current.ctrl = event.ctrlKey;
+      setCtrlHeld(event.ctrlKey);
     };
-
-    const el = containerRef.current;
-    const onContext = (e: MouseEvent) => { if (ctrlHeld) e.preventDefault(); };
-
-    window.addEventListener("keydown", onKey as EventListener, { passive: false });
-    window.addEventListener("keyup", onKey as EventListener);
-    window.addEventListener("mousedown", onDown as EventListener);
-    window.addEventListener("mousemove", onMove as EventListener);
-    window.addEventListener("mouseup", onUp as EventListener);
-    if (el) el.addEventListener('contextmenu', onContext as EventListener);
-    
+    const reset = () => {
+      modifiersRef.current = { space: false, ctrl: false };
+      setSpaceHeld(false);
+      setCtrlHeld(false);
+    };
+    window.addEventListener('keydown', onKey, { passive: false });
+    window.addEventListener('keyup', onKey);
+    window.addEventListener('blur', reset);
     return () => {
-      window.removeEventListener("keydown", onKey as EventListener);
-      window.removeEventListener("keyup", onKey as EventListener);
-      window.removeEventListener("mousedown", onDown as EventListener);
-      window.removeEventListener("mousemove", onMove as EventListener);
-      window.removeEventListener("mouseup", onUp as EventListener);
-      if (el) el.removeEventListener('contextmenu', onContext as EventListener);
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('keyup', onKey);
+      window.removeEventListener('blur', reset);
     };
-  }, [tx, ty, ctrlHeld]);
+  }, []);
 
   async function addUrl(u: string) {
     const trimmed = u.trim();
@@ -2509,11 +2510,12 @@ function AppInner() {
 
   function switchBoard(nextBoard: BoardKey) {
     if (nextBoard === board) return;
+    clearStageGestures();
     setSelectedId(null);
     setActiveMediaId(null);
     boardRef.current = nextBoard;
     boardRemoteReadyRef.current[nextBoard] = false;
-    const localItems = fitItemsToCanvas(loadBoard(nextBoard), canvasByBoard[nextBoard]);
+    const localItems = loadBoard(nextBoard);
     itemsRef.current = localItems;
     setItemsBoard(nextBoard);
     setItems(localItems);
@@ -2599,12 +2601,260 @@ function AppInner() {
   const approveTile = useTileHandler((id: string) => setItemsUndo(arr =>
     arr.map(item => item.id === id ? { ...item, approved: !item.approved } : item)
   ));
-  const dragTile = useTileHandler(onEdgeDrag);
-  const finishTileDrag = useTileHandler(onEdgeDragEnd);
+  const beginTileResize = useTileHandler((
+    event: React.PointerEvent<HTMLElement>, id: string, horizontal?: 'left' | 'right', vertical?: 'up' | 'down',
+  ) => {
+    const stage = containerRef.current;
+    if (!stage || event.button !== 0 || !event.isPrimary || modifiersRef.current.space
+      || modifiersRef.current.ctrl || event.ctrlKey || editGestureRef.current || touchPointersRef.current.size) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const base = itemsRef.current;
+    const limits = editableResizeBounds(base, W, H);
+    if (!limits) {
+      showToast('Saved tiles exceed the editable canvas bounds. Recalc the canvas before resizing.', 'err');
+      return;
+    }
+    stage.setPointerCapture(event.pointerId);
+    editGestureRef.current = { kind: 'resize', pointer: event.pointerId, id, horizontal, vertical,
+      start: stagePoint(event.clientX, event.clientY, stage.getBoundingClientRect()),
+      unit: GRID * cameraRef.current[board].scale, dx: 0, dy: 0,
+      board, base, draft: base, ...limits };
+  });
+
+  const beginTileSwap = useTileHandler((
+    event: React.PointerEvent<HTMLElement>, id: string, fromButton: boolean, onMode: (moving: boolean) => void,
+  ) => {
+    const stage = containerRef.current;
+    if (!stage || event.button !== 0 || !event.isPrimary || modifiersRef.current.space
+      || modifiersRef.current.ctrl || event.ctrlKey || editGestureRef.current || touchPointersRef.current.size) return;
+    event.preventDefault();
+    event.stopPropagation();
+    stage.setPointerCapture(event.pointerId);
+    setSelectedId(id);
+    editGestureRef.current = { kind: 'swap', pointer: event.pointerId, id, fromButton, onMode, dragging: false,
+      start: stagePoint(event.clientX, event.clientY, stage.getBoundingClientRect()) };
+  });
+
+  function toggleCompactSwap() {
+    if (compactSwapId) {
+      setCompactSwapId(null);
+      return;
+    }
+    if (!selectedId) return;
+    setCompactSwapId(selectedId);
+    containerRef.current?.focus({ preventScroll: true });
+  }
+
+  function completeCompactSwap(targetId: string | null) {
+    if (!compactSwapId || compactSwapId === targetId) return;
+    const sourceId = compactSwapId;
+    setCompactSwapId(null);
+    if (!targetId) return;
+    swapTiles(sourceId, targetId);
+    setSelectedId(sourceId);
+  }
+
+  function selectStageTile(point: StagePoint) {
+    const targetId = pickTileAt(point)?.id ?? null;
+    if (compactSwapId) completeCompactSwap(targetId);
+    else setSelectedId(targetId);
+  }
+
+  function onStagePointerDownCapture(event: React.PointerEvent<HTMLDivElement>) {
+    if (mouseGestureRef.current || editGestureRef.current) return;
+    if (event.pointerType === 'touch') {
+      if (compactSwapId) {
+        event.stopPropagation();
+        onStagePointerDown(event);
+      }
+      return;
+    }
+    const pan = event.button === 1 || (event.button === 0
+      && (modifiersRef.current.space || modifiersRef.current.ctrl || event.ctrlKey));
+    if (!pan && (!compactSwapId || event.button !== 0)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const stage = event.currentTarget;
+    stage.focus({ preventScroll: true });
+    stage.setPointerCapture(event.pointerId);
+    mouseGestureRef.current = { pointer: event.pointerId, kind: pan ? 'pan' : 'inspect', camera: cameraRef.current[board],
+      start: stagePoint(event.clientX, event.clientY, stage.getBoundingClientRect()) };
+    if (pan) stage.style.cursor = 'grabbing';
+  }
+
+  function onStagePointerDown(event: React.PointerEvent<HTMLDivElement>) {
+    const target = event.target as HTMLElement;
+    if ((!compactSwapId && target.closest('button, a, input, textarea, select, video, [role="menu"]'))
+      || editGestureRef.current || mouseGestureRef.current) return;
+    const stage = event.currentTarget;
+    const point = stagePoint(event.clientX, event.clientY, stage.getBoundingClientRect());
+    if (event.pointerType !== 'touch') {
+      if (event.button !== 0 || target.closest('.sb-tile')) return;
+      stage.focus({ preventScroll: true });
+      stage.setPointerCapture(event.pointerId);
+      mouseGestureRef.current = { pointer: event.pointerId, kind: 'inspect', start: point,
+        camera: cameraRef.current[board] };
+      return;
+    }
+    const points = touchPointersRef.current;
+    if (points.size >= 2) return;
+    event.preventDefault();
+    stage.setPointerCapture(event.pointerId);
+    points.set(event.pointerId, point);
+    const camera = cameraRef.current[board];
+    if (points.size === 1) {
+      touchMovedRef.current = false;
+      touchGestureRef.current = { kind: 'pan', start: point, camera };
+    } else {
+      touchMovedRef.current = true;
+      const [a, b] = Array.from(points.values());
+      const center = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+      touchGestureRef.current = { kind: 'pinch', camera, world: screenToWorld(center, camera),
+        distance: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)) };
+    }
+  }
+
+  function updateResizeDraft(edit: StageResize, point: StagePoint) {
+    const shared = edit.board === 'moodboard';
+    const apply = (edge: Dir, delta: number) => {
+      const result = computeEdgeShift(edit.draft, edit.id, edge, delta, edit.columns, edit.rows, shared, shared ? 0 : GUTTER);
+      edit.draft = result.next;
+      return result.applied;
+    };
+    if (edit.horizontal) edit.dx += apply(edit.horizontal, Math.round((point.x - edit.start.x) / edit.unit) - edit.dx);
+    if (edit.vertical) edit.dy += apply(edit.vertical, Math.round((point.y - edit.start.y) / edit.unit) - edit.dy);
+  }
+
+  function onStagePointerMove(event: React.PointerEvent<HTMLDivElement>) {
+    const edit = editGestureRef.current;
+    const mouse = mouseGestureRef.current;
+    const points = touchPointersRef.current;
+    if (edit?.pointer !== event.pointerId && mouse?.pointer !== event.pointerId && !points.has(event.pointerId)) return;
+    const point = stagePoint(event.clientX, event.clientY, event.currentTarget.getBoundingClientRect());
+    if (edit?.pointer === event.pointerId) {
+      if (edit.kind === 'resize') {
+        if (edit.board !== boardRef.current || itemsRef.current !== edit.base) {
+          endStagePointer(event, true);
+          showToast('The board changed during resize. Please try again.', 'err');
+          return;
+        }
+        const previous = edit.draft;
+        updateResizeDraft(edit, point);
+        if (edit.draft !== previous) setResizeDraft({ board: edit.board, base: edit.base, items: edit.draft });
+      } else {
+        if (!edit.dragging && Math.hypot(point.x - edit.start.x, point.y - edit.start.y) < 4) return;
+        if (!edit.dragging) { edit.dragging = true; edit.onMode(true); }
+        const target = pickTileAt(point);
+        setSwapTargetId(target && target.id !== edit.id ? target.id : null);
+      }
+      return;
+    }
+    if (mouse?.pointer === event.pointerId) {
+      if (mouse.kind === 'pan') setCam({ tx: mouse.camera.tx + point.x - mouse.start.x,
+        ty: mouse.camera.ty + point.y - mouse.start.y });
+      return;
+    }
+    event.preventDefault();
+    points.set(event.pointerId, point);
+    const gesture = touchGestureRef.current;
+    if (!gesture) return;
+    if (points.size === 2 && gesture.kind === 'pinch') {
+      const [a, b] = Array.from(points.values());
+      const scale = clamp(gesture.camera.scale * Math.hypot(a.x - b.x, a.y - b.y) / gesture.distance,
+        MIN_CAMERA_SCALE, MAX_CAMERA_SCALE);
+      setCam({ scale, tx: (a.x + b.x) / 2 - gesture.world.x * scale,
+        ty: (a.y + b.y) / 2 - gesture.world.y * scale });
+    } else if (points.size === 1 && gesture.kind === 'pan') {
+      const dx = point.x - gesture.start.x, dy = point.y - gesture.start.y;
+      if (!touchMovedRef.current && Math.hypot(dx, dy) < 5) return;
+      touchMovedRef.current = true;
+      setCam({ tx: gesture.camera.tx + dx, ty: gesture.camera.ty + dy });
+    }
+  }
+
+  function endStagePointer(event: React.PointerEvent<HTMLDivElement>, cancelled = false) {
+    const edit = editGestureRef.current;
+    const mouse = mouseGestureRef.current;
+    const points = touchPointersRef.current;
+    if (edit?.pointer !== event.pointerId && mouse?.pointer !== event.pointerId && !points.has(event.pointerId)) return;
+    const stage = event.currentTarget;
+    const point = stagePoint(event.clientX, event.clientY, stage.getBoundingClientRect());
+    if (edit?.pointer === event.pointerId) {
+      editGestureRef.current = null;
+      if (edit.kind === 'resize') {
+        setResizeDraft(null);
+        if (!cancelled && edit.board === boardRef.current && itemsRef.current === edit.base) {
+          updateResizeDraft(edit, point);
+          const changed = edit.draft.some((tile, index) => {
+            const original = edit.base[index];
+            return tile.gx !== original.gx || tile.gy !== original.gy
+              || tile.gw !== original.gw || tile.gh !== original.gh;
+          });
+          if (changed) setItemsUndo(current => current === edit.base ? edit.draft : current);
+        } else if (!cancelled) {
+          showToast('The board changed during resize. Please try again.', 'err');
+        }
+      } else {
+        setSwapTargetId(null);
+        if (!cancelled) {
+          const moved = edit.dragging || Math.hypot(point.x - edit.start.x, point.y - edit.start.y) >= 4;
+          if (moved) {
+            if (!edit.dragging) edit.onMode(true);
+            const target = pickTileAt(point);
+            if (target && target.id !== edit.id) swapTiles(edit.id, target.id);
+          } else if (edit.fromButton) edit.onMode(false);
+        }
+      }
+    } else if (mouse?.pointer === event.pointerId) {
+      mouseGestureRef.current = null;
+      stage.style.removeProperty('cursor');
+      if (!cancelled && mouse.kind === 'inspect' && Math.hypot(point.x - mouse.start.x, point.y - mouse.start.y) < 4) {
+        selectStageTile(point);
+      }
+    } else {
+      const gesture = touchGestureRef.current;
+      points.delete(event.pointerId);
+      if (points.size === 1) {
+        const [start] = Array.from(points.values());
+        touchGestureRef.current = { kind: 'pan', start, camera: cameraRef.current[board] };
+      } else {
+        touchGestureRef.current = null;
+        if (!cancelled && !touchMovedRef.current && gesture?.kind === 'pan'
+          && Math.hypot(point.x - gesture.start.x, point.y - gesture.start.y) < 5) {
+          stage.focus({ preventScroll: true });
+          selectStageTile(point);
+        }
+      }
+    }
+    if (stage.hasPointerCapture(event.pointerId)) stage.releasePointerCapture(event.pointerId);
+  }
+
+  function clearStageGestures() {
+    const stage = containerRef.current;
+    const pointers = Array.from(touchPointersRef.current.keys());
+    if (editGestureRef.current) pointers.push(editGestureRef.current.pointer);
+    if (mouseGestureRef.current) pointers.push(mouseGestureRef.current.pointer);
+    touchPointersRef.current.clear();
+    touchGestureRef.current = null;
+    editGestureRef.current = null;
+    mouseGestureRef.current = null;
+    setResizeDraft(null);
+    setSwapTargetId(null);
+    setCompactSwapId(null);
+    stage?.style.removeProperty('cursor');
+    for (const id of pointers) {
+      if (stage?.hasPointerCapture(id)) stage.releasePointerCapture(id);
+    }
+  }
+
+  const clipStart = worldToScreen({ x: contentBounds.x, y: contentBounds.y }, cam);
+  const clipEnd = worldToScreen({ x: contentBounds.x + contentBounds.width,
+    y: contentBounds.y + contentBounds.height }, cam);
+  const artboardClip = `inset(${Math.max(0, clipStart.y)}px ${Math.max(0, viewport.width - clipEnd.x)}px ${Math.max(0, viewport.height - clipEnd.y)}px ${Math.max(0, clipStart.x)}px)`;
 
   return (
-    <div className="sb-app h-screen w-screen bg-black text-neutral-200 select-none" data-theme="dark">
-      {/* Glisse toolbar groups stay independently accessible and scroll horizontally on phones. */}
+    <div className="sb-app bg-black text-neutral-200 select-none" data-theme="dark">
       <Glass variant="clear" className="sb-toolbar-material sb-toolbar-position">
       <Toolbar
         className="sb-toolbar"
@@ -2626,7 +2876,7 @@ function AppInner() {
           <Button size="sm" className="sb-recalc-button" tint="#f4cb65" aria-label="Recalc canvas size" onClick={applyCanvasSize}>Recalc</Button>,
           <Glass className="sb-zoom-control" role="group" aria-label="Canvas zoom">
             <button type="button" aria-label="Zoom out" onClick={() => zoomAt(1 / 1.1)}><StyleboardIcon name="zoomOut" /></button>
-            <output aria-label="Zoom level">{Math.round(scale * 100)}%</output>
+            <output aria-label="Zoom level">{scale < 0.01 ? Math.round(scale * 10000) / 100 : Math.round(scale * 100)}%</output>
             <button type="button" aria-label="Zoom in" onClick={() => zoomAt(1.1)}><StyleboardIcon name="zoomIn" /></button>
           </Glass>,
           [{ label: 'Board storage', icon: <StyleboardIcon name="settings" />, onSelect: () => setSetupGuideOpen(true) }],
@@ -2634,6 +2884,109 @@ function AppInner() {
       />
 
       </Glass>
+
+      <div
+        ref={containerRef}
+        className="sb-canvas-viewport"
+        tabIndex={0}
+        role="region"
+        aria-label="Artboard viewport"
+        onFocusCapture={event => {
+          focusedTileRef.current = (event.target as HTMLElement).closest<HTMLElement>('[data-tile-id]')?.dataset.tileId ?? null;
+        }}
+        onBlurCapture={event => {
+          if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) focusedTileRef.current = null;
+        }}
+        onContextMenu={event => { if (modifiersRef.current.ctrl || event.ctrlKey) event.preventDefault(); }}
+        onKeyDownCapture={event => {
+          if (!compactSwapId || event.key !== 'Enter' || event.ctrlKey || event.metaKey) return;
+          const id = (event.target as HTMLElement).closest<HTMLElement>('[data-tile-id]')?.dataset.tileId;
+          if (!id) return;
+          event.preventDefault();
+          event.stopPropagation();
+          completeCompactSwap(id);
+        }}
+        onPointerDownCapture={onStagePointerDownCapture}
+        onPointerDown={onStagePointerDown}
+        onPointerMove={onStagePointerMove}
+        onPointerUp={event => endStagePointer(event)}
+        onPointerCancel={event => endStagePointer(event, true)}
+        onLostPointerCapture={event => endStagePointer(event, true)}
+        onDoubleClick={event => {
+          if (modifiersRef.current.space || modifiersRef.current.ctrl || event.ctrlKey
+            || (event.target as Element).closest('.sb-tile')) return;
+          const item = pickTileAt(stagePoint(event.clientX, event.clientY, event.currentTarget.getBoundingClientRect()));
+          if (item) { setSelectedId(item.id); zoomToItem(item); }
+        }}
+      >
+        <div className="absolute inset-0" style={{ clipPath: artboardClip }}>
+          <div className="sb-canvas-window" aria-hidden="true"
+            style={{
+              backgroundImage: GRID * scale < 4 ? 'none' : undefined,
+              backgroundSize: `${GRID * scale}px ${GRID * scale}px`,
+              backgroundPosition: `${tx}px ${ty}px`,
+              '--grid-dot': `${scale}px`,
+            } as React.CSSProperties} />
+          <ViewportOverview rects={overviewRects} width={viewport.width} height={viewport.height} />
+          <div className="sb-canvas absolute left-0 top-0" style={{
+            transform: `translate(${tx}px, ${ty}px) scale(${scale})`,
+            transformOrigin: '0 0',
+            '--tile-px': `${1 / scale}px`, '--tile-inverse-scale': 1 / scale,
+            '--sb-hud-inset-screen': TILE_HUD_INSET,
+            '--sb-hud-gap': `${TILE_HUD_GAP}px`,
+            '--sb-hud-button-size': `${TILE_HUD_BUTTON}px`,
+          } as React.CSSProperties}>
+            {visibleTiles.map(it => (
+              <Tile
+                key={it.id}
+                item={it}
+                spaceHeld={spaceHeld}
+                ctrlHeld={ctrlHeld}
+                isMoodboard={board === 'moodboard'}
+                onDelete={deleteTile}
+                onApprove={approveTile}
+                onMediaView={updateMediaView}
+                selected={selectedId === it.id}
+                swapTarget={swapTargetId === it.id}
+                compactHud={!tileHudFits(it.gw * GRID * scale, it.gh * GRID * scale, board === 'styleboard' ? scale : 0)}
+                canResize={Math.min(it.gw, it.gh) * GRID * scale >= TILE_RESIZE_MIN_SIDE}
+                swapPicking={!!compactSwapId}
+                mediaAllowed={mediaTileIds.has(it.id)}
+                mediaActive={activeMediaId === it.id}
+                onActiveMediaChange={onActiveMediaChange}
+                onSelect={setSelectedId}
+                onStartSwap={beginTileSwap}
+                onStartResize={beginTileResize}
+              />
+            ))}
+          </div>
+        </div>
+
+        {compactSwapId && (
+          <div className="sb-stage-swap-instructions" role="status">
+            Choose a target tile to swap. Press Escape to cancel.
+          </div>
+        )}
+
+        {/* Keep empty-state help centered in the visible viewport, independent of board zoom. */}
+        {items.length === 0 && (
+          <div className="pointer-events-none absolute inset-0 grid place-items-center">
+            <div className="sb-empty">
+              <strong className="sb-empty-title">Paste an image or link to add your first item</strong>
+              <span><kbd className="sb-kbd">Ctrl/Cmd + V</kbd> Paste an image, image link, or video link</span>
+              <span><kbd className="sb-kbd">Ctrl/Cmd + Z</kbd> Undo</span>
+              <span><kbd className="sb-kbd">Ctrl/Cmd + Shift + Z</kbd> or <kbd className="sb-kbd">Ctrl + Y</kbd> Redo</span>
+              <span><kbd className="sb-kbd">Ctrl/Cmd + +</kbd> Zoom in</span>
+              <span><kbd className="sb-kbd">Ctrl/Cmd + −</kbd> Zoom out</span>
+              <span><kbd className="sb-kbd">Ctrl/Cmd + 0</kbd> Reset view</span>
+              <span><kbd className="sb-kbd">Space</kbd> or <kbd className="sb-kbd">Ctrl</kbd> + drag to pan</span>
+              <span><kbd className="sb-kbd">Ctrl/Cmd + scroll</kbd> Zoom at cursor</span>
+              <span><kbd className="sb-kbd">A</kbd> Approve the selected or last item</span>
+              <span><kbd className="sb-kbd">Delete</kbd> or <kbd className="sb-kbd">Backspace</kbd> Remove the selected or last item</span>
+            </div>
+          </div>
+        )}
+      </div>
 
       <Glass variant="clear" className="sb-toolbar-material sb-dock-position">
       <Toolbar
@@ -2659,6 +3012,7 @@ function AppInner() {
             </div>
             <input ref={mediaFileInputRef} type="file" accept="image/*,video/mp4,video/webm,video/ogg,video/quicktime" hidden onChange={async event => { const input = event.currentTarget; const file = input.files?.[0]; input.value = ''; if (file) await addImageBlob(file); }} />
           </div>,
+          <Button className="sb-glisse-save" aria-label={savingBoard ? 'Saving board to database' : 'Save board to database'} title={savingBoard ? 'Saving board' : 'Save board to database'} disabled={savingBoard} aria-busy={savingBoard} onClick={saveBoardToCloud} tint="#30d158" loading={savingBoard}>Save</Button>,
           [{ label: 'Paste link from clipboard', icon: <StyleboardIcon name="link" />, onSelect: pasteLinkFromClipboard }],
           board === 'styleboard'
             ? [{ label: heavyBusy ? 'Collecting…' : 'Collect', icon: <StyleboardIcon name="combine" />, disabled: heavyBusy || heavyCooldown, onSelect: () => runHeavy('collect', collectFill) }]
@@ -2673,128 +3027,16 @@ function AppInner() {
             <button type="button" aria-label="Increase shuffle intensity by 10" disabled={moodShuffleIntensity === 100} onClick={() => { setIntensityDraft(null); setMoodShuffleIntensity(value => Math.min(100, value + 10)); }}><StyleboardIcon name="plus" /></button>
           </Glass>,
           ...(board === 'styleboard' ? [[{ label: 'Export approved Styleboard references', icon: <StyleboardIcon name="download" />, disabled: !items.some(item => item.approved && /^https?:\/\//i.test(item.url)), onSelect: exportApprovedDesign }]] : []),
-          <Button size="sm" className="sb-reset-button" onClick={() => { setCam({ scale: defaultCameraScale(), tx: 0, ty: 0 }); setShouldCenter(true); }}>Reset view</Button>,
-          <Button className="sb-glisse-save" aria-label={savingBoard ? 'Saving board to database' : 'Save board to database'} title={savingBoard ? 'Saving board' : 'Save board to database'} disabled={savingBoard} aria-busy={savingBoard} onClick={saveBoardToCloud} tint="#30d158" loading={savingBoard}>Save</Button>,
+          <Button size="sm" className="sb-reset-button" onClick={fitBoard}>Fit board</Button>,
+          <Button size="sm" className="sb-fit-selection-button" disabled={!selectedId} onClick={zoomToSelected}
+            title="Zoom into the selected tile to reveal its editing controls">Fit selection</Button>,
+          <Button size="sm" className="sb-reset-button sb-compact-swap-button" disabled={!selectedId && !compactSwapId}
+            onClick={toggleCompactSwap} aria-pressed={!!compactSwapId}
+            title="Choose a source tile, then choose its swap target">Swap selected</Button>,
         ]}
       />
 
       </Glass>
-
-      {/* Canvas */}
-      <div
-        ref={containerRef}
-        className="sb-canvas-viewport absolute inset-0 pt-[68px] overflow-hidden touch-none"
-        onPointerDown={event => {
-          if (!(event.target as Element).closest('.sb-tile') && !spaceHeld && !ctrlHeld) setSelectedId(null);
-          if (event.pointerType !== 'touch') return;
-          const target = event.target as HTMLElement;
-          if (target.closest('button, a, input, textarea, select, [role="menu"]')) return;
-          event.preventDefault();
-          const rect = event.currentTarget.getBoundingClientRect();
-          const point = { x: event.clientX - rect.left, y: event.clientY - rect.top };
-          touchPointersRef.current.set(event.pointerId, point);
-          event.currentTarget.setPointerCapture(event.pointerId);
-          if (touchPointersRef.current.size === 1) {
-            touchGestureRef.current = { kind: 'pan', startX: point.x, startY: point.y, startCam: { scale, tx, ty } };
-          } else if (touchPointersRef.current.size === 2) {
-            const points = [...touchPointersRef.current.values()];
-            const midX = (points[0].x + points[1].x) / 2;
-            const midY = (points[0].y + points[1].y) / 2;
-            const distance = Math.hypot(points[0].x - points[1].x, points[0].y - points[1].y);
-            touchGestureRef.current = {
-              kind: 'pinch', startX: midX, startY: midY,
-              startCam: { scale, tx, ty }, startDistance: Math.max(distance, 1),
-              worldX: (midX - tx) / scale, worldY: (midY - ty) / scale
-            };
-          }
-        }}
-        onPointerMove={event => {
-          if (event.pointerType !== 'touch' || !touchPointersRef.current.has(event.pointerId)) return;
-          event.preventDefault();
-          const rect = event.currentTarget.getBoundingClientRect();
-          touchPointersRef.current.set(event.pointerId, { x: event.clientX - rect.left, y: event.clientY - rect.top });
-          const gesture = touchGestureRef.current;
-          if (!gesture) return;
-          const points = [...touchPointersRef.current.values()];
-          if (points.length >= 2 && gesture.kind === 'pinch') {
-            const midX = (points[0].x + points[1].x) / 2;
-            const midY = (points[0].y + points[1].y) / 2;
-            const distance = Math.hypot(points[0].x - points[1].x, points[0].y - points[1].y);
-            const nextScale = clamp(gesture.startCam.scale * distance / (gesture.startDistance || 1), 0.05, 3);
-            setCam({ scale: nextScale, tx: midX - (gesture.worldX || 0) * nextScale, ty: midY - (gesture.worldY || 0) * nextScale });
-          } else if (points.length === 1 && gesture.kind === 'pan') {
-            setCam({ tx: gesture.startCam.tx + points[0].x - gesture.startX, ty: gesture.startCam.ty + points[0].y - gesture.startY });
-          }
-        }}
-        onPointerUp={event => {
-          if (!touchPointersRef.current.has(event.pointerId)) return;
-          touchPointersRef.current.delete(event.pointerId);
-          const remaining = [...touchPointersRef.current.values()];
-          if (remaining.length === 1) {
-            const point = remaining[0];
-            const current = cameraByBoard[board];
-            touchGestureRef.current = { kind: 'pan', startX: point.x, startY: point.y, startCam: { ...current } };
-          } else touchGestureRef.current = null;
-        }}
-        onPointerCancel={event => { touchPointersRef.current.delete(event.pointerId); touchGestureRef.current = null; }}
-      >
-        <div className="sb-canvas-window" data-glisse-backdrop={canvasW <= 3840 && canvasH <= 3840 ? '' : undefined}
-          style={{
-            clipPath: `inset(${Math.max(0, ty + viewport.top)}px ${Math.max(0, viewport.width - tx - canvasW * scale)}px ${Math.max(0, viewport.height - viewport.top - ty - canvasH * scale)}px ${Math.max(0, tx)}px)`,
-            backgroundImage: GRID * scale < 4 ? 'none' : undefined,
-            backgroundSize: `${GRID * scale}px ${GRID * scale}px`,
-            backgroundPosition: `${tx}px ${ty + viewport.top}px`,
-            '--grid-dot': `${scale}px`,
-          } as React.CSSProperties}>
-        <div className="sb-canvas" style={{
-          transform: `translate(${tx}px, ${ty + viewport.top}px) scale(${scale})`,
-          transformOrigin: '0 0',
-          '--tile-px': `${1 / scale}px`, '--tile-inverse-scale': 1 / scale,
-        } as React.CSSProperties}>
-          {visibleTiles.map((it) => (
-            <Tile 
-              key={it.id} 
-              item={it} 
-
-              spaceHeld={spaceHeld} 
-              ctrlHeld={ctrlHeld} 
-              isMoodboard={board==='moodboard'}
-              onDelete={deleteTile}
-              onApprove={approveTile}
-              onMediaView={updateMediaView}
-              onSwap={swapTiles}
-              selected={selectedId === it.id}
-              mediaAllowed={mediaTileIds.has(it.id)}
-              mediaActive={activeMediaId === it.id}
-              onActiveMediaChange={onActiveMediaChange}
-              onSelect={setSelectedId}
-              onEdgeDrag={dragTile}
-              onEdgeDragEnd={finishTileDrag}
-            />
-          ))}
-        </div>
-
-        </div>
-
-        {/* Keep empty-state help centered in the visible viewport, independent of board zoom. */}
-        {items.length === 0 && (
-          <div className="pointer-events-none absolute top-[68px] right-0 bottom-0 left-0 grid place-items-center">
-            <div className="sb-empty">
-              <strong className="sb-empty-title">Paste an image or link to add your first item</strong>
-              <span><kbd className="sb-kbd">Ctrl/Cmd + V</kbd> Paste an image, image link, or video link</span>
-              <span><kbd className="sb-kbd">Ctrl/Cmd + Z</kbd> Undo</span>
-              <span><kbd className="sb-kbd">Ctrl/Cmd + Shift + Z</kbd> or <kbd className="sb-kbd">Ctrl + Y</kbd> Redo</span>
-              <span><kbd className="sb-kbd">Ctrl/Cmd + +</kbd> Zoom in</span>
-              <span><kbd className="sb-kbd">Ctrl/Cmd + −</kbd> Zoom out</span>
-              <span><kbd className="sb-kbd">Ctrl/Cmd + 0</kbd> Reset view</span>
-              <span><kbd className="sb-kbd">Space</kbd> or <kbd className="sb-kbd">Ctrl</kbd> + drag to pan</span>
-              <span><kbd className="sb-kbd">Ctrl/Cmd + scroll</kbd> Zoom at cursor</span>
-              <span><kbd className="sb-kbd">A</kbd> Approve the selected or last item</span>
-              <span><kbd className="sb-kbd">Delete</kbd> or <kbd className="sb-kbd">Backspace</kbd> Remove the selected or last item</span>
-            </div>
-          </div>
-        )}
-      </div>
 
       {collaborationConflict?.board === board && (
         <Glass variant="regular" className="sb-conflict-banner" role="alert">
@@ -2832,24 +3074,27 @@ function AppInner() {
 
 
 const Tile = React.memo(function Tile({
-  item, onDelete, onApprove, onMediaView, onSwap, spaceHeld, ctrlHeld, isMoodboard,
-  selected, mediaAllowed, mediaActive, onActiveMediaChange, onSelect, onEdgeDrag, onEdgeDragEnd
+  item, onDelete, onApprove, onMediaView, spaceHeld, ctrlHeld, isMoodboard,
+  selected, swapTarget, compactHud, canResize, swapPicking, mediaAllowed, mediaActive, onActiveMediaChange, onSelect, onStartResize, onStartSwap
 }: {
   item: SBItem;
   onDelete: (id:string)=>void;
   onApprove: (id:string)=>void;
-  onSwap: (sourceId: string, targetId: string) => void;
   onMediaView: (id: string, view: NonNullable<SBItem['mediaView']>) => void;
   spaceHeld: boolean;
   ctrlHeld: boolean;
   isMoodboard: boolean;
   selected: boolean;
+  swapTarget: boolean;
+  compactHud: boolean;
+  canResize: boolean;
+  swapPicking: boolean;
   mediaAllowed: boolean;
   mediaActive: boolean;
   onActiveMediaChange: (id: string, active: boolean) => void;
   onSelect: (id: string) => void;
-  onEdgeDrag: (id:string, edge:Dir, delta:number)=>number; // вернёт применённый delta
-  onEdgeDragEnd: ()=>void;
+  onStartResize: (event: React.PointerEvent<HTMLElement>, id: string, horizontal?: 'left' | 'right', vertical?: 'up' | 'down') => void;
+  onStartSwap: (event: React.PointerEvent<HTMLElement>, id: string, fromButton: boolean, onMode: (moving: boolean) => void) => void;
 }) {
   const [loaded, setLoaded] = useState(false);
   const [mediaDraft, setMediaDraft] = useState<SBItem['mediaView']>();
@@ -2868,81 +3113,17 @@ const Tile = React.memo(function Tile({
   const imageUnavailable = localImage && idbSource?.url === item.url && idbSource.src === null;
   const rootRef = useRef<HTMLDivElement | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const iframeScrollCleanupRef = useRef<(() => void) | null>(null);
 
   const [dragMode, setDragMode] = useState<'move' | 'pan' | null>(null);
-  const moveMode = selected && dragMode === 'move';
-  const panMode = selected && dragMode === 'pan';
-  const swapTarget = useRef<HTMLElement | null>(null);
-  const swapStart = useRef<{ pointerId: number; x: number; y: number; fromButton: boolean; dragging: boolean } | null>(null);
-
-  function targetAt(x: number, y: number) {
-    const source = rootRef.current;
-    const target = document.elementsFromPoint(x, y)
-      .map(element => element.closest<HTMLElement>('[data-tile-id]'))
-      .find(tile => tile && tile !== source && tile.parentElement === source?.parentElement);
-    return target ?? null;
-  }
-
-  function clearSwapTarget() {
-    swapTarget.current?.removeAttribute('data-swap-target');
-    swapTarget.current = null;
-  }
-
-  useEffect(() => {
-    if (!selected) {
-      setDragMode(null);
-      const pointerId = swapStart.current?.pointerId;
-      if (pointerId !== undefined && rootRef.current?.hasPointerCapture(pointerId)) {
-        rootRef.current.releasePointerCapture(pointerId);
-      }
-    }
-    return clearSwapTarget;
-  }, [selected]);
+  const moveMode = !compactHud && !swapPicking && selected && dragMode === 'move';
+  const panMode = !compactHud && !swapPicking && selected && dragMode === 'pan';
+  useEffect(() => { if (!selected || compactHud || swapPicking) setDragMode(null); }, [selected, compactHud, swapPicking]);
 
   function startTileSwap(event: React.PointerEvent<HTMLElement>, fromButton: boolean) {
-    const root = rootRef.current;
-    if (!root || swapStart.current || event.button !== 0 || !event.isPrimary || spaceHeld || ctrlHeld) return;
-    event.preventDefault();
-    event.stopPropagation();
-    onSelect(item.id);
-    swapStart.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY, fromButton, dragging: false };
-    root.setPointerCapture(event.pointerId);
-  }
-
-  function trackTileSwap(event: React.PointerEvent<HTMLDivElement>) {
-    const start = swapStart.current;
-    if (!start || start.pointerId !== event.pointerId) return;
-    if (!start.dragging && Math.hypot(event.clientX - start.x, event.clientY - start.y) < 4) return;
-    if (!start.dragging) {
-      start.dragging = true;
-      setDragMode('move');
-    }
-    const target = targetAt(event.clientX, event.clientY);
-    if (target === swapTarget.current) return;
-    clearSwapTarget();
-    swapTarget.current = target;
-    target?.setAttribute('data-swap-target', '');
-  }
-
-  function finishTileSwap(event: React.PointerEvent<HTMLDivElement>) {
-    const start = swapStart.current;
-    if (!start || start.pointerId !== event.pointerId) return;
-    swapStart.current = null;
-    clearSwapTarget();
-
-    if (start.dragging || Math.hypot(event.clientX - start.x, event.clientY - start.y) >= 4) {
-      setDragMode('move');
-      const targetId = targetAt(event.clientX, event.clientY)?.dataset.tileId;
-      if (targetId) onSwap(item.id, targetId);
-    } else if (start.fromButton) {
-      setDragMode(mode => mode === 'move' ? null : 'move');
-    }
-  }
-
-  function cancelTileSwap(event: React.PointerEvent<HTMLDivElement>) {
-    if (swapStart.current?.pointerId !== event.pointerId) return;
-    swapStart.current = null;
-    clearSwapTarget();
+    onStartSwap(event, item.id, fromButton, moving => {
+      setDragMode(mode => moving ? 'move' : mode === 'move' ? null : 'move');
+    });
   }
 
   const scrollKey = `sb:iframeScroll:${item.url}`;
@@ -3019,11 +3200,10 @@ const Tile = React.memo(function Tile({
     };
   }
 
-  useEffect(() => {
-    // пробуем при загрузке фрейма и при активации
-    const detach = tryAttachScrollHandlers();
-    return detach;
-  }, [item.url, iframeActive]);
+  useEffect(() => () => {
+    iframeScrollCleanupRef.current?.();
+    iframeScrollCleanupRef.current = null;
+  }, [item.url, mediaAllowed]);
 
   // деактивация при клике вне и по Esc
   useEffect(() => {
@@ -3056,8 +3236,6 @@ const Tile = React.memo(function Tile({
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-
-  const drag = useRef<{ pointer: number; unit: number; x: number; y: number; dx: number; dy: number } | null>(null);
 
   const mediaPanHandlers: React.HTMLAttributes<HTMLElement> = {
     onPointerDown(event) {
@@ -3095,25 +3273,7 @@ const Tile = React.memo(function Tile({
   function resizeHandle(horizontal?: 'left' | 'right', vertical?: 'up' | 'down') {
     const placement = [horizontal, vertical].filter(Boolean).join(' ');
     return <div key={placement} className="sb-resize-handle" data-edge={placement}
-      onPointerDown={event => {
-        if (event.button !== 0 || spaceHeld || ctrlHeld || drag.current) return;
-        event.preventDefault();
-        event.stopPropagation();
-        event.currentTarget.setPointerCapture(event.pointerId);
-        drag.current = { unit: rootRef.current!.getBoundingClientRect().width / item.gw, pointer: event.pointerId, x: event.clientX, y: event.clientY, dx: 0, dy: 0 };
-      }}
-      onPointerMove={event => {
-        const d = drag.current;
-        if (!d || d.pointer !== event.pointerId) return;
-        const unit = d.unit;
-        if (horizontal) d.dx += onEdgeDrag(item.id, horizontal, Math.round((event.clientX - d.x) / unit) - d.dx);
-        if (vertical) d.dy += onEdgeDrag(item.id, vertical, Math.round((event.clientY - d.y) / unit) - d.dy);
-      }}
-      onLostPointerCapture={event => {
-        if (drag.current?.pointer !== event.pointerId) return;
-        drag.current = null;
-        onEdgeDragEnd();
-      }}
+      onPointerDown={event => onStartResize(event, item.id, horizontal, vertical)}
     />;
   }
 
@@ -3124,14 +3284,12 @@ const Tile = React.memo(function Tile({
       onPointerLeave={() => setHovered(false)}
       data-selected={selected}
       data-tile-id={item.id}
-      onPointerMove={trackTileSwap}
-      onPointerUp={finishTileSwap}
-      onPointerCancel={cancelTileSwap}
-      onLostPointerCapture={cancelTileSwap}
+      data-swap-target={swapTarget ? '' : undefined}
+      data-compact-hud={compactHud ? 'true' : undefined}
       tabIndex={0}
       aria-label={`${kind} tile`}
-      onFocus={() => onSelect(item.id)}
-      onPointerDownCapture={event => { if (event.button === 0 && !spaceHeld && !ctrlHeld) onSelect(item.id); }}
+      onFocus={() => { if (!swapPicking) onSelect(item.id); }}
+      onPointerDownCapture={event => { if (event.pointerType !== 'touch' && event.button === 0 && !spaceHeld && !ctrlHeld) onSelect(item.id); }}
       onDoubleClick={event => { if (!moveMode && !panMode && kind === "site" && !(event.target as Element).closest('.sb-tile-hud')) onActiveMediaChange(item.id, !iframeActive); }}
       onKeyDown={event => {
         if (event.key === 'Enter' && event.target === event.currentTarget && kind === 'site' && !moveMode && !panMode) {
@@ -3148,7 +3306,7 @@ const Tile = React.memo(function Tile({
             (item.approved ? "ring-4 ring-emerald-500" : ""))
       }
     >
-      {(selected || hovered) && <>
+      {!compactHud && !swapPicking && (selected || hovered) && <>
         <div className="sb-tile-hud sb-tile-hud-top-left" role="group" aria-label="Media zoom"
           style={{ transform: 'scale(var(--tile-inverse-scale))', transformOrigin: 'top left' }}>
           <Button className="sb-tile-hud-button" size="md" icon={<StyleboardIcon name="zoomOut" />} aria-label="Zoom out media" title="Zoom out media" disabled={mediaZoom === 50} onClick={() => setMediaZoom(value => Math.max(50, value - 10))} />
@@ -3230,11 +3388,12 @@ const Tile = React.memo(function Tile({
                 className="w-full h-full bg-black"
                 style={{
                   ...mediaTransform,
-                  pointerEvents: (iframeActive && !moveMode && !panMode && !spaceHeld && !ctrlHeld && !matchMedia('(pointer: coarse)').matches) ? 'auto' : 'none'
+                  pointerEvents: (iframeActive && !swapPicking && !moveMode && !panMode && !spaceHeld && !ctrlHeld && !matchMedia('(pointer: coarse)').matches) ? 'auto' : 'none'
                 }}
                 onLoad={() => {
                   setLoaded(true);
-                  tryAttachScrollHandlers(); // восстановим скролл, если возможно
+                  iframeScrollCleanupRef.current?.();
+                  iframeScrollCleanupRef.current = tryAttachScrollHandlers();
                 }}
               />
               <a className={isHostedVideoPage(item.url) ? "sb-hosted-site-open" : "sb-mobile-site-open"} href={item.url} target="_blank" rel="noreferrer" onPointerDown={event => event.stopPropagation()} onClick={event => event.stopPropagation()}>Open site ↗</a>
@@ -3258,7 +3417,7 @@ const Tile = React.memo(function Tile({
       {moveMode && !spaceHeld && !ctrlHeld && (
         <div className="sb-tile-swap-overlay" aria-hidden="true" onPointerDown={event => startTileSwap(event, false)} />
       )}
-      {selected && !moveMode && !panMode && <>
+      {selected && canResize && !swapPicking && !moveMode && !panMode && <>
         {resizeHandle('left')}{resizeHandle('right')}
         {resizeHandle(undefined, 'up')}{resizeHandle(undefined, 'down')}
         {resizeHandle('left', 'up')}{resizeHandle('right', 'up')}
@@ -3301,5 +3460,3 @@ export default function App() {
   }, []);
   return <AppInner />;
 }
-
-
