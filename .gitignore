@@ -1,9 +1,11 @@
 node_modules/
 dist/
 .env
-.env.backup
+.env.*
+!.env.example
 # Local Netlify folder
-.netlify
+.netlify/
+.DS_Store
 
 # Local TypeScript build metadata
 *.tsbuildinfo

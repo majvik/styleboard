@@ -121,7 +121,7 @@ test('the closed Board storage rehearsal never paints, but the live Glisse dialo
   assert.equal(guard.has('display'), false, 'the hidden rehearsal remains measurable');
   const dialog = readFileSync(new URL('../src/BoardStorageDialog.tsx', import.meta.url), 'utf8');
   assert.match(dialog, /<Modal className="sb-setup-modal" data-glisse-refraction="off" open=\{open\} onOpenChange=/);
-  assert.match(app, /<BoardStorageDialog open=\{setupGuideOpen\}/);
+  assert.match(app, /setupGuideOpen && cloudPass && <BoardStorageDialog open password=\{cloudPass\}/);
   const vendorJS = readFileSync(new URL(import.meta.resolve('glisse')), 'utf8');
   assert.match(vendorJS, /const REFRACTION = "data-glisse-refraction"/);
   assert.match(vendorJS, /const flat = .*closest.*getAttribute\(REFRACTION\) === "off"/);

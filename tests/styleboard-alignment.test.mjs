@@ -29,10 +29,10 @@ test('both Styleboard URL and file/clipboard insert paths use the same seed poli
     forEachChild(n, visit);
   }
   visit(parsed);
-  for (const name of ['addUrl', 'addImageBlob']) {
-    assert.match(functions.get(name), /placeStyleboardTile\(prev, gw, gh, curW, curH, GUTTER\)/);
-    assert.match(functions.get(name), /curBoard === 'moodboard'[\s\S]*?reflowMoodboard\(/);
-  }
+  assert.match(functions.get('planBoardAdd'), /placeStyleboardTile\(base, candidate\.gw, candidate\.gh, w, h, GUTTER\)/);
+  assert.match(functions.get('planBoardAdd'), /candidate\.board === 'moodboard'[\s\S]*reflowMoodboard\(/);
+  assert.match(functions.get('commitBoardAdd'), /planBoardAdd\(base, candidate\)/);
+  for (const name of ['addUrl', 'addMediaBlob']) assert.match(functions.get(name), /commitBoardAdd\(lease,/);
   const code = transpileModule(functions.get('resetView') + '\nresetView();',{compilerOptions:{target:ScriptTarget.ES2020}}).outputText;
   const frame = { x: 12, y: 120, width: 1200, height: 600 };
   for (const [board, items, coarse, left] of [

@@ -109,10 +109,10 @@ test('poll sends known revision and accepts unchanged or legacy full-board respo
     calls.push({ params: new URL(url, 'https://example.test/').searchParams, cache: init.cache });
     return json(replies.shift());
   });
-  assert.deepEqual(await remotePoll('moodboard', 4), { unchanged: true, revision: 4 });
-  assert.deepEqual(await remotePoll('moodboard', 4), { items: [], revision: 5 });
-  assert.deepEqual(await remoteLoad('moodboard'), { items: [], revision: 5 });
-  assert.equal(await remotePoll('moodboard', 5), null);
+  assert.deepEqual(await remotePoll('moodboard', 4, 'fixture-password'), { unchanged: true, revision: 4 });
+  assert.deepEqual(await remotePoll('moodboard', 4, 'fixture-password'), { items: [], revision: 5 });
+  assert.deepEqual(await remoteLoad('moodboard', 'fixture-password'), { items: [], revision: 5 });
+  assert.equal(await remotePoll('moodboard', 5, 'fixture-password'), null);
   assert.deepEqual(calls.map(c => c.params.get('knownRevision')), ['4', '4', null, '5']);
   assert.ok(calls.every(c => c.cache === 'no-store'));
 });
@@ -155,7 +155,8 @@ test('D1 poll snapshots return only the matching revision or the complete change
   const env = {
     CLOUDFLARE_ACCOUNT_ID: 'fixture-account',
     CLOUDFLARE_API_TOKEN: 'fixture-token',
-    D1_DATABASE_ID: 'fixture-database',
+    D1_DATABASE_ID: 'fixture-database', WRITE_PASSWORD: 'fixture-password',
+    STYLEBOARD_LEGACY_CLOUD_ENABLED: 'true', STYLEBOARD_LEGACY_CLOUD_ORIGIN: 'https://fixture-board.example.test',
   };
   const oldEnv = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
   Object.assign(process.env, env);
@@ -176,7 +177,7 @@ test('D1 poll snapshots return only the matching revision or the complete change
   const request = async token => {
     const query = new URLSearchParams({ op: 'list', board: 'moodboard' });
     if (token !== undefined) query.set('knownRevision', token);
-    return await handler({ rawUrl: 'http://localhost/api?' + query, httpMethod: 'GET', headers: {} });
+    return await handler({ rawUrl: 'https://fixture-board.example.test/api?' + query, httpMethod: 'GET', headers: { 'x-pass': 'fixture-password' } });
   };
   assert.deepEqual(JSON.parse((await request()).body), { items: [], revision: 0, artboardMetadataVersion: 1 });
   db.prepare("INSERT INTO sb_items (id,board,url,kind,gx,gy,gw,gh) VALUES ('a','moodboard','https://example.test/a','image',0,0,10,10)").run();
@@ -184,7 +185,7 @@ test('D1 poll snapshots return only the matching revision or the complete change
   db.prepare("UPDATE sb_board_revisions SET revision=1 WHERE board='moodboard'").run();
   const unchanged = await request('1');
   assert.equal(unchanged.statusCode, 200);
-  assert.equal(unchanged.headers['Cache-Control'], 'no-store');
+  assert.match(unchanged.headers['Cache-Control'], /no-store/);
   assert.deepEqual(JSON.parse(unchanged.body), { unchanged: true, revision: 1, artboardMetadataVersion: 1 });
   const changed = JSON.parse((await request('0')).body);
   assert.equal(changed.revision, 1);
