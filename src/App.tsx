@@ -3213,11 +3213,13 @@ function AuthoringApp({demo,notice,hosted}:{demo?:boolean;notice?:string;hosted?
   };
   return <>
     {showNotice&&<div className="sb-hosted-banner" role="alert">{notice} <Button size="sm" onClick={()=>setShowNotice(false)}>Dismiss</Button></div>}
-    <AppInner key={catalog.active} projectId={catalog.active} catalog={catalog} storage={localStorage}
+    {/* Prefix both sibling keys: workspace changes still reset each child,
+        but a tooltip can never replace its editor in React's keyed child map. */}
+    <AppInner key={'workspace:'+catalog.active} projectId={catalog.active} catalog={catalog} storage={localStorage}
       mediaScope={mediaScope} demo={demo} hosted={hosted} hostedDraft={hostedDraft}
       projectsOpen={projectsOpen} onProjectsOpen={setProjectsOpen} onProjectAction={onProjectAction}
       onBackupRestored={latest=>setCatalog(current=>({...latest,active:hasOpenWorkspace(latest,current.active)?current.active:latest.active}))} />
-    <EditorTooltips key={catalog.active} />
+    <EditorTooltips key={'workspace-tooltips:'+catalog.active} />
   </>;
 }
 
