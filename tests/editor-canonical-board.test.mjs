@@ -5,12 +5,12 @@ import { runInNewContext } from 'node:vm';
 import { ScriptTarget, transpileModule } from 'typescript';
 import { computeEdgeShift } from '../src/resize.ts';
 import { MAX_ARTBOARD_SIDE } from '../src/editor-artboard.ts';
-import { approvedStyleboardMarkdown } from '../src/design-export.ts';
+import { collectStyleboardExport } from '../src/design-export.ts';
 import { ViewportTileIndex } from '../src/viewport-engine.ts';
 
 const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
 
-test('an offscreen approved tile is absent from detail but still exported from the full model', () => {
+test('an offscreen approved tile is absent from detail but still exported from the full model', async () => {
   const tiles = [
     { id: 'inside', url: 'https://example.test/inside', kind: 'image', gx: 2, gy: 2, gw: 6, gh: 6, approved: true },
     { id: 'outside', url: 'https://example.test/outside', kind: 'image', gx: 90, gy: 90, gw: 8, gh: 8, approved: true },
@@ -21,17 +21,21 @@ test('an offscreen approved tile is absent from detail but still exported from t
     camera: { scale: 1, tx: 0, ty: 0 }, viewport: { width: 200, height: 200 }, cell: 16,
   });
   assert.deepEqual(scene.detail.map(tile => tile.id), ['inside']);
-  const markdown = approvedStyleboardMarkdown('styleboard', tiles);
-  assert.match(markdown, /https:\/\/example\.test\/outside/);
+  const sent = [];
+  const gif = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
+  const bundle = await collectStyleboardExport('styleboard', tiles,
+    { fetchImpl: async url => { sent.push(String(url)); return new Response(gif); } });
+  assert.ok(sent.includes('https://example.test/outside'));
+  assert.ok(bundle.entries.some(entry => entry.path === 'media/002-image.gif'));
 });
 
 test('App wiring keeps manual save and export sourced from canonical items, not the viewport', () => {
   // Static wiring check: the offscreen export behavior above is exercised independently.
   // This deliberately does not call the user's cloud database or pretend to be an E2E Save test.
-  assert.match(app, /function exportApprovedDesign\(\)[\s\S]*?approvedStyleboardMarkdown\(board, itemsRef\.current\)/);
+  assert.match(app, /async function exportApprovedDesign\(\)[\s\S]*?const items = itemsRef\.current;[\s\S]*?collectStyleboardExport\(target, items,/);
   assert.match(app, /async function saveBoardToCloud\(\)[\s\S]*?explicitCloudSave\(targetBoard\)/);
   assert.match(app, /async function explicitCloudSave\([\s\S]*?const sourceItems = itemsRef\.current\.map\(item => \(\{ \.\.\.item \}\)\);[\s\S]*?upgradeIdbUrls\(sourceItems, targetBoard, password\)[\s\S]*?remoteSaveNow\(targetBoard, upgraded, password/);
-  assert.doesNotMatch(app, /(?:saveBoard|remoteSave|approvedStyleboardMarkdown)\([^\n]*visibleTiles/);
+  assert.doesNotMatch(app, /(?:saveBoard|remoteSave|collectStyleboardExport)\([^\n]*visibleTiles/);
 });
 
 test('legacy positions beyond the local preference receive valid editable bounds or are rejected', () => {

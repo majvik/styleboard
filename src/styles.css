@@ -353,6 +353,9 @@ button:focus-visible, input:focus-visible, label:has(input[type="file"]:focus-vi
 .sb-conflict-banner p { margin: .2rem 0 0; color: hsl(var(--muted-foreground)); font-size: .8rem; }
 .sb-conflict-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .5rem; }
 .sb-conflict-actions .sb-btn { min-height: 2rem; padding: 0 .65rem; font-size: .75rem; }
+/* Glisse rehearses a dummy glass card while this dialog is still closed.
+   Don't paint that scaling outline; a real open/dismiss still uses Glisse. */
+.sb-setup-modal.lg-dialog[data-ahead]:not([open]) { opacity: 0; pointer-events: none; }
 .sb-setup-modal .lg-modal-bar { padding-inline: 20px 10px; }
 .sb-setup-modal .lg-modal-bar .lg-sheet-close {
   grid-area: 1 / 3;
@@ -597,10 +600,22 @@ button:focus-visible, input:focus-visible, label:has(input[type="file"]:focus-vi
   .sb-app svg.sb-control-icon { transition: none; }
 }
 
-.sb-tile[data-selected="true"]::after {
+/* Approval owns the outer perimeter; focus and swap feedback are drawn inside it. */
+.sb-artboard-surface { --sb-approved-color: #10b981; }
+.sb-tile[data-approved="true"] { --sb-approval-width: max(4px, calc(2 * var(--tile-px))); }
+.sb-tile[data-approved="true"]::before {
   content: "";
   position: absolute;
   inset: 0;
+  border: var(--sb-approval-width) solid var(--sb-approved-color);
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 8;
+}
+.sb-tile[data-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: var(--sb-approval-width, 0px);
   border: calc(2 * var(--tile-px)) solid #82c8ff;
   border-radius: inherit;
   pointer-events: none;
@@ -741,9 +756,22 @@ button:focus-visible, input:focus-visible, label:has(input[type="file"]:focus-vi
 .sb-tile[data-swap-target]::after {
   content: "";
   position: absolute;
-  inset: 0;
+  inset: var(--sb-approval-width, 0px);
   z-index: 8;
   border: calc(2 * var(--tile-px)) solid #82c8ff;
   background: rgb(130 200 255 / .15);
   pointer-events: none;
+}
+.lg-button.sb-design-export { gap: .45rem; border-radius: 9999px; padding-inline: .85rem; height: 36px; min-height: 36px; }
+@media (max-width: 700px), (pointer: coarse) {
+  .lg-button.sb-design-export { height: 44px; min-height: 44px; }
+}
+.lg-button.sb-design-export[data-design-mode="design"] {
+  --lg-within: transparent;
+  --lg-glass: transparent;
+  --lg-glass-active: transparent;
+  background: transparent;
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
 }

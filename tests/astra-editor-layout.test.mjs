@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import postcss from 'postcss';
 import { frameBetweenChrome, placeCompactTileControls } from '../src/editor-overlays.ts';
@@ -52,7 +53,7 @@ test('toolbar and dock preserve original controls and order, with keyboard Reset
   const dock = app.slice(app.indexOf('aria-label="Board tools"'), app.indexOf('ref={containerRef}', app.indexOf('aria-label="Board tools"')));
   for (const [section, labels] of [
     [toolbar, ['aria-label="Boards"', 'aria-label="Canvas width"', 'aria-label="Recalc canvas size"', 'aria-label="Canvas zoom"', "label: 'Board storage'"]],
-    [dock, ['Add media', 'Paste link from clipboard', "'Collect'", "'Shuffle'", 'Shuffle intensity', 'Export approved Styleboard references', '>Reset view<', '>Save<']],
+    [dock, ['Add media', 'Paste link from clipboard', "'Collect'", "'Shuffle'", 'Shuffle intensity', 'onClick={exportApprovedDesign}', '>Reset view<', '>Save<']],
   ]) {
     let last = -1;
     for (const label of labels) {
@@ -96,4 +97,40 @@ test('only media opacity is suppressed while a current resize draft is active', 
   assert.match(app, /data-resize-active=\{resizeDraft\?\.board === board && resizeDraft\.base === items/);
   assert.match(app, /function endStagePointer[\s\S]*?cancelResizeFrame\(edit\);\s*setResizeDraft\(null\)/);
   assert.match(app, /function clearStageGestures[\s\S]*?setResizeDraft\(null\)/);
+});
+
+test('the closed Board storage rehearsal never paints, but the live Glisse dialog keeps its normal interaction', () => {
+  const selector = '.sb-setup-modal.lg-dialog[data-ahead]:not([open])';
+  const require = createRequire(import.meta.url);
+  const vendor = postcss.parse(readFileSync(require.resolve('glisse/styles.css'), 'utf8'));
+  let rehearsal;
+  vendor.walkRules(rule => {
+    if (rule.selector === ':is(.lg-sheet, .lg-dialog)[data-ahead]:not([open])') rehearsal = rule;
+  });
+  assert.ok(rehearsal, 'the installed vendor exposes a closed-only rehearsal');
+  const vendorDisplay = rehearsal.nodes.find(node => node.prop === 'display')?.value;
+  const vendorOpacity = rehearsal.nodes.find(node => node.prop === 'opacity')?.value;
+  const guard = declarations(selector);
+  assert.equal(vendorDisplay, 'block');
+  assert.equal(vendorOpacity, '0.01');
+  assert.equal(guard.get('opacity'), '0');
+  assert.equal(guard.get('pointer-events'), 'none');
+  assert.equal(guard.has('display'), false, 'the hidden rehearsal remains measurable');
+  const dialog = readFileSync(new URL('../src/BoardStorageDialog.tsx', import.meta.url), 'utf8');
+  assert.match(dialog, /<Modal className="sb-setup-modal" data-glisse-refraction="off" open=\{open\} onOpenChange=/);
+  assert.match(app, /<BoardStorageDialog open=\{setupGuideOpen\}/);
+  const vendorJS = readFileSync(new URL(import.meta.resolve('glisse')), 'utf8');
+  assert.match(vendorJS, /const REFRACTION = "data-glisse-refraction"/);
+  assert.match(vendorJS, /const flat = .*closest.*getAttribute\(REFRACTION\) === "off"/);
+  assert.match(vendorJS, /const behind = \(\) => bendsBackdrop && !flat\(element\).*findBackdrop\(element\)/);
+  assert.match(dialog, /onClick=\{onClose\}>Back to board/);
+  css.walkRules(rule => {
+    if (rule.selector?.includes('.sb-setup-modal') && rule.nodes.some(node =>
+      node.type === 'decl' && node.prop === 'opacity' && node.value === '0')) {
+      assert.equal(rule.selector, selector);
+    }
+  });
+  assert.match(app, /<div className="sb-skeleton absolute inset-0 grid place-items-center">\s*<Spinner/);
+  assert.equal(declarations('.sb-skeleton').has('animation'), false);
+  assert.equal(declarations('.sb-toolbar-material.lg-glass').get('--lg-blur'), '5px');
 });

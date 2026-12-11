@@ -1,7 +1,7 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import {
   extendedTileWorldRect, mayReuseViewportSnapshot, resolveArtboardDisplayEdge, tileForDisplayMedia,
-  ViewportTileIndex, type ArtboardEdgeProjection, type Point, type WorldRect,
+  ViewportTileIndex, type ArtboardEdgeProjection, type OverviewRect, type Point, type WorldRect,
 } from './viewport-engine';
 import {
   collectTileMediaBudget,
@@ -14,7 +14,7 @@ export function useVisibleTiles<T extends TileMediaBounds>(
   items: T[], camera: TileMediaCamera, cell: number, container: RefObject<HTMLDivElement>,
   selectedId: string | null, getMediaKind?: (item: T) => TileMediaKind | undefined,
   activeMediaId: string | null = null, contentBounds?: WorldRect, sceneKey?: string,
-  artboardEdge?: ArtboardEdgeProjection,
+  artboardEdge?: ArtboardEdgeProjection, showApproval = false,
 ) {
   const { gridWidth, gridHeight, pixelWidth, pixelHeight } = artboardEdge ?? {};
   const displayEdge = useMemo(() => gridWidth === undefined || gridHeight === undefined
@@ -75,13 +75,13 @@ export function useVisibleTiles<T extends TileMediaBounds>(
   const { scale, tx, ty } = camera;
   const { x, y, width, height } = contentBounds ?? {};
   const options = useMemo(() => ({
-    camera: { scale, tx, ty }, cell, viewport, selectedId, activeMediaId, sceneKey, displayEdgeKey,
+    camera: { scale, tx, ty }, cell, viewport, selectedId, activeMediaId, sceneKey, displayEdgeKey, showApproval,
     contentBounds: x === undefined || y === undefined || width === undefined || height === undefined
       ? undefined : { x, y, width, height },
-  }), [scale, tx, ty, cell, viewport, selectedId, activeMediaId, sceneKey, displayEdgeKey, x, y, width, height]);
+  }), [scale, tx, ty, cell, viewport, selectedId, activeMediaId, sceneKey, displayEdgeKey, showApproval, x, y, width, height]);
   const previousScene = useRef<{
     detail: T[];
-    overview: WorldRect[];
+    overview: OverviewRect[];
     detailIds: ReadonlySet<string>;
     mediaTileIds: ReadonlySet<string>;
     options: typeof options;

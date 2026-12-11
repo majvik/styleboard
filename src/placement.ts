@@ -151,3 +151,9 @@ export function placeTile(items: Rect[], gw: number, gh: number, width: number, 
   }
   return best as { gx: number; gy: number } | null;
 }
+
+/** Start new Styleboards at the left edge, then use the existing packed placement. */
+export function placeStyleboardTile(items: Rect[], gw: number, gh: number, width: number, height: number, gap: number) {
+  const pos = placeTile(items, gw, gh, width, height, gap);
+  return pos && !items.length ? { gx: 0, gy: pos.gy } : pos;
+}

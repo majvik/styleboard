@@ -39,8 +39,9 @@ export function BoardStorageDialog({ open, onClose }: { open: boolean; onClose: 
     : incomplete ? 'You can work in this browser now. To share saved boards across devices, the site owner needs to finish setup.'
     : 'You can keep working in this browser. Check the connection again before saving to the cloud.';
 
+  // Keep the frosted glass, but never let the modal's idle rehearsal bend the artboard sibling.
   return (
-    <Modal className="sb-setup-modal" open={open} onOpenChange={visible => { if (!visible) onClose(); }}
+    <Modal className="sb-setup-modal" data-glisse-refraction="off" open={open} onOpenChange={visible => { if (!visible) onClose(); }}
       title="Board storage" size="md" footer={<>
         {!connected && !checking && <Button className="sb-setup-footer-button" onClick={() => setAttempt(n => n + 1)}>Check again</Button>}
         <Button className="sb-setup-footer-button sb-setup-done" tint="#85c5ff" onClick={onClose}>Back to board</Button>
