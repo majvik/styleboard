@@ -1,5 +1,7 @@
 # Hosted workspace on Netlify
 
+**Closed-alpha planning reference only.** Do not apply this setup or execute its migration without separate, explicit deployment approval. See the [alpha checklist](closed-alpha.md).
+
 A deployed origin starts at **WRITE_PASSWORD / Open project / Access demo**
 before loading either board. A bad password opens that browser's local Demo
 with an error notice. Missing D1 configuration or an unprovisioned workspace

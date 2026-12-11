@@ -82,10 +82,9 @@
   display: flex; align-items: center; min-block-size: 31px; gap: 5px; margin: 4px 4px 1px; padding-inline: 7px;
   border: 1px solid #414141; border-radius: 7px; background: #242424;
 }
-.sb-project-search:focus-within { border-color: #686868; }
-.sb-project-search input, .sb-project-search input:is(:focus, :focus-visible) {
+.sb-project-search input {
   flex: 1; inline-size: 100%; min-inline-size: 0; min-block-size: 29px; padding-inline: 2px;
-  appearance: none; background: transparent; border: 0; box-shadow: none; outline: none;
+  appearance: none; background: transparent; border: 0; box-shadow: none;
 }
 .sb-project-search input::-webkit-search-cancel-button { display: none; }
 .sb-project-action-popup {

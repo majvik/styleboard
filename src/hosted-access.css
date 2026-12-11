@@ -1,9 +1,42 @@
-.sb-hosted-gate { min-height:100dvh;display:grid;place-items:center;padding:1rem;background:#060608;color:#eee; }
-.sb-hosted-gate-card { display:grid;gap:.8rem;width:min(100%,28rem);padding:clamp(1rem,5vw,2rem); }
-.sb-hosted-gate-card h1 { font-weight:650;font-size:1.5rem; }
-.sb-hosted-gate-card form { display:grid;gap:.55rem; }
-.sb-hosted-gate-actions { display:flex;flex-wrap:wrap;gap:.6rem;margin-top:.4rem; }
-.sb-hosted-gate-card [role=alert] { color:#ffafab; }
+/* The glass is Glisse. This only lays out its real, sampleable backdrop and
+   gives the surface a radius (the lens reads the same computed radius). */
+.sb-access-page {
+  display: grid; place-items: center; min-block-size: 100dvh;
+  padding: max(1rem, env(safe-area-inset-top)) max(1rem, env(safe-area-inset-right))
+    max(1rem, env(safe-area-inset-bottom)) max(1rem, env(safe-area-inset-left));
+  background-color: hsl(var(--background)); color: var(--lg-foreground);
+}
+.sb-access-stage {
+  display: grid; place-items: center; position: relative;
+  inline-size: min(100%, 30rem); min-inline-size: 0; padding-block: .65rem;
+}
+.sb-access-backdrop, .sb-access-dots {
+  position: absolute; inset: 0; pointer-events: none;
+}
+.sb-access-backdrop {
+  background-image: radial-gradient(ellipse at 50% 43%, hsl(var(--muted)) 0%, transparent 76%);
+}
+.sb-access-dots {
+  /* Same screen-space texture as the artboard, without a cursor canvas or
+     viewport-sized refraction work on this static authentication screen. */
+  background-image: radial-gradient(circle at center, currentColor 1px, transparent 1px);
+  background-size: 16px 16px; opacity: .12;
+  mask-image: radial-gradient(ellipse at center, black 50%, transparent 76%);
+}
+.sb-access-surface.lg-glass {
+  display: grid; gap: .8rem; inline-size: min(100%, 28rem); min-inline-size: 0;
+  padding: clamp(1.125rem, 5vw, 2rem); border-radius: var(--lg-dialog-radius, 26px);
+}
+.sb-access-surface h1 { font-weight: 600; font-size: clamp(1.25rem, 5vw, 1.5rem); letter-spacing: -.025em; }
+.sb-access-detail { color: var(--lg-muted); line-height: 1.5; }
+.sb-access-form { display: grid; gap: .55rem; min-inline-size: 0; }
+.sb-access-form label { color: var(--lg-foreground); }
+.sb-access-form .lg-input { inline-size: 100%; min-inline-size: 0; }
+.sb-access-actions { display: flex; flex-wrap: wrap; gap: .6rem; margin-block-start: .4rem; }
+.sb-access-error { color: color-mix(in srgb, var(--lg-destructive), var(--lg-foreground) 47%); line-height: 1.5; }
+@media (max-width: 420px) {
+  .sb-access-actions > * { flex: 1 1 auto; }
+}
 .sb-hosted-banner { position:fixed;z-index:85;left:50%;transform:translateX(-50%);bottom:5.5rem;max-width:min(34rem,calc(100vw - 2rem));padding:.65rem 1rem;border-radius:.8rem;color:#eee;background:#222327; }
 .sb-mobile-board-controls { display:none; }
 @media (max-width:1024px), (pointer:coarse) {

@@ -4,13 +4,13 @@
   background-size: 16px 16px; font-size: .88rem;
   padding: max(.5rem,env(safe-area-inset-top)) max(.5rem,env(safe-area-inset-right)) max(2rem,env(safe-area-inset-bottom)) max(.5rem,env(safe-area-inset-left));
 }
-.sb-review-page.sb-review-gate { display: grid; place-items: center; padding: 1rem; }
-.sb-review-page .sb-review-box {
-  display: grid; inline-size: min(100%, 24rem); min-inline-size: 0;
-  border-radius: 1.45rem; padding: clamp(1rem, 4vw, 1.6rem); gap: .75rem;
-}
-.sb-review-box h1 { font-weight: 560; font-size: 1.35rem; letter-spacing: -.03em; }
-.sb-review-box p, .sb-review-summary, .sb-review-empty { color: #b9b9c1; line-height: 1.5; }
+/* The entry gate reuses the Hosted Access material. The unlocked Review
+   canvas is never a marked backdrop for the password modal. */
+.sb-review-gate .sb-access-stage { inline-size: min(100%, 26rem); }
+.sb-review-box.sb-access-surface { inline-size: min(100%, 24rem); }
+.sb-review-summary, .sb-review-empty { color: #b9b9c1; line-height: 1.5; }
+.sb-review-dialog { --lg-modal-width: 25rem; }
+.sb-review-dialog[data-ahead]:not([open]) { opacity: 0; pointer-events: none; }
 .sb-review-form { display: grid; gap: .8rem; margin-block-start: .4rem; }
 .sb-review-form input { font-size: max(16px, 1em); }
 .sb-review-actions { display: flex; flex-wrap: wrap; gap: .5rem; }

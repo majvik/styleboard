@@ -137,16 +137,3 @@ test('the closed Board storage rehearsal never paints, but the live Glisse dialo
   assert.equal(declarations('.sb-skeleton').has('animation'), false);
   assert.equal(declarations('.sb-toolbar-material.lg-glass').get('--lg-blur'), '5px');
 });
-
-
-test('dialog input focus is painted once on the integrated shell; forced colors keep a focus indicator', () => {
-  const selector = ':is(.sb-site-dialog, .sb-setup-modal) .lg-input';
-  const focusShell = selector + ':is([data-focus-ring], :focus-within)';
-  const nativeInput = selector + ' input:is(:focus, :focus-visible)';
-  assert.equal(declarations(nativeInput).get('outline'), 'none');
-  assert.equal(declarations(nativeInput).get('box-shadow'), 'none');
-  assert.equal(declarations(focusShell).get('outline'), 'none');
-  assert.match(declarations(focusShell).get('box-shadow'), /inset 0 0 0 1px/);
-  assert.notEqual(declarations(selector).get('box-shadow'), declarations(focusShell).get('box-shadow'));
-  assert.equal(declarations(focusShell, 'forced-colors: active').get('outline'), '2px solid Highlight');
-});

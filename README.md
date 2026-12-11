@@ -2,6 +2,8 @@
 
 Тёмный минималистичный мудборд/стайлборд для локального запуска.
 
+**Статус: закрытая альфа.** Офлайн-сборка не означает готовность к публикации. Для пуша, деплоя и миграции нужно отдельное подтверждение. [Порядок проверки](docs/closed-alpha.md) · [Журнал проблем](docs/alpha-issues.md).
+
 **Backups:** Settings → Project backup includes both boards and local originals. Restore creates a new local project. External assets stay as references; this private ZIP is not a share link.
 
 ## Что внутри
@@ -28,15 +30,15 @@ npm run dev:local
 
 В режиме `dev:local` доступны локальные доски и ZIP без облачных секретов. Если нужен отдельный синтетический тест Netlify Functions, скопируй `.env.example` в `.env`, заполни только необходимые переменные изолированного окружения и запусти `npm run dev`: он запускает Vite и локальные Functions (9999). Не используй данные или секреты продакшена.
 
-`npm run release:check` выполняет офлайн-тесты, проверку типов и production-сборку. Это тот же набор проверок, который выполняют GitHub CI и Netlify перед успешной публикацией. [Чеклист закрытой беты](docs/closed-beta.md).
+`npm run release:check` выполняет офлайн-тесты, проверку типов и production-сборку. Это тот же набор проверок, который выполняют GitHub CI и Netlify перед успешной публикацией. [Чеклист закрытой альфы](docs/closed-alpha.md).
 
 ## Hosted Netlify mode
 
-Set up the separate hosted workspace, private media and review roles through [the Netlify deployment guide](docs/hosted-workspace.md). Loopback development remains local.
+The [future Netlify deployment guide](docs/hosted-workspace.md) documents the hosted workspace, private media and review roles. The closed alpha does not authorize setup or deployment. Loopback development remains local.
 
 ## Projects and Settings
 
-Open Projects from the folder button at top left. Projects group independent workspaces, and unfiled ones appear under Workspaces. Pin and rename either, move a workspace between folders, search by name, or restore a workspace from Archive. Removing a folder keeps its workspaces. Within every workspace, the two boards, their artboard sizes and the last view stay separate. New workspaces are stored on this device; permanent deletion removes that workspace’s local snapshots and view, not cloud data or shared cached media. The legacy Shared workspace is local by default. It connects to the original cloud boards only when the server is configured and the visitor explicitly connects. The closed-beta limit is 100 cards per board; existing oversized boards remain intact and cannot grow further. Upgrading the previous project list keeps the existing boards under their original names without copying media.
+Open Projects from the folder button at top left. Projects group independent workspaces, and unfiled ones appear under Workspaces. Pin and rename either, move a workspace between folders, search by name, or restore a workspace from Archive. Removing a folder keeps its workspaces. Within every workspace, the two boards, their artboard sizes and the last view stay separate. New workspaces are stored on this device; permanent deletion removes that workspace’s local snapshots and view, not cloud data or shared cached media. The legacy Shared workspace is local by default. It connects to the original cloud boards only when the server is configured and the visitor explicitly connects. The closed-alpha limit is 100 cards per board; existing oversized boards remain intact and cannot grow further. Upgrading the previous project list keeps the existing boards under their original names without copying media.
 
 Open the round Settings button at top right to connect or disconnect your OpenRouter account and find the owner’s Netlify environment-variable setup. Sign-in itself does not send media.
 

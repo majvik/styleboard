@@ -1,0 +1,54 @@
+/* One focus surface per field. Glisse's shell keeps its own geometry, glass
+   and theme ring. Native compound fields opt in with data-sb-field on the
+   wrapper around the direct input/textarea/select. Do not add field rings to
+   individual pages; a new standalone field already gets the fallback. */
+:root {
+  --sb-field-focus-color: var(--lg-ring, rgb(255 255 255 / .5));
+  --sb-field-focus-radius: .5rem;
+}
+
+:where(input:not([type="hidden"], [type="file"], [type="checkbox"], [type="radio"], [type="range"], [type="color"]), textarea, select, [contenteditable]:not([contenteditable="false"])):not(:where(.lg-input *, .lg-select *, [data-sb-field] *)) {
+  border-radius: var(--sb-field-focus-radius);
+}
+
+:where(input:not([type="hidden"]), textarea, select, [contenteditable]:not([contenteditable="false"])):focus-visible {
+  outline: 2px solid var(--sb-field-focus-color);
+  outline-offset: 1px;
+}
+
+/* Retain Glisse's keyboard-focus signal even where :has is unavailable. */
+.lg-input[data-focus-ring] {
+  outline: 2px solid var(--sb-field-focus-color);
+  outline-offset: -1px;
+}
+
+@supports selector(:has(> input:focus-visible)) {
+  :is(.lg-input, .lg-select, [data-sb-field]) > :is(input, textarea, select):focus {
+    outline: none;
+    outline-offset: 0;
+    box-shadow: none;
+  }
+
+  :is(.lg-input, .lg-select, [data-sb-field]):has(> :is(input, textarea, select):focus) {
+    outline: 1px solid color-mix(in srgb, var(--sb-field-focus-color) 66%, transparent);
+    outline-offset: -1px;
+  }
+
+  :is(.lg-input, .lg-select, [data-sb-field]):is([data-focus-ring], :has(> :is(input, textarea, select):focus-visible)) {
+    outline: 2px solid var(--sb-field-focus-color);
+    outline-offset: -1px;
+  }
+}
+
+@media (forced-colors: active) {
+  :where(input:not([type="hidden"]), textarea, select, [contenteditable]:not([contenteditable="false"])):focus-visible,
+  .lg-input[data-focus-ring] {
+    outline-color: Highlight;
+  }
+
+  @supports selector(:has(> input:focus-visible)) {
+    :is(.lg-input, .lg-select, [data-sb-field]):has(> :is(input, textarea, select):focus) {
+      outline-color: Highlight;
+    }
+  }
+}

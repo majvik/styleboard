@@ -264,7 +264,7 @@ export function ProjectPanel({ catalog, onCommand, onClose }: {
     </div>
     <div className="sb-project-primary">
       <button type="button" onClick={() => act({ kind: 'new-workspace', projectId: null })}><SquarePen size={15} /> New workspace</button>
-      <div className="sb-project-search" id="sb-project-search" hidden={!searchOpen}>
+      <div className="sb-project-search" data-sb-field="" id="sb-project-search" hidden={!searchOpen}>
         <Search size={14} aria-hidden="true" />
         <input ref={searchInput} type="search" aria-label="Search projects and workspaces" placeholder="Search projects and workspaces"
           value={searchText} onChange={e => setSearchText(e.target.value)} />
