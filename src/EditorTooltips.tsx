@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { Glass } from 'glisse';
 
 const tooltipId = 'sb-editor-tooltip';
 type Tip = { text: string; x: number; y: number; above: boolean; host: HTMLElement };
@@ -63,6 +64,6 @@ export function EditorTooltips() {
       window.removeEventListener('resize', close);
     };
   }, []);
-  return tip ? createPortal(<div role="tooltip" id={tooltipId} className="sb-editor-tooltip"
-    data-above={tip.above || undefined} style={{ left: tip.x, top: tip.y }}>{tip.text}</div>, tip.host) : null;
+  return tip ? createPortal(<Glass variant="regular" role="tooltip" id={tooltipId} className="sb-editor-tooltip" data-theme="dark" data-glisse-refraction="off"
+    data-above={tip.above || undefined} style={{ left: tip.x, top: tip.y }}>{tip.text}</Glass>, tip.host) : null;
 }

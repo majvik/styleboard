@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type FormEvent } from 'react';
-import { Button, Glass, Input, Modal } from 'glisse';
+import { Button, Glass, Input, Modal, SegmentedControl } from 'glisse';
 import { Check, ExternalLink, Image, LockKeyhole, RotateCcw, Undo2 } from 'lucide-react';
 import { EditorTooltips } from './EditorTooltips';
 import { compactEditorMatches, subscribeCompactEditor, subscribeTabletEditor, tabletEditorMatches } from './compact-editor';
@@ -330,13 +330,13 @@ function ScopedReview({ readKey, request }: Props) {
           resetTooltip="Reset requires editor access" onReset={requestEditor} />
       </div> : <Glass variant="clear" className="sb-toolbar-material sb-review-chrome" data-glisse-refraction="off">
         <div className="sb-review-toolbar" role="group" aria-label="Review controls">
-          {boards.map(value => <button type="button" key={value} aria-pressed={board === value} onClick={() => selectBoard(value)}>
-            {value === 'moodboard' ? 'Moodboard' : 'Styleboard'}</button>)}
-          <button type="button" data-tooltip="Reset requires editor access" aria-label="Reset" onClick={requestEditor}>
-            <RotateCcw size={16} strokeWidth={1.5} aria-hidden="true"/>
-          </button>
-          <button type="button" className="sb-review-save" disabled={!canSaveApprovals}
-            onClick={saveApprovals}>Save</button>
+          <SegmentedControl className="sb-review-board-tabs" aria-label="Boards"
+            items={boards.map(value=>({value,label:value==='moodboard'?'Moodboard':'Styleboard'}))}
+            value={board} onValueChange={value=>{if(value==='moodboard'||value==='styleboard')selectBoard(value);}} />
+          <Button type="button" data-tooltip="Reset requires editor access" aria-label="Reset"
+            icon={<RotateCcw size={16} strokeWidth={1.5} aria-hidden="true"/>} onClick={requestEditor} />
+          <Button type="button" className="sb-review-save" disabled={!canSaveApprovals}
+            tint="var(--lg-on)" onClick={saveApprovals}>Save</Button>
         </div>
       </Glass>}
     </div>
@@ -359,7 +359,7 @@ function ScopedReview({ readKey, request }: Props) {
           <ReviewMedia key={readEpoch} card={card}
             allowPrivate={review.includePrivateMedia === true} onRefresh={() => void perform('review-read')} />
           {compact ? <CompactButton {...approve} icon={icon} tint={approve['aria-pressed'] ? 'var(--lg-on)' : undefined}/>
-            : <button type="button" {...approve}>{icon}</button>}
+            : <Button {...approve} icon={icon} tint={approve['aria-pressed'] ? 'var(--lg-on)' : undefined}/>}
         </article>;
       })}
     </section>

@@ -63,7 +63,7 @@ function mount(answers = {}, key = readKey, { storageDenied = false, compact = f
     document:{...eventTarget,hidden:false},
     require:name=>({
       'react/jsx-runtime':{jsx:element,jsxs:element},react,
-      glisse:{Button:'Button',Glass:'Glass',Input:'Input',Modal:'Modal'},
+      glisse:{Button:'Button',Glass:'Glass',Input:'Input',Modal:'Modal',SegmentedControl:'SegmentedControl'},
       'lucide-react':{},'./EditorTooltips':{EditorTooltips:'Tooltips'},'./project-share':{publicShareMediaUrl},'./hosted-review.css':{},
       './CompactBoardControls':{CompactBoardControls:'CompactBoardControls',CompactButton:'CompactButton'},
       './compact-editor':{compactEditorMatches:()=>compact,tabletEditorMatches:()=>tablet,subscribeCompactEditor:()=>{},subscribeTabletEditor:()=>{}},
@@ -91,6 +91,9 @@ function mount(answers = {}, key = readKey, { storageDenied = false, compact = f
   const action = (label) => find('button',label) ?? find('Button',label) ?? find('CompactButton',label) ?? assert.fail('Control missing: '+label);
   const flush = async () => { await tick(); render(); await tick(); render(); };
   const click = async label => {
+    const tabs=find('SegmentedControl','Boards');
+    const board=tabs?.props.items.find(item=>item.label===label);
+    if(board){tabs.props.onValueChange(board.value);await flush();return;}
     const node=action(label);
     assert.ok(!node.props.disabled,label+' unexpectedly disabled');
     node.props.onClick();await flush();
@@ -238,12 +241,15 @@ test('media policy, icon Reset, touch targets and phone-width chrome remain scop
   assert.equal(ui.media({card,allowPrivate:true}).props.referrerPolicy,'no-referrer');
   assert.equal(ui.media({card:{kind:'site',url:'javascript:alert(1)'}}).type,'span');
   const menu=ui.all().find(n=>n.props?.['aria-label']==='Review controls');
-  assert.deepEqual(menu.props.children.flat(Infinity).map(x=>x.props['aria-label']||x.props.children).join('|'),'Moodboard|Styleboard|Reset|Save');
+  assert.deepEqual(menu.props.children.flat(Infinity).map(x=>x.props['aria-label']||x.props.children).join('|'),'Boards|Reset|Save');
+  assert.deepEqual(plain(ui.find('SegmentedControl','Boards').props.items.map(item=>item.label)),['Moodboard','Styleboard']);
+  assert.equal(ui.action('Reset').type,'Button');
+  assert.equal(ui.action('Save').type,'Button');
   assert.equal(ui.all().find(n=>n.props?.['aria-label']==='Save review'),undefined);
   assert.ok(ui.all().some(n=>n.type==='Glass' && n.props?.className?.includes('sb-review-chrome')));
   assert.match(css,/width: fit-content/);
   assert.match(css,/@media \(max-width: 600px\)[\s\S]*?sb-review-mobile-save\s+\.sb-review-mobile-save-button \{ inline-size: 100%/);
-  assert.match(css,/sb-review-approve:not\(\.lg-button\) \{[\s\S]*?inline-size: 2\.625rem/);
+  assert.match(css,/sb-review-approve\.lg-button \{ --lg-control-size: 42px; \}/);
   assert.doesNotMatch(source,/localStorage|sessionStorage|indexedDB|\.innerHTML|<iframe/);
 });
 

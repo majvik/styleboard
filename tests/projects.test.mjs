@@ -155,7 +155,8 @@ test('actual sidebar delete action requires exact workspace name; no cloud/cache
 test('launchers share clear glass material and real edge reservations with the existing central toolbar', () => {
   const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
   const css = readFileSync(new URL('../src/styles.css', import.meta.url), 'utf8');
-  for (const side of ['left', 'right']) assert.ok(app.includes('className="sb-toolbar-material sb-shell-corner sb-shell-corner-' + side + '" variant="clear"'));
+  for (const side of ['left', 'right']) assert.ok(app.includes('<Button className="sb-toolbar-material sb-shell-corner sb-shell-corner-' + side + '"'));
+  assert.doesNotMatch(app, /<Glass className="sb-toolbar-material sb-shell-corner/);
   assert.ok(app.includes('variant="clear" className="sb-toolbar-material sb-toolbar-position"'));
   for (const [side, name] of [['top','top'], ['start','left'], ['end','right']]) {
     assert.ok(css.includes('--sb-command-' + side + ': calc(env(safe-area-inset-' + name + ', 0px) + var(--sb-chrome-gap))'));

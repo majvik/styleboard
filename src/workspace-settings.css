@@ -57,22 +57,6 @@
 .sb-settings-action-link, .sb-settings-action-link:hover { text-decoration: none; }
 .sb-settings-action-link > svg { inline-size: .875rem; block-size: .875rem; }
 
-/* Target the native focus indicator once; leave the Glisse rim as material,
-   not a second focus effect. Pointer focus does not receive this outline. */
-.sb-settings-window :is(.lg-button, .sb-or-owner > summary, .sb-or-guide a) {
-  -webkit-tap-highlight-color: transparent;
-}
-.sb-settings-window :is(.lg-button, .sb-or-owner > summary, .sb-or-guide a):focus:not(:focus-visible) {
-  outline: none;
-}
-.sb-settings-window :is(.lg-button, .sb-or-owner > summary, .sb-or-guide a):focus-visible {
-  outline: 2px solid var(--lg-ring);
-  outline-offset: -2px;
-}
-.sb-settings-window .sb-or-guide a:focus-visible { outline-offset: 1px; }
-@media (forced-colors: active) {
-  .sb-settings-window :is(.lg-button, .sb-or-owner > summary, .sb-or-guide a):focus-visible { outline-color: Highlight; }
-}
 @media (pointer: coarse) {
   .sb-workspace-settings-actions > .lg-button,
   .sb-settings-window :is(.lg-modal-bar, .lg-modal-footer) .lg-button { --lg-control-size: 44px; }

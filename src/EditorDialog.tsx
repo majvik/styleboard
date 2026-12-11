@@ -42,7 +42,7 @@ function EditorDialog({ spec, settle }: { spec: DialogSpec; settle: (value: stri
     className="sb-site-dialog" data-glisse-refraction="off" title={spec.title} size="md"
     footer={<>
       <Button autoFocus={!spec.field} onClick={() => settle(null)}>{spec.cancel ?? 'Cancel'}</Button>
-      <Button tint={spec.danger ? '#ff453a' : '#85c5ff'} aria-disabled={invalid} disabled={invalid} onClick={accept}>{spec.accept}</Button>
+      <Button variant="filled" destructive={spec.danger || undefined} aria-disabled={invalid} disabled={invalid} onClick={accept}>{spec.accept}</Button>
     </>}>
     {spec.detail && <p className="sb-dialog-detail">{spec.detail}</p>}
     {spec.field && <form className="sb-dialog-form" onSubmit={event => { event.preventDefault(); accept(); }}>

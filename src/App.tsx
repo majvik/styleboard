@@ -39,7 +39,7 @@ import { collectStyleboardExport, hasApprovedStyleboardReferences, requestStyleb
 import { designAiRequest, designAuthDestination, designButtonMode, prepareDesignPreviews, type DesignStatus } from './styleboard-ai';
 import { makeExportZip } from './export-zip';
 import { Check, ChevronDown, ClipboardPaste, Combine, Copy, Download, Folder, Hand, ImagePlus, Link2, Minus, Move, Plus, RotateCcw, Settings2, Shuffle, Trash2, X, ZoomIn, ZoomOut } from 'lucide-react';
-import { Button, Glass, Input, Modal, Progress, SegmentedControl, Spinner, Toolbar } from 'glisse';
+import { Button, Checkbox, Glass, Input, Modal, Progress, SegmentedControl, Spinner, Toolbar } from 'glisse';
 /**
  * Website Styleboard — Local (React + TS + Tailwind)
  * - Two boards (Moodboard / Styleboard)
@@ -2570,7 +2570,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   const artboardClip = `inset(${Math.max(0, clipStart.y)}px ${Math.max(0, viewport.width - clipEnd.x)}px ${Math.max(0, viewport.height - clipEnd.y)}px ${Math.max(0, clipStart.x)}px)`;
 
   return (
-    <div className="sb-app bg-black text-neutral-200 select-none" data-theme="dark"
+    <div className="sb-app select-none" data-theme="dark"
       data-sb-tablet={tablet || undefined}
       style={chromeFrame ? { '--sb-frame-top': `${chromeFrame.y}px`,
         '--sb-frame-bottom-edge': `${chromeFrame.y + chromeFrame.height}px` } as React.CSSProperties : undefined}>
@@ -2585,18 +2585,16 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
           {compactEditor && <CompactButton className="sb-mobile-board-save" disabled={hostedBusy}
             aria-label={saveLabel} onClick={saveExplicit} tint="var(--lg-on)">Save</CompactButton>}
         </div>
-        <Glass className="sb-toolbar-material sb-shell-corner sb-shell-corner-left" variant="clear">
-          <Button ref={projectsButtonRef} icon={<Folder size={17} strokeWidth={1.5} aria-hidden="true" />}
-            aria-label="Projects" aria-controls="sb-projects-panel" aria-expanded={projectsOpen}
-            data-tooltip="Projects" onClick={() => onProjectsOpen(!projectsOpen)} />
-        </Glass>
+        <Button className="sb-toolbar-material sb-shell-corner sb-shell-corner-left" ref={projectsButtonRef}
+          icon={<Folder size={17} strokeWidth={1.5} aria-hidden="true" />}
+          aria-label="Projects" aria-controls="sb-projects-panel" aria-expanded={projectsOpen}
+          data-tooltip="Projects" onClick={() => onProjectsOpen(!projectsOpen)} />
         {projectsOpen && <ProjectPanel catalog={catalog} onCommand={command => void projectCommand(command)}
           canCommand={canProjectCommand} workspaceSharing={hosted?hostedSharing:undefined}
           onClose={() => { onProjectsOpen(false); projectsButtonRef.current?.focus(); }} />}
-        <Glass className="sb-toolbar-material sb-shell-corner sb-shell-corner-right" variant="clear">
-          <Button icon={<StyleboardIcon name="settings" />} aria-label="Settings" aria-haspopup="dialog" aria-expanded={settingsOpen}
-            data-tooltip="Settings" onClick={() => setSettingsOpen(true)} />
-        </Glass>
+        <Button className="sb-toolbar-material sb-shell-corner sb-shell-corner-right"
+          icon={<StyleboardIcon name="settings" />} aria-label="Settings" aria-haspopup="dialog" aria-expanded={settingsOpen}
+          data-tooltip="Settings" onClick={() => setSettingsOpen(true)} />
         <div className="sb-editor-top" ref={topChromeRef}>
           <Glass variant="clear" className="sb-toolbar-material sb-toolbar-position">
       <Toolbar
@@ -2885,8 +2883,8 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
         footer={<><Button disabled={hostedBusy} onClick={()=>setWorkspaceSharePrompt(null)}>Cancel</Button>
           <Button variant="filled" disabled={hostedBusy} onClick={()=>void publishHostedReview()}>Create Review link</Button></>}>
         <p className="sb-dialog-detail">Anyone with the key can review the saved Moodboard and Styleboard in this workspace and add approvals. Unsaved changes and other workspaces stay private.</p>
-        <label className="sb-share-review-option"><input type="checkbox" checked={hostedSharePrivate}
-          disabled={hostedBusy} onChange={e=>setHostedSharePrivate(e.currentTarget.checked)}/> Include private originals</label>
+        <label className="sb-share-review-option"><Checkbox checked={hostedSharePrivate}
+          disabled={hostedBusy} onCheckedChange={setHostedSharePrivate}/> Include private originals</label>
       </Modal>}
       {workspaceReviewUrl&&<Modal open title="Workspace Review link" size="md" className="sb-site-dialog" data-glisse-refraction="off"
         onOpenChange={visible=>{if(!visible)setWorkspaceReviewUrl('');}}
@@ -2907,8 +2905,8 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
               {currentSaveProblem!=='conflict' && <Button size="sm" onClick={saveBoardOnDevice}>Retry save</Button>}
             </div>
           </Glass>}
-          {readyBackup && !settingsOpen && <a className="sb-backup-ready" href={readyBackup.href} download={readyBackup.filename}
-            onClick={readyBackup.onDownload}>Download prepared ZIP</a>}
+          {readyBackup && !settingsOpen && <a className="sb-backup-ready lg-glass lg-button" data-size="sm" data-variant="glass"
+            href={readyBackup.href} download={readyBackup.filename} onClick={readyBackup.onDownload}>Download prepared ZIP</a>}
           {items.length >= BOARD_CARD_LIMIT && <Glass variant="regular" className="sb-progress-card sb-board-cap" role="status">
             {items.length} cards · limit {BOARD_CARD_LIMIT}. Delete cards before adding more.
           </Glass>}

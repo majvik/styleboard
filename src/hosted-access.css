@@ -91,18 +91,7 @@
   }
 }
 
-/* The compact layout has no surface. Preserve each Glisse control's own rim,
-   backdrop filter and press; use an outline for keyboard focus, not a tap. */
-:is(.sb-compact-glisse.lg-button, .sb-compact-glisse .lg-tab) {
-  -webkit-tap-highlight-color: transparent;
-}
-:is(.sb-compact-glisse.lg-button, .sb-compact-glisse .lg-tab, .sb-compact-glisse.lg-button.sb-tile-approve):focus:not(:focus-visible) {
-  outline: none;
-}
-:is(.sb-compact-glisse.lg-button, .sb-compact-glisse .lg-tab, .sb-compact-glisse.lg-button.sb-tile-approve):focus-visible {
-  outline: 2px solid var(--lg-foreground);
-  outline-offset: -3px;
-}
+/* The compact layout has no shared glass surface; each control retains Glisse. */
 .sb-compact-glisse.lg-segmented :is(.lg-tab, .lg-tab-copy)[data-selected] { font-weight: 600; }
 .sb-compact-glisse.lg-button:is(.sb-mobile-board-save, .sb-review-mobile-save-button)[data-tint] {
   --lg-glass: color-mix(in srgb, var(--lg-tint) 27%, transparent);
@@ -116,10 +105,6 @@
     background-color: Highlight;
     color: HighlightText;
   }
-  :is(.sb-compact-glisse.lg-button, .sb-compact-glisse .lg-tab, .sb-compact-glisse.lg-button.sb-tile-approve):focus-visible {
-    outline-color: CanvasText;
-  }
-  .sb-compact-glisse.lg-segmented .lg-tab[aria-checked="true"]:focus-visible { outline-color: HighlightText; }
 }
 @media (prefers-reduced-motion: reduce) {
   .sb-compact-glisse.lg-button { scale: none !important; translate: none !important; }

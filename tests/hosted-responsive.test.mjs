@@ -88,7 +88,7 @@ test('small screens replace shortcut hints without adding editor controls or cha
   assert.doesNotMatch(bottom,/Moodboard|Styleboard|resetView|<Glass/);
   assert.match(app,/const saveExplicit = hosted\?\(\)=>void saveHostedWorkspace\(\):saveBoardOnDevice/);
   assert.match(app,/onApprove=\{approveTile\}/);
-  assert.match(review,/data-tooltip="Reset requires editor access" aria-label="Reset" onClick=\{requestEditor\}/);
+  assert.match(review,/data-tooltip="Reset requires editor access" aria-label="Reset"[\s\S]*?onClick=\{requestEditor\}/);
   assert.match(review,/const saveApprovals = \(\) => void perform\('review-save'\)/);
   const mobileSave=review.match(/<div[^>]*sb-review-mobile-save[^>]*>[\s\S]+?<\/div>/)?.[0];
   assert.match(mobileSave,/onClick=\{saveApprovals\}/);
@@ -134,16 +134,17 @@ test('both visible compact plates are measured, including a wrapped top, without
 });
 
 test('compact Glisse leaves selection as a thumb and gives keyboard one focus outline, including forced colors', () => {
-  const control = ':is(.sb-compact-glisse.lg-button, .sb-compact-glisse .lg-tab, .sb-compact-glisse.lg-button.sb-tile-approve)';
-  const focused = control + ':focus-visible';
-  assert.equal(declarations(authorCss,null,':is(.sb-compact-glisse.lg-button, .sb-compact-glisse .lg-tab)').get('-webkit-tap-highlight-color'),'transparent');
-  assert.equal(declarations(authorCss,null,control + ':focus:not(:focus-visible)').get('outline'),'none');
-  assert.equal(declarations(authorCss,null,focused).get('outline'),'2px solid var(--lg-foreground)');
-  assert.equal(declarations(authorCss,null,focused).get('outline-offset'),'-3px');
-  assert.equal(declarations(authorCss,'(forced-colors: active)',focused).get('outline-color'),'CanvasText');
+  const chrome = postcss.parse(read('chrome-theme.css'));
+  const root = ':where(.sb-app, .sb-access-page, .sb-review-page, .sb-share-viewer, .sb-project-action-popup)\n  :is(button, a[href], summary)';
+  const focused = root + ':focus-visible,\nlabel:has(input[type="file"]:focus-visible)';
+  assert.equal(declarations(chrome,null,root).get('-webkit-tap-highlight-color'),'transparent');
+  assert.equal(declarations(chrome,null,root+':focus:not(:focus-visible)').get('outline'),'none');
+  assert.equal(declarations(chrome,null,focused).get('outline'),'2px solid var(--sb-focus-ink)');
+  assert.equal(declarations(chrome,null,'.sb-compact-glisse').get('--sb-control-focus-offset'),'-3px');
+  assert.equal(declarations(chrome,'(forced-colors: active)',':where(:root, [data-theme])').get('--sb-focus-ink'),'Highlight');
   const selected = '.sb-compact-glisse.lg-segmented .lg-tab[aria-checked="true"]';
   assert.equal(declarations(authorCss,'(forced-colors: active)',selected).get('background-color'),'Highlight');
-  assert.equal(declarations(authorCss,'(forced-colors: active)',selected + ':focus-visible').get('outline-color'),'HighlightText');
+  assert.equal(declarations(chrome,'(forced-colors: active)',selected + ':focus-visible').get('outline-color'),'HighlightText');
   assert.equal(declarations(authorCss,'(prefers-reduced-motion: reduce)','.sb-compact-glisse.lg-button').get('scale'),'none');
   authorCss.walkRules(rule=>{
     if (!rule.selector.includes('.sb-compact-glisse')) return;

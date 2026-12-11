@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { Glass } from 'glisse';
 import { Archive, ArrowRight, ChevronDown, ChevronRight, Folder, FolderOpen, FolderPlus,
   Eye, EyeOff, Link, MoreHorizontal, Pencil, Pin, RotateCcw, Search, Settings, SquarePen, Trash2, X } from 'lucide-react';
 import { SHARED_PROJECT, recentWorkspaces, type Project, type ProjectCatalog, type Workspace } from './projects';
@@ -36,7 +37,7 @@ export function ProjectPanel({ catalog, onCommand, onClose, canCommand, workspac
   canCommand?: (command: ProjectCommand) => boolean;
   workspaceSharing?: Readonly<Record<string, WorkspaceSharing | undefined>>;
 }) {
-  const panel = useRef<HTMLElement>(null);
+  const panel = useRef<HTMLDivElement>(null);
   const popup = useRef<HTMLDivElement>(null);
   const searchInput = useRef<HTMLInputElement>(null);
   const searchButton = useRef<HTMLButtonElement>(null);
@@ -250,7 +251,7 @@ export function ProjectPanel({ catalog, onCommand, onClose, canCommand, workspac
     const upwards = !beside && below < 204 && above > below;
     const left = Math.max(8, Math.min(window.innerWidth - width - 8,
       beside ? (panel.current?.getBoundingClientRect().right ?? box.right) - 18 : box.right - width));
-    return createPortal(<div id="sb-project-action-popup" ref={popup} className="sb-project-action-popup"
+    return createPortal(<Glass variant="regular" id="sb-project-action-popup" ref={popup} className="sb-project-action-popup" data-theme="dark" data-glisse-refraction="off"
       data-type={menuProject ? 'project' : 'workspace'} role="group"
       aria-label={menu.moving ? 'Move to project' : 'Actions for ' + (menuWorkspace ?? menuProject)?.name}
       style={{ left, width, maxHeight: Math.max(42, beside ? window.innerHeight - box.top - 8 : upwards ? above : below),
@@ -306,10 +307,10 @@ export function ProjectPanel({ catalog, onCommand, onClose, canCommand, workspac
         {commandItem({ kind: 'share-project', id: menuProject.id }, 'Copy project link', <Link size={15} />)}
         {commandItem({ kind: 'rename-project', id: menuProject.id }, 'Edit project', <Settings size={15} />)}
       </>}
-    </div>, document.body);
+    </Glass>, document.body);
   }
 
-  return <aside ref={panel} id="sb-projects-panel" className="sb-project-panel" aria-label="Projects and workspaces"
+  return <Glass ref={panel} variant="regular" id="sb-projects-panel" className="sb-project-panel" role="complementary" aria-label="Projects and workspaces" data-glisse-refraction="off"
     onKeyDown={e => {
       if (e.key !== 'Escape') return;
       e.stopPropagation();
@@ -372,5 +373,5 @@ export function ProjectPanel({ catalog, onCommand, onClose, canCommand, workspac
     </section>}
     {!!query && shownProjects.length === 0 && anywhere.length === 0 && archived.length === 0 && <p className="sb-project-empty" role="status">No results</p>}
     {actionMenu()}
-  </aside>;
+  </Glass>;
 }

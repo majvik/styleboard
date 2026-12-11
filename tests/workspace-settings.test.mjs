@@ -77,10 +77,11 @@ test('Local backup and recovery remain available; descriptive Settings actions r
   assert.equal(declarations('.sb-workspace-settings-actions', '(max-width: 420px)')['grid-template-columns'], 'minmax(0, 1fr)');
   assert.match(declarations('.sb-settings-window .lg-modal-card:has(> .lg-modal-bar) .lg-modal-body').padding, /var\(--sb-settings-inset\)/);
   assert.match(declarations('.sb-settings-window .lg-modal-footer').padding, /var\(--sb-settings-inset\)/);
-  const controls = '.sb-settings-window :is(.lg-button, .sb-or-owner > summary, .sb-or-guide a)';
-  assert.equal(declarations(controls + ':focus:not(:focus-visible)').outline, 'none');
-  assert.equal(declarations(controls + ':focus-visible')['outline-offset'], '-2px');
-  assert.equal(declarations(controls + ':focus-visible', '(forced-colors: active)')['outline-color'], 'Highlight');
+  const focus=readFileSync(new URL('../src/chrome-theme.css', import.meta.url),'utf8');
+  assert.doesNotMatch(css, /lg-button:focus-visible|sb-or-owner > summary[^}]*outline:/);
+  assert.match(focus, /:is\(button, a\[href\], summary\):focus:not\(:focus-visible\) \{\s*outline: none/);
+  assert.match(focus, /outline-offset: var\(--sb-control-focus-offset, -2px\)/);
+  assert.match(focus, /forced-colors: active[\s\S]+--sb-focus-ink: Highlight/);
   assert.match(local.markup, /<a[^>]+href="blob:[^"]+"[^>]+download="my-local.styleboard.zip"[^>]+lg-glass lg-button/);
   const surface = readFileSync(new URL('../src/WorkspaceSettingsContent.tsx', import.meta.url), 'utf8');
   assert.doesNotMatch(surface, /\.focus\(|onPointerDown|localStorage|sessionStorage|fetch\(/);
