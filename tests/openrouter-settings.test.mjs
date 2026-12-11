@@ -65,3 +65,19 @@ test('Settings documents exact server-side configuration, safe destinations and 
     assert.match(link, /noopener noreferrer/); assert.match(link, /referrerPolicy="no-referrer"/i);
   }
 });
+
+
+test('account navigation is a real external link with the same secondary glass material and quiet announced status', () => {
+  const {html}=fixture('unavailable');
+  const anchor=html.match(/<a[^>]+href="https:\/\/openrouter\.ai\/settings\/keys"[^>]*>/)?.[0];
+  assert.ok(anchor);
+  assert.match(anchor,/lg-glass lg-button sb-settings-action-link/);
+  assert.match(anchor,/data-variant="glass"[^>]*data-within=""/);
+  assert.match(anchor,/target="_blank"[^>]*rel="noopener noreferrer"/);
+  assert.doesNotMatch(anchor,/role="button"|autofocus|tabindex="-1"/i);
+  assert.doesNotMatch(html,/<a[^>]*>\s*<button\b/);
+  assert.match(html, /class="sb-or-status"[^>]*role="status"[^>]*aria-atomic="true">Service unavailable/);
+  const css=readFileSync(new URL('../src/openrouter-settings.css',import.meta.url),'utf8');
+  assert.doesNotMatch(css.match(/\.sb-or-status\s*\{([^}]*)\}/)?.[1],/border|outline|box-shadow/);
+  assert.match(css,/\.sb-or-owner > summary \{/);
+});

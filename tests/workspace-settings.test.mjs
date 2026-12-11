@@ -64,15 +64,80 @@ test('Local backup and recovery remain available; descriptive Settings actions r
   }
   assert.deepEqual(local.calls, []);
   const css = readFileSync(new URL('../src/workspace-settings.css', import.meta.url), 'utf8');
-  const declarations = selector => {
+  const declarations = (selector, media = null) => {
     let found;
-    parse(css).walkRules(rule => { if (rule.selector === selector && !found) found = Object.fromEntries(rule.nodes.map(d => [d.prop, d.value])); });
+    parse(css).walkRules(rule => {
+      if (rule.selector === selector && (rule.parent.type === 'atrule' ? rule.parent.params : null) === media) {
+        found = Object.fromEntries(rule.nodes.map(d => [d.prop, d.value]));
+      }
+    });
     return found;
   };
   assert.equal(declarations('.sb-workspace-settings-actions')['flex-wrap'], 'wrap');
-  assert.equal(declarations('.sb-settings-window .lg-modal-card:has(> .lg-modal-bar) .lg-modal-body')['padding-block-start'], '56px');
-  assert.equal(declarations('.sb-settings-window .sb-workspace-settings .lg-button:focus-visible')['outline-offset'], '-1px');
-  assert.match(css, /forced-colors: active[\s\S]+outline-color: Highlight/);
+  assert.equal(declarations('.sb-workspace-settings-actions', '(max-width: 420px)')['grid-template-columns'], 'minmax(0, 1fr)');
+  assert.match(declarations('.sb-settings-window .lg-modal-card:has(> .lg-modal-bar) .lg-modal-body').padding, /var\(--sb-settings-inset\)/);
+  assert.match(declarations('.sb-settings-window .lg-modal-footer').padding, /var\(--sb-settings-inset\)/);
+  const controls = '.sb-settings-window :is(.lg-button, .sb-or-owner > summary, .sb-or-guide a)';
+  assert.equal(declarations(controls + ':focus:not(:focus-visible)').outline, 'none');
+  assert.equal(declarations(controls + ':focus-visible')['outline-offset'], '-2px');
+  assert.equal(declarations(controls + ':focus-visible', '(forced-colors: active)')['outline-color'], 'Highlight');
+  assert.match(local.markup, /<a[^>]+href="blob:[^"]+"[^>]+download="my-local.styleboard.zip"[^>]+lg-glass lg-button/);
   const surface = readFileSync(new URL('../src/WorkspaceSettingsContent.tsx', import.meta.url), 'utf8');
-  assert.doesNotMatch(surface, /autoFocus|\.focus\(|onPointerDown|localStorage|sessionStorage|fetch\(/);
+  assert.doesNotMatch(surface, /\.focus\(|onPointerDown|localStorage|sessionStorage|fetch\(/);
+});
+
+
+test('actual Settings uses native Glisse header, body and footer and targets only its named heading for initial focus', () => {
+  const source=readFileSync(new URL('../src/App.tsx', import.meta.url),'utf8');
+  const ast=ts.createSourceFile('App.tsx', source, ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
+  let target;
+  function find(node) {
+    if(ts.isJsxElement(node)&&node.openingElement.tagName.getText(ast)==='Modal'
+      &&node.openingElement.attributes.getText(ast).includes('sb-settings-window'))target=node.getText(ast);
+    ts.forEachChild(node,find);
+  }
+  find(ast);
+  assert.ok(target);
+  const code=ts.transpileModule('('+target+');',{compilerOptions:{jsx:ts.JsxEmit.React,target:ts.ScriptTarget.ES2022}}).outputText;
+  const changes=[];
+  const noop=()=>{};
+  const modal=vm.runInNewContext(code,{
+    React,...nativeRequire('glisse'),WorkspaceSettingsContent,
+    focusSettingsTitle:settings.focusSettingsTitle,
+    settingsRole:'local',designStatus:{state:'unavailable'},designChecking:false,settingsBusy:false,backupBusy:false,
+    backupPicker:{current:null},readyBackup:null,
+    changeOpenRouterConnection:noop,prepareLocalBackup:noop,importLocalBackup:noop,legacyWorkspace:true,hosted:false,
+    cloudEnabled:true,cloudBusy:false,savingBoard:false,reviewLegacyCloud:noop,disconnectLegacyCloud:noop,
+    connectLegacyCloud:noop,setSetupGuideOpen:noop,setSettingsOpen:open=>changes.push(open),
+  });
+  const markup=renderToStaticMarkup(modal);
+  const labelled=markup.match(/<dialog[^>]+aria-labelledby="([^"]+)"/)?.[1];
+  assert.ok(labelled,'Modal names itself from the actual title part');
+  assert.ok(markup.includes('id="'+labelled+'"'));
+  assert.match(markup, /<h2[^>]+class="lg-sheet-title sb-settings-title"[^>]+tabindex="-1"[^>]*>Settings<\/h2>/);
+  assert.match(markup, /lg-modal-body/);
+  assert.match(markup, /lg-modal-footer[^>]*>.+>Done<\/button>/);
+  assert.doesNotMatch(markup, /<(?:a|button)[^>]*autofocus/i);
+  const calls=[];
+  settings.focusSettingsTitle(null);
+  settings.focusSettingsTitle({setAttribute:(...args)=>calls.push(args)});
+  assert.deepEqual(calls,[['autofocus','']]);
+  for(const action of ['Review current cloud board','Disconnect','Connection details'])assert.ok(markup.includes(action));
+  modal.props.onOpenChange(false);assert.deepEqual(changes,[false]);
+});
+
+test('backup/restore still invoke their original handlers; preparing cannot restore twice', () => {
+  const calls=[];
+  const backup={busy:false,onPrepare:()=>calls.push('prepare'),onRestore:()=>calls.push('restore')};
+  const section=state=>WorkspaceSettingsContent({role:'local',backup:{...backup,busy:state}});
+  function actions(node) {
+    if(!React.isValidElement(node))return [];
+    const own=node.props.onClick&&typeof node.props.children==='string'?[node.props]:[];
+    return [...own,...React.Children.toArray(node.props.children).flatMap(actions)];
+  }
+  const available=actions(section(false));
+  available.find(props=>props.children==='Prepare full project backup').onClick();
+  available.find(props=>props.children==='Restore project backup').onClick();
+  assert.deepEqual(calls,['prepare','restore']);
+  assert.equal(actions(section(true)).find(props=>props.children==='Restore project backup').disabled,true);
 });

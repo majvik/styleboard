@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 import { Button } from 'glisse';
-import { OpenRouterSettings } from './OpenRouterSettings';
+import { OpenRouterSettings, SettingsActionLink } from './OpenRouterSettings';
 import type { DesignStatus } from './styleboard-ai';
 import './workspace-settings.css';
 
@@ -38,6 +38,12 @@ const unavailableDesign: Design = {
   onConnect: noAction, onDisconnect: noAction,
 };
 
+// The Glisse Modal keeps its own showModal/focus trap. Its named, non-tabbable
+// heading is the autofocus target, not a disabled primary action's next link.
+export function focusSettingsTitle(title: HTMLHeadingElement | null) {
+  title?.setAttribute('autofocus', '');
+}
+
 export function WorkspaceSettingsContent({ role, design, backup, legacy }: Props) {
   // A review credential is not an editor session and must never surface owner controls.
   if (role === 'review') return null;
@@ -58,8 +64,8 @@ export function WorkspaceSettingsContent({ role, design, backup, legacy }: Props
           {backup.busy ? 'Preparing backup…' : 'Prepare full project backup'}
         </Button>
         {restore && <Button type="button" size="sm" disabled={backup.busy} onClick={backup.onRestore}>Restore project backup</Button>}
-        {backup.ready && <a className="sb-workspace-settings-download" href={backup.ready.href} download={backup.ready.filename}
-          onClick={backup.ready.onDownload}>Download prepared ZIP</a>}
+        {backup.ready && <SettingsActionLink href={backup.ready.href} download={backup.ready.filename}
+          onClick={backup.ready.onDownload}>Download prepared ZIP</SettingsActionLink>}
       </div>
       {restore && backup.fileInput}
     </section>

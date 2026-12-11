@@ -2,7 +2,7 @@ import { HostedAccess } from './HostedAccess';
 import { HostedReviewGate } from './HostedReviewGate';
 import { HOSTED_BOARDS,authorizedHostedSelection,buildHostedSave,checkHostedWorkspace,hostedBackupReferences,hostedRequest,hostedUpload,HostedRequestError,localAuthoringHost,makeHostedDraft,makeHostedReviewUrl,readHostedReviewRoute,scopedStorage,type HostedCatalogAction,type HostedCatalogReply,type HostedEditorState,type HostedOwnerState,type HostedReviewRecord,type HostedWorkspace,type WorkspaceStorage } from './hosted-workspace';
 import {blankEditorPanelHit,listenForOutsidePanelTap} from './outside-panel-dismiss';
-import {WorkspaceSettingsContent,workspaceSettingsRole,workspaceSettingsAllowsAi} from './WorkspaceSettingsContent';
+import {WorkspaceSettingsContent,focusSettingsTitle,workspaceSettingsRole,workspaceSettingsAllowsAi} from './WorkspaceSettingsContent';
 import { placeStyleboardTile, placeTile } from './placement';
 import { PROJECT_CATALOG_KEY, PROJECT_TOMBSTONE_PREFIX, SHARED_PROJECT, WORKSPACE_VIEW_KEY, hasOpenWorkspace, loadProjectCatalog, loadWorkspaceView, newProjectId, newWorkspaceId, projectStorageKey,
   recordProjectAction, saveProjectValue, type ProjectAction, type ProjectCatalog, type WorkspaceView } from './projects';
@@ -2849,26 +2849,34 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
         }} />}
       {editorDialog}
       {settingsOpen && <Modal open onOpenChange={visible => { if (!visible) setSettingsOpen(false); }}
-        title="Settings" size="md" className="sb-site-dialog sb-settings-window" data-glisse-refraction="off"
-        footer={<Button onClick={() => setSettingsOpen(false)}>Done</Button>}>
-        <WorkspaceSettingsContent role={settingsRole}
-          design={{status:designStatus,checking:designChecking,busy:settingsBusy,
-            onConnect:()=>void changeOpenRouterConnection(true),onDisconnect:()=>void changeOpenRouterConnection(false)}}
-          backup={{busy:backupBusy,onPrepare:()=>void prepareLocalBackup(),
-            onRestore:!hosted?()=>backupPicker.current?.click():undefined,ready:readyBackup,
-            fileInput:!hosted?<input ref={backupPicker} type="file" accept=".styleboard.zip,.zip,application/zip" hidden onChange={event=>{
-              const input=event.currentTarget,file=input.files?.[0];input.value='';
-              if(file)void importLocalBackup(file);
-            }} />:undefined}}
-          legacy={legacyWorkspace?<section className="sb-legacy-settings">
-            <h4>Legacy demo cloud</h4>
-            <p>Opt-in administrator access to one shared demo pair, not separate private cloud projects.</p>
-            {cloudEnabled ? <>
-              <Button disabled={cloudBusy || savingBoard} onClick={() => void reviewLegacyCloud()}>Review current cloud board</Button>
-              <Button disabled={cloudBusy || savingBoard} onClick={disconnectLegacyCloud}>Disconnect</Button>
-              <Button disabled={cloudBusy || savingBoard} onClick={() => { setSettingsOpen(false); setSetupGuideOpen(true); }}>Connection details</Button>
-            </> : <Button disabled={cloudBusy} onClick={() => void connectLegacyCloud()}>Connect legacy cloud</Button>}
-          </section>:undefined}/>
+        size="md" className="sb-site-dialog sb-settings-window" data-glisse-refraction="off">
+        <Modal.Header>
+          <Modal.Title ref={focusSettingsTitle} className="sb-settings-title" tabIndex={-1}>Settings</Modal.Title>
+          <Modal.Close data-side="far" />
+        </Modal.Header>
+        <Modal.Body>
+          <WorkspaceSettingsContent role={settingsRole}
+            design={{status:designStatus,checking:designChecking,busy:settingsBusy,
+              onConnect:()=>void changeOpenRouterConnection(true),onDisconnect:()=>void changeOpenRouterConnection(false)}}
+            backup={{busy:backupBusy,onPrepare:()=>void prepareLocalBackup(),
+              onRestore:!hosted?()=>backupPicker.current?.click():undefined,ready:readyBackup,
+              fileInput:!hosted?<input ref={backupPicker} type="file" accept=".styleboard.zip,.zip,application/zip" hidden onChange={event=>{
+                const input=event.currentTarget,file=input.files?.[0];input.value='';
+                if(file)void importLocalBackup(file);
+              }} />:undefined}}
+            legacy={legacyWorkspace?<section className="sb-workspace-settings-section" aria-label="Legacy demo cloud">
+              <h2>Legacy demo cloud</h2>
+              <p>Opt-in administrator access to one shared demo pair, not separate private cloud projects.</p>
+              <div className="sb-workspace-settings-actions">
+                {cloudEnabled ? <>
+                  <Button size="sm" disabled={cloudBusy || savingBoard} onClick={() => void reviewLegacyCloud()}>Review current cloud board</Button>
+                  <Button size="sm" disabled={cloudBusy || savingBoard} onClick={disconnectLegacyCloud}>Disconnect</Button>
+                  <Button size="sm" disabled={cloudBusy || savingBoard} onClick={() => { setSettingsOpen(false); setSetupGuideOpen(true); }}>Connection details</Button>
+                </> : <Button size="sm" disabled={cloudBusy} onClick={() => void connectLegacyCloud()}>Connect legacy cloud</Button>}
+              </div>
+            </section>:undefined}/>
+        </Modal.Body>
+        <Modal.Footer><Modal.Close>Done</Modal.Close></Modal.Footer>
       </Modal>}
       {workspaceSharePrompt&&<Modal open title={'Share '+workspaceSharePrompt.name} size="md"
         className="sb-site-dialog" data-glisse-refraction="off"

@@ -1,60 +1,86 @@
-/* Keep the Settings card on Glisse's native grid, focus lifecycle and scrim. */
+/* A single set of insets for the stock Glisse header, scroll area and footer. */
+.sb-settings-window {
+  --sb-settings-inset: clamp(.875rem, 4vi, 1.25rem);
+  --sb-settings-section-space: 1rem;
+  --sb-settings-row-gap: .5rem;
+}
 .sb-settings-window .lg-modal-card:has(> .lg-modal-bar) .lg-modal-body {
-  /* The stock bar is 48px; keep that reservation without a second section inset. */
-  padding-block-start: 56px;
-  scroll-padding-block-start: 56px;
+  padding: calc(48px + .625rem) var(--sb-settings-inset) var(--sb-settings-section-space);
+  scroll-padding-block-start: calc(48px + .625rem);
+}
+.sb-settings-window .lg-modal-card > .lg-modal-bar.lg-sheet-bar {
+  grid-template-columns: minmax(0, 1fr) auto;
+  padding-inline: var(--sb-settings-inset);
+  column-gap: var(--sb-settings-row-gap);
+}
+.sb-settings-window .lg-modal-bar > .sb-settings-title { grid-column: 1; }
+.sb-settings-window .lg-modal-bar > .lg-sheet-close { grid-column: 2; }
+.sb-settings-window .sb-settings-title:focus { outline: none; }
+.sb-settings-window .lg-modal-footer {
+  padding: .25rem var(--sb-settings-inset) var(--sb-settings-inset);
 }
 .sb-workspace-settings {
   display: grid;
-  gap: .85rem;
   min-inline-size: 0;
+  color: var(--lg-foreground);
   font-size: .8125rem;
   line-height: 1.45;
   overflow-wrap: anywhere;
 }
-.sb-workspace-settings > section + section {
-  border-block-start: 1px solid rgb(255 255 255 / .14);
-  padding-block-start: .85rem;
-}
 .sb-workspace-settings-section {
   display: grid;
-  gap: .4rem;
+  gap: var(--sb-settings-row-gap);
   min-inline-size: 0;
+  padding-block: var(--sb-settings-section-space);
 }
+.sb-workspace-settings-section + .sb-workspace-settings-section { border-block-start: 1px solid var(--lg-separator); }
+.sb-workspace-settings-section:first-child { padding-block-start: 0; }
+.sb-workspace-settings-section:last-child { padding-block-end: 0; }
 .sb-workspace-settings-section :is(h2, p) { margin: 0; }
-.sb-workspace-settings-section h2 { font-size: 1rem; font-weight: 600; }
-.sb-workspace-settings-section p { color: var(--lg-muted, #b8b7c1); }
+.sb-workspace-settings-section h2 { font-size: .9375rem; font-weight: 600; }
+.sb-workspace-settings-section p { color: var(--lg-muted); }
 .sb-workspace-settings-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: .45rem .55rem;
-  margin-block-start: .25rem;
+  gap: var(--sb-settings-row-gap);
 }
-.sb-workspace-settings :is(.sb-workspace-settings-actions, .sb-or-actions) > .lg-button {
+.sb-workspace-settings-actions > .lg-button {
   min-inline-size: 0;
   max-inline-size: 100%;
   height: auto;
   min-block-size: var(--lg-control-size, 32px);
   padding-block: .25rem;
   white-space: normal;
+  text-align: center;
 }
-.sb-workspace-settings-download {
-  color: var(--lg-focus, #abcfff);
-  text-decoration: underline;
-  text-underline-offset: .15em;
+.sb-settings-action-link, .sb-settings-action-link:hover { text-decoration: none; }
+.sb-settings-action-link > svg { inline-size: .875rem; block-size: .875rem; }
+
+/* Target the native focus indicator once; leave the Glisse rim as material,
+   not a second focus effect. Pointer focus does not receive this outline. */
+.sb-settings-window :is(.lg-button, .sb-or-owner > summary, .sb-or-guide a) {
+  -webkit-tap-highlight-color: transparent;
 }
-/* Native dialog may land on a real action. Keep its keyboard indicator visible
-   but inset, rounded with the Glisse button, rather than a thick detached ring. */
-.sb-settings-window .sb-workspace-settings .lg-button:focus-visible {
+.sb-settings-window :is(.lg-button, .sb-or-owner > summary, .sb-or-guide a):focus:not(:focus-visible) {
+  outline: none;
+}
+.sb-settings-window :is(.lg-button, .sb-or-owner > summary, .sb-or-guide a):focus-visible {
   outline: 2px solid var(--lg-ring);
-  outline-offset: -1px;
+  outline-offset: -2px;
 }
+.sb-settings-window .sb-or-guide a:focus-visible { outline-offset: 1px; }
 @media (forced-colors: active) {
-  .sb-settings-window .sb-workspace-settings .lg-button:focus-visible { outline-color: Highlight; }
+  .sb-settings-window :is(.lg-button, .sb-or-owner > summary, .sb-or-guide a):focus-visible { outline-color: Highlight; }
 }
-@media (max-width: 420px), (pointer: coarse) {
-  .sb-workspace-settings :is(.sb-workspace-settings-actions, .sb-or-actions) > .lg-button {
-    min-block-size: 44px;
+@media (pointer: coarse) {
+  .sb-workspace-settings-actions > .lg-button,
+  .sb-settings-window :is(.lg-modal-bar, .lg-modal-footer) .lg-button { --lg-control-size: 44px; }
+}
+@media (max-width: 420px) {
+  .sb-workspace-settings-actions {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
   }
+  .sb-workspace-settings-actions > .lg-button { min-block-size: max(36px, var(--lg-control-size, 32px)); }
 }
