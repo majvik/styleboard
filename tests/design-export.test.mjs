@@ -163,7 +163,7 @@ test('actual export button function sends only after consent and cannot retry a 
       return op === 'status' ? { state: 'ready' } : { state: 'generated', markdown: '# Synthesized direction\n' };
     },
     prepareDesignPreviews: async entries => ({ previews: entries.filter(x => x.path.startsWith('media/')), available: 1 }),
-    idFromIdbUrl: url => url.slice(6), idbGetBlob: async () => new Blob([GIF]),
+    mediaScope:undefined, idFromIdbUrl: url => url.slice(6), idbGetBlob: async () => new Blob([GIF]),
     URL: { createObjectURL(blob) { downloads.push(blob); return 'blob:fixture-' + downloads.length; }, revokeObjectURL() {} },
     window: { setTimeout() { return 1; }, clearTimeout() {}, confirm() { return consent; } },
     requestStyleboardZipDownload: href => requestStyleboardZipDownload(href, {

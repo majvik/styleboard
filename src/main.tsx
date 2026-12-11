@@ -4,6 +4,11 @@ import '@fontsource-variable/geist'
 import '@fontsource-variable/geist-mono'
 import App from './App'
 import './styles.css'
+import './scrollbars.css'
+import { installStyleboardScrollbars } from './scrollbars'
+
+const stopScrollbars = installStyleboardScrollbars(document)
+if (import.meta.hot) import.meta.hot.dispose(stopScrollbars)
 
 const root = document.getElementById('root')!
 createRoot(root).render(

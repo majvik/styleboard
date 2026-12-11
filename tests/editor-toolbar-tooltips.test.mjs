@@ -16,7 +16,8 @@ test('editor toolbar, dock and Add media actions opt into the shared pointer/foc
     assert.ok(chrome.includes('data-tooltip="' + hint + '"'), hint);
   }
   assert.match(chrome, /data-tooltip=\{exportingBoard \? 'Preparing export'[\s\S]*?Download ZIP of approved media and links/);
-  assert.match(chrome, /data-tooltip="Save board on this device"/);
+  assert.match(chrome, /data-tooltip=\{saveLabel\}/);
+  assert.match(app, /const saveLabel = hosted\?\x27Save workspace to cloud\x27:\x27Save board on this device\x27/);
   assert.ok(delegate.includes("document.addEventListener('pointerover', open, true)"));
   assert.ok(delegate.includes("document.addEventListener('focusin', open, true)"));
 });

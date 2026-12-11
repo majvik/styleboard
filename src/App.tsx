@@ -1,3 +1,6 @@
+import { HostedAccess } from './HostedAccess';
+import { HostedReviewGate } from './HostedReviewGate';
+import { HOSTED_BOARDS,buildHostedSave,hostedRequest,hostedUpload,HostedRequestError,loadHostedReviewRecord,localAuthoringHost,makeHostedDraft,makeHostedReviewUrl,readHostedReviewRoute,scopedStorage, type HostedEditorState,type HostedWorkspace,type HostedReviewRecord,type WorkspaceStorage } from './hosted-workspace';
 import { placeStyleboardTile, placeTile } from './placement';
 import { PROJECT_CATALOG_KEY, PROJECT_TOMBSTONE_PREFIX, SHARED_PROJECT, WORKSPACE_VIEW_KEY, hasOpenWorkspace, loadProjectCatalog, loadWorkspaceView, newProjectId, newWorkspaceId, projectStorageKey,
   recordProjectAction, saveProjectValue, type ProjectAction, type ProjectCatalog, type WorkspaceView } from './projects';
@@ -78,6 +81,7 @@ interface SBItem {
   natH?: number;       // пиксельная высота исходного изображения
   natR?: number;       // нат. аспект = natW / natH (кэш)
   board?: BoardKey;    // опционально для дебага и будущих миграций
+  version?: string; mediaKey?:string; // Hosted content identity; never inferred from signed URLs.
 }
 
 const GRID = 16;
@@ -94,11 +98,11 @@ const R_MAX = 16 / 9;  // 1.7777…  (не шире чем 16:9)
 const MIN_ARTBOARD_SIDE = 1_000;
 type BoardSnapshot = { items: SBItem[]; canvas: CanvasSize };
 
-function loadCanvasSize(board: BoardKey, fallback: CanvasSize, projectId: string, disk?: ReturnType<typeof makeWorkspaceWriteGuard>): CanvasSize {
+function loadCanvasSize(board: BoardKey, fallback: CanvasSize, projectId: string, disk?: ReturnType<typeof makeWorkspaceWriteGuard>, store:WorkspaceStorage=localStorage): CanvasSize {
   try {
     const key = 'sb:canvas:' + board;
     const raw = disk ? disk.read(key, value => !!JSON.parse(value) && typeof JSON.parse(value) === 'object')
-      : localStorage.getItem(projectStorageKey(projectId, key));
+      : store.getItem(projectStorageKey(projectId, key));
     const saved = JSON.parse(raw || 'null');
     if (saved && !saved.version) {
       const wasDefault = board === 'moodboard'
@@ -221,11 +225,11 @@ function detectKind(url: string): ItemKind {
 const IDB_URL_PREFIX = 'idb://';
 const isIdbUrl = (u: string) => u.startsWith(IDB_URL_PREFIX);
 const idFromIdbUrl = (u: string) => u.slice(IDB_URL_PREFIX.length);
-function loadBoard(key: BoardKey, projectId: string, disk?: ReturnType<typeof makeWorkspaceWriteGuard>): SBItem[] {
+function loadBoard(key: BoardKey, projectId: string, disk?: ReturnType<typeof makeWorkspaceWriteGuard>, store:WorkspaceStorage=localStorage): SBItem[] {
   try {
     const storageKey = 'styleboard:' + key;
     const raw = disk ? disk.read(storageKey, value => Array.isArray(JSON.parse(value)))
-      : localStorage.getItem(projectStorageKey(projectId, storageKey));
+      : store.getItem(projectStorageKey(projectId, storageKey));
     if (!raw) return [];
     const arr = JSON.parse(raw);
     return Array.isArray(arr) ? arr : [];
@@ -334,9 +338,10 @@ type SBMediaRow = { id: string; blob: Blob; mime: string; createdAt: number };
 
 // helper для полного удаления БД (используем при ?sb=clear)
 
-function idbOpen(): Promise<IDBDatabase> {
+function idbOpen(mediaScope?:string): Promise<IDBDatabase> {
+  const database=mediaScope ? IDB_NAME+":"+mediaScope : IDB_NAME;
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(IDB_NAME, IDB_VERSION);
+    const req = indexedDB.open(database, IDB_VERSION);
 
     req.onupgradeneeded = () => {
       const db = req.result;
@@ -351,7 +356,7 @@ function idbOpen(): Promise<IDBDatabase> {
     req.onerror = () => {
       const err = req.error;
       if (err && (err as any).name === 'VersionError') {
-        const req2 = indexedDB.open(IDB_NAME); // откроет текущую (старшую) версию БД
+        const req2 = indexedDB.open(database); // откроет текущую (старшую) версию БД
         req2.onsuccess = () => resolve(req2.result);
         req2.onerror = () => reject(req2.error);
         return;
@@ -361,8 +366,8 @@ function idbOpen(): Promise<IDBDatabase> {
   });
 }
 
-async function idbPutBlob(blob: Blob, id = crypto.randomUUID()): Promise<string> {
-  const db = await idbOpen();
+async function idbPutBlob(blob: Blob, id = crypto.randomUUID(), mediaScope?:string): Promise<string> {
+  const db = await idbOpen(mediaScope);
   try {
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(IDB_STORE, 'readwrite');
@@ -375,9 +380,9 @@ async function idbPutBlob(blob: Blob, id = crypto.randomUUID()): Promise<string>
   } finally { db.close(); }
 }
 
-async function idbRemoveStagedMedia(ids: readonly string[]) {
+async function idbRemoveStagedMedia(ids: readonly string[], mediaScope?:string) {
   if (!ids.length) return;
-  const db = await idbOpen();
+  const db = await idbOpen(mediaScope);
   try {
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(IDB_STORE, 'readwrite');
@@ -389,8 +394,8 @@ async function idbRemoveStagedMedia(ids: readonly string[]) {
   } finally { db.close(); }
 }
 
-async function idbGetBlob(id: string): Promise<Blob | null> {
-  const db = await idbOpen();
+async function idbGetBlob(id: string, mediaScope?:string): Promise<Blob | null> {
+  const db = await idbOpen(mediaScope);
   const blob = await new Promise<Blob | null>((resolve, reject) => {
     const tx = db.transaction(IDB_STORE, 'readonly');
     tx.onerror = () => reject(tx.error);
@@ -759,9 +764,11 @@ type WorkspaceProps = {
   catalog: ProjectCatalog; projectId: string; projectsOpen: boolean;
   onProjectsOpen: (open: boolean) => void; onProjectAction: (action: ProjectAction) => boolean;
   onBackupRestored: (catalog: ProjectCatalog) => void;
+  storage:WorkspaceStorage; mediaScope?:string; demo?:boolean; hosted?:HostedEditorState; hostedDraft?:ReturnType<typeof makeHostedDraft>;
 };
-function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectAction, onBackupRestored }: WorkspaceProps) {
-  const legacyWorkspace = projectId === SHARED_PROJECT;
+function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectAction, onBackupRestored,
+  storage:localStorage,mediaScope,demo,hosted,hostedDraft }: WorkspaceProps) {
+  const legacyWorkspace = projectId === SHARED_PROJECT && !demo && !hosted;
   const [cloudPass,setCloudPass] = useState<string|null>(null);
   const cloudPassRef = useRef<string|null>(null);
   const cloudEnabled = legacyWorkspace && cloudPass !== null;
@@ -770,6 +777,11 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   const [cloudReview,setCloudReview] = useState<(RemoteBoard & { board:BoardKey; backupOffered:boolean }) | null>(null);
   const { ask: askEditor, element: editorDialog } = useEditorDialog();
   const projectsButtonRef = useRef<HTMLButtonElement>(null);
+  const [hostedShare,setHostedShare]=useState<HostedReviewRecord|null>(()=>hosted&&!hosted.readKey?loadHostedReviewRecord(localStorage):null);
+  const [hostedSharePrivate,setHostedSharePrivate]=useState(false);
+  const [hostedBusy,setHostedBusy]=useState(false);
+  const hostedOperation=useRef(false);
+  const uploadCache=useRef(new Map<string,string>());
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [projectEditor, setProjectEditor] = useState<{ id: string; name: string } | null>(null);
   const editingProject = projectEditor && catalog.projects.find(project => project.id === projectEditor.id);
@@ -809,13 +821,13 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
       for (const key of ['styleboard:'+board, 'sb:canvas:'+board]) {
-        if ((event.key===null || event.key===projectStorageKey(projectId,key)) && workspaceDisk.stale(key))
+        if ((event.key===null || event.key===(mediaScope?'sb:hosted-v1:'+mediaScope+':':'')+projectStorageKey(projectId,key)) && workspaceDisk.stale(key))
           markLocalSave(key,'conflict');
       }
     };
     window.addEventListener('storage',onStorage);
     return () => window.removeEventListener('storage',onStorage);
-  },[board,projectId,workspaceDisk]);
+  },[board,projectId,workspaceDisk,mediaScope]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [activeMediaId, setActiveMediaId] = useState<string | null>(null);
   const onActiveMediaChange = React.useCallback((id: string, active: boolean) => {
@@ -924,13 +936,13 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
       const next = planBoardAdd(base, candidate);
       if (!next) { showToast('This card cannot fit on the canvas.', 'err'); return; }
       if (!lease.canWrite()) return;
-      staged = await idbPutBlob(blob, idbId);
+      staged = await idbPutBlob(blob, idbId, mediaScope);
       if (commitBoardAdd(lease, candidate, {base,next,w,h})) staged = null;
     } catch {
       if (lease.current()) showToast('Could not store the file on this device. Nothing was added.', 'err');
     } finally {
       lease.release();
-      if (staged) await idbRemoveStagedMedia([staged]).catch(() => undefined);
+      if (staged) await idbRemoveStagedMedia([staged], mediaScope).catch(() => undefined);
     }
   }
 
@@ -1069,7 +1081,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     if (value !== lastSavedViewRef.current && saveProjectValue(localStorage, projectId, WORKSPACE_VIEW_KEY, value)) {
       lastSavedViewRef.current = value;
     }
-  }, [board, projectId]);
+  }, [board, projectId,localStorage]);
   useEffect(() => {
     const timer = window.setTimeout(saveWorkspaceView, 300);
     return () => window.clearTimeout(timer);
@@ -1121,7 +1133,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
       : 'OpenRouter was not connected. You can still export a ZIP.', returned === 'connected' ? 'ok' : 'err');
   }, []);
   useEffect(() => {
-    if (board !== 'styleboard' && !settingsOpen) return;
+    if (demo || hosted || board !== 'styleboard' && !settingsOpen) return;
     let active = true;
     const refresh = () => {
       if (exportTaskRef.current.busy) return;
@@ -1132,7 +1144,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     refresh();
     window.addEventListener('focus', refresh);
     return () => { active = false; window.removeEventListener('focus', refresh); };
-  }, [board, settingsOpen]);
+  }, [board, settingsOpen,demo,hosted]);
   useEffect(() => {
     if (board !== 'styleboard' || !designStatus.retryAt) return;
     const timer = window.setTimeout(() => {
@@ -1460,7 +1472,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
             const size=JSON.parse(savedCanvas);
             if(!size || ![size.w,size.h].every(value=>Number.isSafeInteger(value) && value>0 && value<=MAX_ARTBOARD_SIDE)) throw Error();
           }
-          return {canvas:isCurrent ? canvasByBoardRef.current[key] : loadCanvasSize(key,fallback,workspace.id),
+          return {canvas:isCurrent ? canvasByBoardRef.current[key] : loadCanvasSize(key,fallback,workspace.id,undefined,localStorage),
             items:currentBoard ? itemsRef.current : stored};
         } catch {
           throw new ProjectBackupError('invalid', 'A saved board could not be read. No full backup was created. Open the board and prepare a recovery backup for work you can see.');
@@ -1487,7 +1499,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
       const source=buildLocalBackup(recovery);
       if (!source) { showToast('Project not available for backup.', 'err');return; }
       const result=await createProjectBackup(source,async url=>{
-        if(isIdbUrl(url)) return idbGetBlob(idFromIdbUrl(url));
+        if(isIdbUrl(url)) return idbGetBlob(idFromIdbUrl(url),mediaScope);
         if(!/^(?:data:(?:image|video)\/|blob:)/i.test(url)) return null;
         const response=await fetch(url);
         return response.ok ? response.blob() : null;
@@ -1514,7 +1526,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
       if(!confirmed || !workspaceLive.current)return;
       const transfer=()=>restoreProjectBackup(parsed,{
         storage:localStorage,
-        stageMedia:assets=>stageProjectBackupMedia(idbOpen,IDB_STORE,assets),
+        stageMedia:assets=>stageProjectBackupMedia(()=>idbOpen(mediaScope),IDB_STORE,assets),
         commitCatalog:(prior,next)=>{
           if(!workspaceLive.current || localStorage.getItem(PROJECT_CATALOG_KEY)!==prior)return false;
           localStorage.setItem(PROJECT_CATALOG_KEY,JSON.stringify(next));
@@ -1678,7 +1690,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
       }
       showToast(consent ? 'Preparing approved previews…' : 'Preparing Styleboard ZIP…', 'ok');
       const prepared = await collectStyleboardExport(target, items, {
-        getKind: effectiveMediaKind, resolveLocalBlob: url => idbGetBlob(idFromIdbUrl(url)),
+        getKind: effectiveMediaKind, resolveLocalBlob: url => idbGetBlob(idFromIdbUrl(url),mediaScope),
       });
       if (!prepared || epoch !== task.epoch) return;
       if (!prepared.entries.length) { showToast('No approved media or public links were available to archive.', 'err'); return; }
@@ -1927,7 +1939,9 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     const id = 'id' in command ? command.id : '';
     const workspace = current.workspaces.find(w => w.id === id);
     const project = current.projects.find(p => p.id === id);
+    if (hosted) { if(command.kind==='share-project'&&!hosted.readKey)setSettingsOpen(true); return; }
     if (command.kind === 'share-project') {
+      if (demo) { showToast('Demo stays on this device and cannot create cloud links.', 'err');return; }
       if (project) prepareShareDialog(project.id);
       return;
     }
@@ -2047,6 +2061,78 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
       JSON.stringify({version:2,...canvasByBoardRef.current[targetBoard]}));
     showToast(ok ? 'Saved on this device.' : 'Not saved. Download a recovery backup before closing this tab.',ok?'ok':'err');
   }
+
+  async function saveHostedWorkspace() {
+    if(!hosted||!hostedDraft||hostedOperation.current)return;
+    hostedOperation.current=true;setHostedBusy(true);
+    const target=boardRef.current,sampling=itemsRef.current;
+    try{
+      const localCanvas=canvasByBoardRef.current[target];
+      if(!saveBoard(target,sampling,projectId)||!saveWorkspaceData('sb:canvas:'+target,JSON.stringify({version:2,...localCanvas})))
+        throw new HostedRequestError('local_draft_unsaved',409);
+      const boards={} as HostedWorkspace['boards'];
+      for(const key of HOSTED_BOARDS){
+        const size=canvasByBoardRef.current[key];
+        // Do not use the editor's forgiving empty-on-corruption loader for a cloud replacement.
+        const stored=localStorage.getItem(projectStorageKey(projectId,'styleboard:'+key));
+        const items=key===target?sampling:parseSavedBackupBoard(stored) as SBItem[];
+        const bounds=containingCanvas(key,size,items);
+        if(!bounds)throw new HostedRequestError('invalid_canvas',400);
+        boards[key]={width:bounds.w,height:bounds.h,items:items.map(item=>{
+          const staged=uploadCache.current.get(item.url);
+          return staged?{...item,url:'',mediaKey:staged}:{...item};
+        })};
+      }
+      const output=await buildHostedSave(boards,id=>idbGetBlob(id,mediaScope),blob=>hostedUpload(hosted,blob));
+      for(const key of HOSTED_BOARDS)for(let i=0;i<output[key].items.length;i++){
+        const original=boards[key].items[i], saved=output[key].items[i];
+        if(original.url.startsWith('idb://')&&saved.mediaKey)uploadCache.current.set(original.url,saved.mediaKey);
+      }
+      const {workspace}=await hostedRequest<{workspace:HostedWorkspace}>(hosted.readKey?'review-edit-save':'save',
+        {baseRevision:hostedDraft.revision(),boards:output},hosted.readKey);
+      if(!workspaceLive.current)return;
+      if(!workspace||!Number.isSafeInteger(workspace.revision))throw new HostedRequestError('unavailable',503);
+      const unchanged=boardRef.current===target&&itemsRef.current===sampling;
+      const revisionSaved=hostedDraft.setRevision(workspace.revision,unchanged);
+      showToast(revisionSaved?'Saved to the cloud workspace.':'Saved to cloud. This browser could not save the new draft revision.',
+        revisionSaved?'ok':'err');
+    }catch(error){
+      const code=error instanceof HostedRequestError?error.code:'unavailable';
+      showToast(code==='stale_revision'?'Cloud changed since this draft. No cloud overwrite. Your draft is still here.'
+        :code==='unauthorized'?'Cloud session expired. Your draft is still here. Reopen the project to sign in.'
+        :'Could not save to cloud. Your draft is still on this device.', 'err');
+    }finally{hostedOperation.current=false;setHostedBusy(false);}
+  }
+
+  async function publishHostedReview() {
+    if(!hosted||hosted.readKey||hostedOperation.current||!hostedDraft||hostedShare)return;
+    setSettingsOpen(false);
+    if(!await askEditor({title:'Create a public review link?',accept:'Create link',
+      detail:'Anyone with the key can view the current saved cards in both boards and add approvals. '
+        +(hostedSharePrivate?'Private originals in this saved revision will be accessible through expiring links.':'Private originals will not be shared.')
+        +' Unsaved draft changes stay private.'}))return;
+    hostedOperation.current=true;setHostedBusy(true);
+    try{
+      const result=await hostedRequest<HostedReviewRecord>('publish-review',{revision:hostedDraft.revision(),includePrivateMedia:hostedSharePrivate});
+      setHostedShare(result);
+      try{localStorage.setItem('hosted-review-record',JSON.stringify(result));}catch{showToast('Link created, but this browser could not remember its revoke key.', 'err');}
+      setSettingsOpen(true);
+    }catch{showToast('Could not create a review link. Check the current cloud revision and try again.', 'err');}
+    finally{hostedOperation.current=false;setHostedBusy(false);}
+  }
+  async function revokeHostedReview(){
+    if(!hostedShare||hostedOperation.current)return;
+    hostedOperation.current=true;setHostedBusy(true);
+    try{
+      await hostedRequest('revoke-review',{},hostedShare.revokeKey);
+      setHostedShare(null);
+      try{localStorage.removeItem('hosted-review-record');}catch{}
+      showToast('Review link revoked.', 'ok');
+    }catch{showToast('Could not revoke this review link.', 'err');}
+    finally{hostedOperation.current=false;setHostedBusy(false);}
+  }
+  const saveLabel = hosted?'Save workspace to cloud':'Save board on this device';
+  const saveExplicit = hosted?()=>void saveHostedWorkspace():saveBoardOnDevice;
 
   const notifyTileAction = useTileHandler(showToast);
   const deleteTile = useTileHandler(async (id: string) => {
@@ -2347,6 +2433,13 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     <div className="sb-app bg-black text-neutral-200 select-none" data-theme="dark"
       style={chromeFrame ? { '--sb-frame-top': `${chromeFrame.y}px` } as React.CSSProperties : undefined}>
       <div className="sb-editor-chrome">
+        <Glass variant="clear" className="sb-toolbar-material sb-mobile-board-controls" role="toolbar" aria-label="Board controls">
+          <SegmentedControl className="sb-tabs" aria-label="Boards"
+            items={[{value:'moodboard',label:'Moodboard'},{value:'styleboard',label:'Styleboard'}]}
+            value={board} onValueChange={value=>switchBoard(value as BoardKey)} size="sm" />
+          <Button size="sm" icon={<StyleboardIcon name="reset"/>} aria-label="Reset artboard view" onClick={resetView} />
+          <Button size="sm" disabled={hostedBusy} aria-label={saveLabel} onClick={saveExplicit} tint="#30d158">Save</Button>
+        </Glass>
         <Glass className="sb-toolbar-material sb-shell-corner sb-shell-corner-left" variant="clear">
           <Button ref={projectsButtonRef} icon={<Folder size={17} strokeWidth={1.5} aria-hidden="true" />}
             aria-label="Projects" aria-controls="sb-projects-panel" aria-expanded={projectsOpen}
@@ -2438,7 +2531,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
               : designStatus.state === 'daily' ? 'Download ZIP. Design generation resets at midnight UTC.' : 'Download ZIP of approved media and links'}
             onClick={exportApprovedDesign}>{designMode === 'design' ? 'design.md' : '.zip'}</Button>,
           <Button size="sm" className="sb-reset-button" data-tooltip="Reset the artboard view" onClick={resetView}>Reset view</Button>,
-          <Button className="sb-glisse-save" aria-label="Save board on this device" data-tooltip="Save board on this device" onClick={saveBoardOnDevice} tint="#30d158">Save</Button>,
+          <Button className="sb-glisse-save" disabled={hostedBusy} aria-label={saveLabel} data-tooltip={saveLabel} onClick={saveExplicit} tint="#30d158">Save</Button>,
         ]}
       />
 
@@ -2486,6 +2579,8 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
               return <Tile
                 key={it.id}
                 item={it}
+                mediaScope={mediaScope}
+                tileStorage={localStorage}
                 displayWidth={width}
                 displayHeight={height}
                 spaceHeld={spaceHeld}
@@ -2598,20 +2693,32 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
       {settingsOpen && <Modal open onOpenChange={visible => { if (!visible) setSettingsOpen(false); }}
         title="Settings" size="md" className="sb-site-dialog sb-settings-window" data-glisse-refraction="off"
         footer={<Button onClick={() => setSettingsOpen(false)}>Done</Button>}>
-        <OpenRouterSettings status={designStatus} busy={settingsBusy}
-          onConnect={() => void changeOpenRouterConnection(true)} onDisconnect={() => void changeOpenRouterConnection(false)} />
+        {!demo&&!hosted&&<OpenRouterSettings status={designStatus} busy={settingsBusy}
+          onConnect={() => void changeOpenRouterConnection(true)} onDisconnect={() => void changeOpenRouterConnection(false)} />}
         <section className="sb-settings-storage" aria-label="Board storage">
           <h3>Board storage</h3>
-          <p>Saved on this device. No automatic cloud sync. A full project backup includes both boards, archived workspaces and available local originals. External URLs remain references; treat the ZIP as private.</p>
+          <p>{hosted?'Edits stay in the local draft until you click Save. The cloud workspace is assigned by the server.':
+            'Saved on this device. A full project backup includes both boards, archived workspaces and available local originals. External URLs remain references; treat the ZIP as private.'}</p>
           <div className="sb-backup-settings-actions">
             <Button disabled={backupBusy} onClick={() => void prepareLocalBackup()}>Prepare full project backup</Button>
-            <Button disabled={backupBusy} onClick={() => backupPicker.current?.click()}>Restore project backup</Button>
+            {!hosted&&<Button disabled={backupBusy} onClick={() => backupPicker.current?.click()}>Restore project backup</Button>}
             {readyBackup && <a className="sb-backup-ready" href={readyBackup.href} download={readyBackup.filename} onClick={readyBackup.onDownload}>Download prepared ZIP</a>}
           </div>
           <input ref={backupPicker} type="file" accept=".styleboard.zip,.zip,application/zip" hidden onChange={event=>{
             const input=event.currentTarget,file=input.files?.[0];input.value='';
             if(file)void importLocalBackup(file);
           }} />
+          {hosted&&!hosted.readKey&&<section className="sb-legacy-settings" aria-label="Review link">
+            <h4>Review link</h4>
+            {hostedShare ? <>
+              <Button disabled={hostedBusy} onClick={()=>{void navigator.clipboard.writeText(makeHostedReviewUrl(location.href,hostedShare.readKey))
+                .then(()=>showToast('Review link copied.', 'ok'),()=>showToast('Could not copy the review link.', 'err'));}}>Copy review link</Button>
+              <Button disabled={hostedBusy} onClick={()=>void revokeHostedReview()}>Revoke review link</Button>
+            </> : <>
+              <label><input type="checkbox" checked={hostedSharePrivate} onChange={event=>setHostedSharePrivate(event.currentTarget.checked)} /> Include private originals in this review</label>
+              <Button disabled={hostedBusy} onClick={()=>void publishHostedReview()}>Create review link</Button>
+            </>}
+          </section>}
           {legacyWorkspace && <section className="sb-legacy-settings">
             <h4>Legacy demo cloud</h4>
             <p>Opt-in administrator access to one shared demo pair, not separate private cloud projects.</p>
@@ -2659,11 +2766,11 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
 
 
 const Tile = React.memo(function Tile({
-  item, displayWidth, displayHeight, onDelete, onApprove, onMediaView, spaceHeld, ctrlHeld, isMoodboard,
+  item, mediaScope, tileStorage, displayWidth, displayHeight, onDelete, onApprove, onMediaView, spaceHeld, ctrlHeld, isMoodboard,
   selected, swapTarget, compactHud, canResize, compactHudAnchor, compactHudHostRef, notify,
   mediaAllowed, mediaActive, onActiveMediaChange, onSelect, onStartResize, onStartSwap
 }: {
-  item: SBItem;
+  item: SBItem; mediaScope?:string; tileStorage:WorkspaceStorage;
   displayWidth: number;
   displayHeight: number;
   onDelete: (id:string)=>void;
@@ -2732,7 +2839,7 @@ const Tile = React.memo(function Tile({
       return;
     }
     const result = await copyTileMedia({
-      kind, url, resolveLocalBlob: isIdbUrl(url) ? () => idbGetBlob(idFromIdbUrl(url)) : undefined,
+      kind, url, resolveLocalBlob: isIdbUrl(url) ? () => idbGetBlob(idFromIdbUrl(url),mediaScope) : undefined,
     });
     if (result === 'media') notify('Media copied', 'ok');
     else if (result === 'url') notify('Link copied', 'ok');
@@ -2755,7 +2862,7 @@ const Tile = React.memo(function Tile({
     if (!mediaAllowed || !localMedia) return;
     let canceled = false;
     let created: string | null = null;
-    void idbGetBlob(idFromIdbUrl(item.url)).then(blob => {
+    void idbGetBlob(idFromIdbUrl(item.url),mediaScope).then(blob => {
       if (canceled) return;
       created = blob ? URL.createObjectURL(blob) : null;
       setIdbSource({ url: item.url, src: created });
@@ -2789,7 +2896,7 @@ const Tile = React.memo(function Tile({
     onScroll = () => {
       try {
         const pos = { x: win!.pageXOffset || 0, y: win!.pageYOffset || 0 };
-        localStorage.setItem(scrollKey, JSON.stringify(pos));
+        tileStorage.setItem(scrollKey, JSON.stringify(pos));
       } catch {
         /* игнор */
       }
@@ -2798,7 +2905,7 @@ const Tile = React.memo(function Tile({
     try {
       win.addEventListener("scroll", onScroll, { passive: true });
       // восстановление скролла
-      const raw = localStorage.getItem(scrollKey);
+      const raw = tileStorage.getItem(scrollKey);
       if (raw) {
         const { x = 0, y = 0 } = JSON.parse(raw);
         win.scrollTo(x, y);
@@ -3068,21 +3175,30 @@ function Skeleton() {
   );
 }
 
-function AuthoringApp() {
+function AuthoringApp({demo,notice,hosted}:{demo?:boolean;notice?:string;hosted?:HostedEditorState}={}) {
+  const [hostedDraft]=useState(()=>hosted?makeHostedDraft(window.localStorage,hosted):undefined);
+  const [localStorage]=useState<WorkspaceStorage>(()=>hostedDraft?.storage??(demo?scopedStorage(window.localStorage,'demo'):window.localStorage));
+  const mediaScope=hostedDraft?.scope??(demo?'demo':undefined);
   const [catalog, setCatalog] = useState(() => loadProjectCatalog(localStorage));
   const [projectsOpen, setProjectsOpen] = useState(false);
+  const [showNotice,setShowNotice]=useState(Boolean(notice));
   useEffect(() => {
+    if(hosted)return;
     const refresh = (event: StorageEvent) => {
-      if (event.key !== PROJECT_CATALOG_KEY && event.key !== null && !event.key.startsWith(PROJECT_TOMBSTONE_PREFIX)) return;
+      const prefix=demo?'sb:hosted-v1:demo:':'';
+      if(event.key!==null&&!event.key.startsWith(prefix))return;
+      const eventKey=event.key?.slice(prefix.length);
+      if (eventKey !== PROJECT_CATALOG_KEY && eventKey !== undefined && !eventKey.startsWith(PROJECT_TOMBSTONE_PREFIX)) return;
       const latest = loadProjectCatalog(localStorage);
       setCatalog(current => ({ ...latest, active: hasOpenWorkspace(latest, current.active)
         ? current.active : latest.active }));
     };
     window.addEventListener('storage', refresh);
     return () => window.removeEventListener('storage', refresh);
-  }, []);
+  }, [demo,hosted,localStorage]);
 
   const onProjectAction = (action: ProjectAction) => {
+    if(hosted)return action.kind==='edit';
     try {
       const { catalog: latest } = recordProjectAction(localStorage, action);
       setCatalog(current => {
@@ -3096,7 +3212,9 @@ function AuthoringApp() {
     } catch { return false; }
   };
   return <>
-    <AppInner key={catalog.active} projectId={catalog.active} catalog={catalog}
+    {showNotice&&<div className="sb-hosted-banner" role="alert">{notice} <Button size="sm" onClick={()=>setShowNotice(false)}>Dismiss</Button></div>}
+    <AppInner key={catalog.active} projectId={catalog.active} catalog={catalog} storage={localStorage}
+      mediaScope={mediaScope} demo={demo} hosted={hosted} hostedDraft={hostedDraft}
       projectsOpen={projectsOpen} onProjectsOpen={setProjectsOpen} onProjectAction={onProjectAction}
       onBackupRestored={latest=>setCatalog(current=>({...latest,active:hasOpenWorkspace(latest,current.active)?current.active:latest.active}))} />
     <EditorTooltips key={catalog.active} />
@@ -3104,13 +3222,25 @@ function AuthoringApp() {
 }
 
 export default function App() {
-  const [shareKey, setShareKey] = useState(() => readProjectShareRoute(location.hash));
-  useEffect(() => {
-    const handleHash = () => setShareKey(readProjectShareRoute(location.hash));
-    window.addEventListener('hashchange', handleHash);
-    return () => window.removeEventListener('hashchange', handleHash);
-  }, []);
-  // The fragment stays reloadable; it is not part of HTTP URLs or referrers.
-  // Never mount editing, storage hydration or cloud requests on a share route.
-  return shareKey !== undefined ? <ProjectShareViewer readKey={shareKey} /> : <AuthoringApp />;
+  const [hash,setHash]=useState(()=>location.hash);
+  const [linkedEditor,setLinkedEditor]=useState<{key:string;state:HostedEditorState}|null>(null);
+  useEffect(()=>{
+    const change=()=>{setHash(location.hash);setLinkedEditor(null);};
+    window.addEventListener('hashchange',change);
+    return()=>window.removeEventListener('hashchange',change);
+  },[]);
+  const shareKey = readProjectShareRoute(hash);
+  const reviewKey=readHostedReviewRoute(hash);
+  if(reviewKey!==undefined){
+    if(!reviewKey)return <main className="sb-hosted-gate" data-theme="dark"><p role="alert">This review link is unavailable.</p></main>;
+    if(linkedEditor?.key===reviewKey)return <AuthoringApp key={'linked-editor:'+linkedEditor.state.workspace.workspaceId} hosted={linkedEditor.state}/>;
+    return <HostedReviewGate<HostedWorkspace> key={reviewKey} readKey={reviewKey} request={hostedRequest}
+      onEditor={(result,pending,board)=>setLinkedEditor({key:reviewKey,state:{workspace:result.workspace,readKey:reviewKey,pending,board}})}/>;
+  }
+  // Old fragment links keep the read-only viewer. They can never issue a Review
+  // credential or implicitly mount/learn about another editor's workspace.
+  if(shareKey!==undefined)return <ProjectShareViewer readKey={shareKey} />;
+  if(localAuthoringHost(location.hostname))return <AuthoringApp />;
+  return <HostedAccess demo={notice=><AuthoringApp key="hosted-demo" demo notice={notice}/>}
+    editor={workspace=><AuthoringApp key={'hosted-owner:'+workspace.workspaceId} hosted={{workspace}}/>} />;
 }

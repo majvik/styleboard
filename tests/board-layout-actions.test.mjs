@@ -297,7 +297,7 @@ test('stale layout is cancelled even after switching away and back; a timer fail
 
 test('editor wires one resolved visual tile extent to the body and HUD without moving the stored origin', () => {
   assert.match(source, /board === 'moodboard'\s*\? \{ gridWidth: W, gridHeight: H, pixelWidth: canvasW, pixelHeight: canvasH \}/);
-  assert.match(source, /const \{ width, height \} = getTileDisplayExtent\(it\);[\s\S]*?item=\{it\}\s*displayWidth=\{width\}\s*displayHeight=\{height\}/);
+  assert.match(source, /const \{ width, height \} = getTileDisplayExtent\(it\);[\s\S]*?item=\{it\}\s*mediaScope=\{mediaScope\}\s*tileStorage=\{localStorage\}\s*displayWidth=\{width\}\s*displayHeight=\{height\}/);
   assert.match(source, /tileHudFits\(width \* scale, height \* scale,/);
   assert.match(source, /const left = item\.gx \* GRID;\s*const top = item\.gy \* GRID;\s*const width = displayWidth;\s*const height = displayHeight;/);
 });
