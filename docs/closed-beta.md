@@ -1,4 +1,6 @@
-# Closed beta release checklist
+# Historical beta release checklist
+
+**Not the current release status. Styleboard is in [closed alpha](closed-alpha.md).** Keep this checklist as reference for a future, separately authorized release; do not perform its deployment steps now.
 
 This is a release gate, not evidence that a deployment, real browser, or cloud
 end-to-end check has already happened. Use synthetic boards on a separate

@@ -285,7 +285,7 @@ function ScopedReview<T>({ readKey, request, onEditor }: Props<T>) {
     </label>
     {error && <p className="sb-review-error" role="alert">{error}</p>}
     <div className="sb-review-actions">
-      <Button type="submit" disabled={busy || !password} tint="#85c5ff">Open project</Button>
+      <Button type="submit" variant="filled" disabled={busy || !password}>Open project</Button>
       <Button type="button" disabled={busy} onClick={review ? dismiss : () => void perform('review-read')}>
         {review ? 'Back to Review' : 'Review'}
       </Button>
@@ -293,17 +293,20 @@ function ScopedReview<T>({ readKey, request, onEditor }: Props<T>) {
   </form>;
 
   if (gate !== 'ready' || !review) {
-    return <main className="sb-review-page sb-review-gate" data-theme="dark">
-      <Glass variant="regular" className="sb-site-dialog sb-review-box" data-glisse-refraction="off">
-        <LockKeyhole size={21} strokeWidth={1.6} aria-hidden="true"/>
-        <h1>{gate === 'closed' ? 'Review link unavailable' : 'Shared workspace'}</h1>
-        {gate === 'checking' ? <p role="status">Checking link…</p>
-          : gate === 'closed' ? <p>This link is invalid, expired or revoked.</p>
-          : gate === 'retry' ? <><p role="alert">Could not verify this link.</p><Button onClick={() => {
-            setGate('checking'); setAttempt(previous => previous + 1);
-          }}>Try again</Button></>
-          : <><p>Use the password to edit, or choose Review to approve shared references.</p>{form}</>}
-      </Glass>
+    return <main className="sb-access-page sb-review-gate" data-theme="dark">
+      <div className="sb-access-stage">
+        <div className="sb-access-backdrop" data-glisse-backdrop="" aria-hidden="true"><div className="sb-access-dots" /></div>
+        <Glass role="region" aria-labelledby="hosted-review-title" variant="regular" className="sb-access-surface sb-review-box">
+          <LockKeyhole size={21} strokeWidth={1.6} aria-hidden="true"/>
+          <h1 id="hosted-review-title">{gate === 'closed' ? 'Review link unavailable' : 'Shared workspace'}</h1>
+          {gate === 'checking' ? <p className="sb-access-detail" role="status">Checking link…</p>
+            : gate === 'closed' ? <p className="sb-access-detail">This link is invalid, expired or revoked.</p>
+            : gate === 'retry' ? <><p className="sb-access-error" role="alert">Could not verify this link.</p><Button variant="filled" onClick={() => {
+              setGate('checking'); setAttempt(previous => previous + 1);
+            }}>Try again</Button></>
+            : <><p className="sb-access-detail">Use the password to edit, or choose Review to approve shared references.</p>{form}</>}
+        </Glass>
+      </div>
     </main>;
   }
 
@@ -347,8 +350,10 @@ function ScopedReview<T>({ readKey, request, onEditor }: Props<T>) {
         </article>;
       })}
     </section>
+    {/* Mount this form only when open. No idle rehearse pass, and no marked
+        backdrop in the active review canvas for the modal to filter. */}
     {prompt && <Modal open onOpenChange={open => { if (!open) dismiss(); }}
-      title="Editor access required" size="md" className="sb-site-dialog sb-review-dialog" data-glisse-refraction="off">
+      title="Editor access required" size="md" className="sb-review-dialog">
       <p className="sb-dialog-detail">This tool is for editors. Your unsaved approvals will be kept.</p>
       {form}
     </Modal>}

@@ -114,7 +114,8 @@ test('rename, pin, move, archive/restoration and folder removal preserve IDs, pa
 
 test('actual sidebar delete action requires exact workspace name; no cloud/cache removal and no resurrection by a stale tab', async () => {
   const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
-  assert.match(app, /<AppInner key=\{catalog.active\}/);
+  assert.match(app, /<AppInner key=\{'workspace:'\+catalog\.active\}/);
+  assert.match(app, /<EditorTooltips key=\{'workspace-tooltips:'\+catalog\.active\}/);
   assert.match(app, /saveBoard\(boardRef.current, itemsRef.current, projectId\)/);
   assert.match(app, /aria-controls="sb-projects-panel" aria-expanded=\{projectsOpen\}/);
   assert.match(app, /const \[cloudPass,setCloudPass\] = useState<string\|null>\(null\)/);

@@ -40,20 +40,26 @@ export function HostedAccess({demo,editor}:Props) {
   }
   if(state.mode==='demo')return demo(state.error);
   if(state.mode==='editor'&&state.workspace)return editor(state.workspace);
-  return <main className="sb-hosted-gate" data-theme="dark">
-    <Glass role="region" aria-label="Project access" variant="regular" className="sb-hosted-gate-card" data-glisse-refraction="off">
-      <h1>Website Styleboard</h1><p>Open the cloud project or try the local Demo.</p>
-      {state.error&&<p role="alert">{state.error}</p>}
-      {state.mode==='checking'&&<p role="status">Checking project access…</p>}
-      <form onSubmit={open}>
-        <label htmlFor="hosted-password">WRITE_PASSWORD</label>
-        <Input id="hosted-password" type="password" autoComplete="current-password" value={password} onValueChange={setPassword}
-          aria-label="WRITE_PASSWORD" disabled={state.mode!=='gate'} maxLength={1024} />
-        <div className="sb-hosted-gate-actions">
-          <Button type="submit" disabled={!password||state.mode!=='gate'}>{state.mode==='opening'?'Opening…':'Open project'}</Button>
-          <Button type="button" disabled={state.mode==='opening'||state.mode==='checking'} onClick={()=>{setPassword('');setState({mode:'demo'});}}>Access demo</Button>
-        </div>
-      </form>
-    </Glass>
+  return <main className="sb-hosted-gate sb-access-page" data-theme="dark">
+    <div className="sb-access-stage">
+      <div className="sb-access-backdrop" data-glisse-backdrop="" aria-hidden="true"><div className="sb-access-dots" /></div>
+      <Glass role="region" aria-labelledby="hosted-access-title" variant="regular" className="sb-hosted-gate-card sb-access-surface">
+        <h1 id="hosted-access-title">Website Styleboard</h1>
+        <p className="sb-access-detail">Open the cloud project or try the local Demo.</p>
+        {state.error&&<p className="sb-access-error" role="alert">{state.error}</p>}
+        {state.mode==='checking'&&<p className="sb-access-detail" role="status">Checking project access…</p>}
+        <form className="sb-access-form" onSubmit={open} aria-busy={state.mode==='opening'}>
+          <label htmlFor="hosted-password">WRITE_PASSWORD</label>
+          <Input id="hosted-password" type="password" autoComplete="current-password" value={password} onValueChange={setPassword}
+            disabled={state.mode!=='gate'} maxLength={1024} />
+          <div className="sb-access-actions">
+            <Button type="submit" variant="filled" loading={state.mode==='opening'} disabled={!password||state.mode!=='gate'}>
+              {state.mode==='opening'?'Opening…':'Open project'}
+            </Button>
+            <Button type="button" disabled={state.mode==='opening'||state.mode==='checking'} onClick={()=>{setPassword('');setState({mode:'demo'});}}>Access demo</Button>
+          </div>
+        </form>
+      </Glass>
+    </div>
   </main>;
 }

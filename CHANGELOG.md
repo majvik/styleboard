@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased · closed alpha
+
+- Local verification and synthetic tests only. A passing build does not authorize release, push, deployment or live data migration.
+- Known reports and checks are tracked in the [alpha issue log](docs/alpha-issues.md). See the [alpha checklist](docs/closed-alpha.md).
+
 ## 1.0.0
 
 - Two boards with a dark English interface, a floating canvas toolbar, and a bottom tool dock.

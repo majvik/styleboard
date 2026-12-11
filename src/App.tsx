@@ -2516,7 +2516,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
           board === 'styleboard'
             ? [{ label: heavyBusy ? 'Collecting…' : 'Collect', icon: <StyleboardIcon name="combine" />, disabled: heavyBusy || heavyCooldown, onSelect: () => runHeavy('collect', collectFill) }]
             : [{ label: heavyBusy ? 'Shuffling…' : 'Shuffle', icon: <span className="sb-shuffle-button-label"><StyleboardIcon name="shuffle" />{heavyBusy ? 'Shuffling…' : 'Shuffle'}</span>, disabled: heavyBusy || heavyCooldown, onSelect: shuffleFill }],
-          board === 'moodboard' && <Glass className="sb-intensity-control" role="group" aria-label="Shuffle intensity">
+          board === 'moodboard' && <Glass className="sb-intensity-control" data-sb-field="" role="group" aria-label="Shuffle intensity">
             <button type="button" aria-label="Decrease shuffle intensity by 10" data-tooltip="Decrease shuffle intensity by 10" disabled={moodShuffleIntensity === 0} onClick={() => { setIntensityDraft(null); setMoodShuffleIntensity(value => Math.max(0, value - 10)); }}><StyleboardIcon name="minus" /></button>
             <input type="text" inputMode="numeric" aria-label="Shuffle intensity value" data-tooltip="Set shuffle intensity from 0 to 100" value={intensityDraft ?? String(moodShuffleIntensity)} onChange={event => setIntensityDraft(event.currentTarget.value)} onBlur={event => { if (intensityDraft !== null) commitIntensityDraft(event.currentTarget.value); }} onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); event.currentTarget.blur(); } }} />
             <button type="button" aria-label="Increase shuffle intensity by 10" data-tooltip="Increase shuffle intensity by 10" disabled={moodShuffleIntensity === 100} onClick={() => { setIntensityDraft(null); setMoodShuffleIntensity(value => Math.min(100, value + 10)); }}><StyleboardIcon name="plus" /></button>
@@ -3213,11 +3213,13 @@ function AuthoringApp({demo,notice,hosted}:{demo?:boolean;notice?:string;hosted?
   };
   return <>
     {showNotice&&<div className="sb-hosted-banner" role="alert">{notice} <Button size="sm" onClick={()=>setShowNotice(false)}>Dismiss</Button></div>}
-    <AppInner key={catalog.active} projectId={catalog.active} catalog={catalog} storage={localStorage}
+    {/* Prefix both sibling keys: workspace changes still reset each child,
+        but a tooltip can never replace its editor in React's keyed child map. */}
+    <AppInner key={'workspace:'+catalog.active} projectId={catalog.active} catalog={catalog} storage={localStorage}
       mediaScope={mediaScope} demo={demo} hosted={hosted} hostedDraft={hostedDraft}
       projectsOpen={projectsOpen} onProjectsOpen={setProjectsOpen} onProjectAction={onProjectAction}
       onBackupRestored={latest=>setCatalog(current=>({...latest,active:hasOpenWorkspace(latest,current.active)?current.active:latest.active}))} />
-    <EditorTooltips key={catalog.active} />
+    <EditorTooltips key={'workspace-tooltips:'+catalog.active} />
   </>;
 }
 

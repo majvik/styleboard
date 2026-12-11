@@ -38,7 +38,7 @@ body {
 }
 button, input { font: inherit; }
 button { transition: color .15s ease, background-color .15s ease, border-color .15s ease, box-shadow .15s ease; }
-button:focus-visible, input:focus-visible, label:has(input[type="file"]:focus-visible) {
+button:focus-visible, label:has(input[type="file"]:focus-visible) {
   outline: 2px solid hsl(var(--ring));
   outline-offset: 2px;
 }
@@ -209,9 +209,6 @@ button:focus-visible, input:focus-visible, label:has(input[type="file"]:focus-vi
   outline: 1px solid rgb(255 255 255 / .15);
   --lg-field-glass: rgb(0 0 0 / .24);
 }
-.sb-canvas-size .lg-input[data-focus-ring] { outline: 1px solid rgb(255 255 255 / .15); outline-offset: 0; }
-.sb-canvas-size .lg-input input:focus-visible,
-.sb-intensity-control input:focus-visible { outline: none; }
 .sb-canvas-size .lg-input input { min-width: 0; font-variant-numeric: tabular-nums; }
 .sb-canvas-size .lg-input-trailing { font-size: .7rem; }
 .sb-menu-add-label svg,
@@ -821,18 +818,10 @@ button:focus-visible, input:focus-visible, label:has(input[type="file"]:focus-vi
 .sb-site-dialog[data-ahead]:not([open]) { opacity: 0; pointer-events: none; }
 .sb-dialog-detail { color: #d3d2db; font-size: .86rem; line-height: 1.5; margin: .25rem 0 .75rem; }
 .sb-dialog-form label { display: grid; gap: .45rem; color: #e5e4eb; }
-/* Glisse already wraps the native field. Paint the focus state once, on that shell,
-   rather than inheriting the global rectangular native input focus outline too. */
 :is(.sb-site-dialog, .sb-setup-modal) .lg-input {
   inline-size: 100%; max-inline-size: 100%; min-inline-size: 0;
   --lg-field-glass: rgb(255 255 255 / .055);
-  border: none; outline: none; box-shadow: inset 0 0 0 1px rgb(255 255 255 / .15);
-}
-:is(.sb-site-dialog, .sb-setup-modal) .lg-input:is([data-focus-ring], :focus-within) {
-  outline: none; box-shadow: inset 0 0 0 1px rgb(255 255 255 / .36);
-}
-:is(.sb-site-dialog, .sb-setup-modal) .lg-input input:is(:focus, :focus-visible) {
-  outline: none; outline-offset: 0; box-shadow: none;
+  border: none; box-shadow: inset 0 0 0 1px rgb(255 255 255 / .15);
 }
 .sb-share-status, .sb-share-error { margin-block-start: .65rem; font-size: .82rem; }
 .sb-share-status { color: #c8d6dc; }
@@ -845,10 +834,6 @@ button:focus-visible, input:focus-visible, label:has(input[type="file"]:focus-vi
 .sb-project-editor-actions {
   display: flex; flex-wrap: wrap; gap: .5rem; margin-block-start: 1.2rem;
   padding-block-start: .8rem; border-block-start: 1px solid rgb(255 255 255 / .12);
-}
-@media (forced-colors: active) {
-  :is(.sb-site-dialog, .sb-setup-modal) .lg-input { outline: 1px solid CanvasText; }
-  :is(.sb-site-dialog, .sb-setup-modal) .lg-input:is([data-focus-ring], :focus-within) { outline: 2px solid Highlight; }
 }
 .sb-settings-storage { margin-block-start: 1rem; padding-block-start: .8rem; border-block-start: 1px solid rgb(255 255 255 / .14); }
 .sb-settings-storage h3 { font-weight: 550; }

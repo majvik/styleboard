@@ -29,7 +29,7 @@
 .sb-share-workspaces { display: grid; align-content: end; gap: .22rem; max-inline-size: 100%; }
 .sb-share-bar { align-items: center; margin-block: 14px; }
 .sb-share-viewer :is(button, select, a) { border-radius: 7px; color: inherit; }
-.sb-share-viewer :is(button, select):focus-visible, .sb-share-placeholder a:focus-visible {
+.sb-share-viewer button:focus-visible, .sb-share-placeholder a:focus-visible {
   outline: 2px solid #aebfe3; outline-offset: -2px;
 }
 .sb-share-workspaces select, .sb-share-tabs, .sb-share-external button {
