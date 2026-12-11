@@ -28,7 +28,7 @@ Vite проксирует запросы `/api` к локальным Netlify Fu
 
 ## Projects and Settings
 
-The round folder button at top left opens the project list. New projects, with both board tabs and their artboard sizes, are stored on this device. Pin, rename, and archive them; archived projects can be restored. Permanently deleting a local project removes its local board snapshots and sizes, not cloud data or the shared media cache. The protected Shared workspace still uses the original cloud boards.
+Open Projects from the folder button at top left. Projects group independent workspaces, and unfiled ones appear under Workspaces. Pin and rename either, move a workspace between folders, search by name, or restore a workspace from Archive. Removing a folder keeps its workspaces. Within every workspace, the two boards, their artboard sizes and the last view stay separate. New workspaces are stored on this device; permanent deletion removes that workspace’s local snapshots and view, not cloud data or shared cached media. The protected Shared workspace continues to use the original cloud boards. Upgrading the previous project list keeps the existing boards under their original names without copying media.
 
 Open the round Settings button at top right to connect or disconnect your OpenRouter account and find the owner’s Netlify environment-variable setup. Sign-in itself does not send media.
 

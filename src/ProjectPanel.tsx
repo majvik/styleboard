@@ -1,67 +1,290 @@
-import { useEffect, useRef, useState } from 'react';
-import { Archive, ChevronDown, Folder, MoreHorizontal, Pencil, Pin, Plus, RotateCcw, Trash2 } from 'lucide-react';
-import { SHARED_PROJECT, sortProjects, type Project, type ProjectCatalog } from './projects';
+import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
+import { Archive, ArrowRight, ChevronDown, ChevronRight, Folder, FolderOpen, FolderPlus,
+  MoreHorizontal, Pencil, Pin, RotateCcw, Search, Settings, SquarePen, Trash2, X } from 'lucide-react';
+import { SHARED_PROJECT, type Project, type ProjectCatalog, type Workspace } from './projects';
+import './project-panel.css';
 
-export type ProjectCommand = 'create' | 'open' | 'rename' | 'pin' | 'archive' | 'restore' | 'delete';
-const compactTime = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+type WorkspaceAction = 'open' | 'rename-workspace' | 'pin-workspace' | 'archive-workspace' | 'restore-workspace' | 'delete-workspace';
+type FolderAction = 'rename-project' | 'pin-project' | 'archive-project-workspaces' | 'remove-project';
+export type ProjectCommand = { kind: 'new-project' }
+  | { kind: 'new-workspace'; projectId: string | null }
+  | { kind: WorkspaceAction; id: string }
+  | { kind: 'move-workspace'; id: string; projectId: string | null }
+  | { kind: FolderAction; id: string };
+type OpenMenu = { row: string; id: string; kind: 'project' | 'workspace'; anchor: HTMLButtonElement; moving?: boolean };
+
+let rememberedFolders: Record<string, boolean> = {};
+const olderTime = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
 const fullTime = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+function shortTime(stamp: number) {
+  const minutes = Math.max(0, Math.floor((Date.now() - stamp) / 60000));
+  if (minutes < 1) return 'now';
+  if (minutes < 60) return minutes + 'm';
+  if (minutes < 24 * 60) return Math.floor(minutes / 60) + 'h';
+  if (minutes < 7 * 24 * 60) return Math.floor(minutes / (24 * 60)) + 'd';
+  if (minutes < 30 * 24 * 60) return Math.floor(minutes / (7 * 24 * 60)) + 'w';
+  return olderTime.format(stamp);
+}
+const byEdit = (a: Workspace, b: Workspace) => (b.editedAt ?? 0) - (a.editedAt ?? 0) || a.name.localeCompare(b.name) || a.id.localeCompare(b.id);
 
 export function ProjectPanel({ catalog, onCommand, onClose }: {
-  catalog: ProjectCatalog; onCommand: (command: ProjectCommand, project?: Project) => void; onClose: () => void;
+  catalog: ProjectCatalog; onCommand: (command: ProjectCommand) => void; onClose: () => void;
 }) {
   const panel = useRef<HTMLElement>(null);
-  const [menu, setMenu] = useState<string | null>(null);
+  const popup = useRef<HTMLDivElement>(null);
+  const searchInput = useRef<HTMLInputElement>(null);
+  const searchButton = useRef<HTMLButtonElement>(null);
+  const [menu, setMenu] = useState<OpenMenu | null>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchText, setSearchText] = useState('');
+  const [archiveOpen, setArchiveOpen] = useState(false);
+  const [folders, setFolders] = useState<Record<string, boolean>>(() => rememberedFolders);
+  const [projectsExpanded, setProjectsExpanded] = useState(true);
+  const active = catalog.workspaces.find(w => w.id === catalog.active);
+  const all = [...catalog.workspaces].sort(byEdit);
+  const query = searchText.trim().toLocaleLowerCase();
+  const matches = (name: string) => !query || name.toLocaleLowerCase().includes(query);
+  const matchesWorkspace = (w: Workspace) => matches(w.name) || catalog.projects.some(p => p.id === w.projectId && matches(p.name));
+  const live = all.filter(w => !w.archived);
+  const anywhere = live.filter(w => w.projectId === null && matchesWorkspace(w));
+  const archived = all.filter(w => w.archived && matchesWorkspace(w));
+  const pinned = live.filter(w => w.pinned && matchesWorkspace(w));
+  const projects = [...catalog.projects].sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  const pinnedProjects = projects.filter(p => p.pinned && (matches(p.name) || live.some(w => w.projectId === p.id && matches(w.name))));
+  const projectMatches = new Map<string, Workspace[]>();
+  for (const w of live) if (w.projectId !== null && matchesWorkspace(w)) {
+    const group = projectMatches.get(w.projectId) ?? [];
+    if (!projectMatches.has(w.projectId)) projectMatches.set(w.projectId, group);
+    group.push(w);
+  }
+  const shownProjects = projects.filter(p => matches(p.name) || live.some(w => w.projectId === p.id && matches(w.name)));
+
+  useEffect(() => { if (searchOpen) searchInput.current?.focus(); }, [searchOpen]);
   useEffect(() => {
-    const listener = (event: PointerEvent) => {
-      if (event.target instanceof Node && !panel.current?.contains(event.target)) setMenu(null);
-    };
-    document.addEventListener('pointerdown', listener, { passive: true });
-    return () => document.removeEventListener('pointerdown', listener);
+    if (document.activeElement !== document.body) return;
+    const activeRow = Array.from(panel.current?.querySelectorAll<HTMLButtonElement>('[data-workspace-id]') ?? [])
+      .find(button => button.getAttribute('aria-current') === 'true' && button.offsetParent !== null);
+    (activeRow ?? panel.current?.querySelector<HTMLButtonElement>('.sb-project-primary button'))?.focus({ preventScroll: true });
   }, []);
-  const groups = sortProjects(catalog.projects);
-  const pinned = groups.filter(p => p.pinned && !p.archived);
-  const normal = groups.filter(p => !p.pinned && !p.archived);
-  const archived = groups.filter(p => p.archived);
-  const rows = (items: Project[]) => items.map(p => {
-    const active = catalog.active === p.id;
-    const isShared = p.id === SHARED_PROJECT;
-    const stamp = p.editedAt ? new Date(p.editedAt) : null;
-    const act = (command: ProjectCommand) => { setMenu(null); onCommand(command, p); };
-    return <li className="sb-project-row" key={p.id} data-active={active || undefined} data-menu-open={menu === p.id || undefined}>
-      <button type="button" className="sb-project-pick" aria-current={active ? 'true' : undefined}
-        onClick={() => act(p.archived ? 'restore' : 'open')}
-        data-tooltip={stamp ? 'Edited ' + fullTime.format(stamp) : 'No recorded edit time'}>
-        <Folder size={15} strokeWidth={1.4} aria-hidden="true" />
-        <span className="sb-project-label"><span>{p.name}</span><small>{isShared ? 'Shared board' : p.archived ? 'Archived · Local' : 'On this device'}</small></span>
-        {stamp && <time dateTime={stamp.toISOString()}>{compactTime.format(stamp)}</time>}
+  const setFolder = (id: string, open: boolean) => {
+    rememberedFolders = Object.fromEntries(catalog.projects.filter(p => p.id in folders)
+      .map(p => [p.id, folders[p.id]]));
+    rememberedFolders[id] = open;
+    setFolders(rememberedFolders);
+  };
+  useEffect(() => {
+    if (!menu) return;
+    popup.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus();
+    const outside = (e: PointerEvent) => {
+      if (e.target instanceof Node && !popup.current?.contains(e.target) && !menu.anchor.contains(e.target)) setMenu(null);
+    };
+    const close = () => setMenu(null);
+    document.addEventListener('pointerdown', outside, { passive: true });
+    panel.current?.addEventListener('scroll', close, { passive: true });
+    window.addEventListener('resize', close);
+    const aside = panel.current;
+    return () => {
+      document.removeEventListener('pointerdown', outside);
+      aside?.removeEventListener('scroll', close);
+      window.removeEventListener('resize', close);
+    };
+  }, [menu]);
+
+  const dismissMenu = () => {
+    if (!menu) return;
+    setMenu(null);
+    menu.anchor.focus({ preventScroll: true });
+  };
+  const act = (command: ProjectCommand) => { dismissMenu(); onCommand(command); };
+  const trigger = (e: MouseEvent<HTMLButtonElement>, row: string, id: string, kind: OpenMenu['kind']) => {
+    if (menu?.row === row) dismissMenu(); else setMenu({ row, id, kind, anchor: e.currentTarget });
+  };
+  const iconButton = (label: string, icon: ReactNode, click: () => void) =>
+    <button className="sb-project-icon" type="button" aria-label={label} data-tooltip={label} onClick={click}>{icon}</button>;
+
+  function row(w: Workspace, group: string) {
+    const key = group + ':' + w.id;
+    const stamp = w.editedAt ? new Date(w.editedAt) : null;
+    const selected = catalog.active === w.id && group !== 'pinned';
+    const workspaceLabel = w.archived ? 'Restore ' + w.name : w.name;
+    const showActions = (anchor: HTMLButtonElement) => setMenu({ row: key, id: w.id, kind: 'workspace', anchor });
+    return <li className="sb-project-row sb-project-thread" key={key} data-group={group} data-active={selected || undefined}
+      data-menu-open={menu?.row === key || undefined}
+      onContextMenu={e => {
+        const anchor = e.currentTarget.querySelector<HTMLButtonElement>('.sb-project-pick');
+        if (anchor) { e.preventDefault(); showActions(anchor); }
+      }}>
+      <button type="button" className="sb-project-pick" aria-label={workspaceLabel} data-workspace-id={w.id}
+        aria-current={selected ? 'true' : undefined} data-tooltip={stamp ? 'Edited ' + fullTime.format(stamp) : undefined}
+        onKeyDown={e => {
+          if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+            e.preventDefault(); e.stopPropagation(); showActions(e.currentTarget);
+          }
+        }}
+        onClick={() => act({ kind: w.archived ? 'restore-workspace' : 'open', id: w.id })}>
+        <span>{w.name}</span>
       </button>
-      <button type="button" className="sb-project-more" aria-label={'Actions for ' + p.name}
-        aria-expanded={menu === p.id} data-tooltip="Project actions"
-        onClick={() => setMenu(value => value === p.id ? null : p.id)}><MoreHorizontal size={16} aria-hidden="true" /></button>
-      {menu === p.id && <div className="sb-project-menu" role="group" aria-label="Project actions">
-        <button type="button" onClick={() => act('rename')}><Pencil size={14} /> Rename</button>
-        {!p.archived && <button type="button" onClick={() => act('pin')}><Pin size={14} /> {p.pinned ? 'Unpin' : 'Pin'}</button>}
-        {!isShared && (p.archived
-          ? <button type="button" onClick={() => act('restore')}><RotateCcw size={14} /> Restore</button>
-          : <button type="button" onClick={() => act('archive')}><Archive size={14} /> Archive</button>)}
-        {!isShared && <button type="button" data-danger onClick={() => act('delete')}><Trash2 size={14} /> Delete permanently</button>}
-        {isShared && <small>The existing shared boards are protected.</small>}
-      </div>}
+      {stamp && <time dateTime={stamp.toISOString()} data-tooltip={'Edited ' + fullTime.format(stamp)}>{shortTime(stamp.valueOf())}</time>}
+      <div className="sb-project-thread-actions sb-project-row-action">
+        <button className="sb-project-icon sb-project-workspace-more" type="button" aria-label={'Actions for ' + w.name}
+          data-tooltip="Workspace actions" aria-expanded={menu?.row === key}
+          onClick={e => trigger(e, key, w.id, 'workspace')}><MoreHorizontal size={14} /></button>
+        {!w.archived && iconButton(w.pinned ? 'Unpin workspace' : 'Pin workspace', <Pin size={14} />,
+          () => act({ kind: 'pin-workspace', id: w.id }))}
+        {w.id !== SHARED_PROJECT && (w.archived
+          ? iconButton('Restore workspace', <RotateCcw size={14} />, () => act({ kind: 'restore-workspace', id: w.id }))
+          : iconButton('Archive workspace', <Archive size={14} />, () => act({ kind: 'archive-workspace', id: w.id })))}
+      </div>
     </li>;
-  });
-  return <aside ref={panel} id="sb-projects-panel" className="sb-project-panel" aria-label="Projects"
-    onKeyDown={event => {
-      if (event.key !== 'Escape') return;
-      event.stopPropagation();
-      if (menu) setMenu(null); else onClose();
+  }
+
+  function folder(p: Project, shortcut = false) {
+    const key = (shortcut ? 'shortcut:' : 'project:') + p.id;
+    const children = projectMatches.get(p.id) ?? [];
+    const expanded = !!query || (folders[p.id] ?? active?.projectId === p.id);
+    return <li className="sb-project-folder" key={key}>
+      <div className="sb-project-row" data-menu-open={menu?.row === key || undefined}>
+        <button type="button" className="sb-project-pick" aria-expanded={shortcut ? undefined : expanded}
+          aria-controls={shortcut ? undefined : 'sb-project-children-' + p.id}
+          onClick={() => {
+            if (shortcut) {
+              setProjectsExpanded(true);
+              setFolder(p.id, true);
+              requestAnimationFrame(() => {
+                document.getElementById('sb-project-folder-' + p.id)?.focus();
+              });
+            } else setFolder(p.id, !expanded);
+          }} id={shortcut ? undefined : 'sb-project-folder-' + p.id}>
+          {expanded || shortcut ? <FolderOpen size={15} /> : <Folder size={15} />}
+          <span>{p.name}</span>
+        </button>
+        {!shortcut && <div className="sb-project-folder-actions sb-project-row-action">
+          <button type="button" className="sb-project-icon" aria-label={'Actions for project ' + p.name}
+            data-tooltip="Project actions" aria-expanded={menu?.row === key}
+            aria-controls={menu?.row === key ? 'sb-project-action-popup' : undefined}
+            onClick={e => trigger(e, key, p.id, 'project')}><MoreHorizontal size={14} /></button>
+          {iconButton('New workspace in ' + p.name, <SquarePen size={14} />, () => act({ kind: 'new-workspace', projectId: p.id }))}
+        </div>}
+      </div>
+      {!shortcut && <ul id={'sb-project-children-' + p.id} className="sb-project-children" hidden={!expanded}>
+        {children.map(w => row(w, 'project'))}
+      </ul>}
+    </li>;
+  }
+
+  const menuWorkspace = menu?.kind === 'workspace' ? all.find(w => w.id === menu.id) : undefined;
+  const menuProject = menu?.kind === 'project' ? projects.find(p => p.id === menu.id) : undefined;
+  const menuItem = (label: string, icon: ReactNode, click: () => void, danger = false) =>
+    <button type="button" data-danger={danger || undefined} onClick={click}>{icon}<span>{label}</span></button>;
+
+  function actionMenu() {
+    if (!menu || (!menuWorkspace && !menuProject)) return null;
+    const box = menu.anchor.getBoundingClientRect();
+    const workspaceCount = menuProject ? live.filter(w => w.projectId === menuProject.id).length : 0;
+    const width = Math.min(menuProject ? 338 : 216, window.innerWidth - 16);
+    const beside = menuProject && (panel.current?.getBoundingClientRect().right ?? box.right) - 18 + width <= window.innerWidth - 8;
+    const below = window.innerHeight - box.bottom - 12;
+    const above = box.top - 12;
+    const upwards = !beside && below < 204 && above > below;
+    const left = Math.max(8, Math.min(window.innerWidth - width - 8,
+      beside ? (panel.current?.getBoundingClientRect().right ?? box.right) - 18 : box.right - width));
+    return createPortal(<div id="sb-project-action-popup" ref={popup} className="sb-project-action-popup"
+      data-type={menuProject ? 'project' : 'workspace'} role="group"
+      aria-label={menu.moving ? 'Move to project' : 'Actions for ' + (menuWorkspace ?? menuProject)?.name}
+      style={{ left, width, maxHeight: Math.max(42, beside ? window.innerHeight - box.top - 8 : upwards ? above : below),
+        ...(beside ? { top: box.top } : upwards ? { bottom: window.innerHeight - box.top + 4 } : { top: box.bottom + 4 }) }}
+      onKeyDown={e => {
+        if (e.key === 'Escape' || e.key === 'Tab') { e.preventDefault(); e.stopPropagation(); dismissMenu(); }
+        if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+        e.preventDefault(); e.stopPropagation();
+        const buttons = Array.from(e.currentTarget.querySelectorAll('button:not(:disabled)')) as HTMLButtonElement[];
+        const here = buttons.indexOf(document.activeElement as HTMLButtonElement);
+        if (buttons.length) buttons[(here + (e.key === 'ArrowDown' ? 1 : buttons.length - 1)) % buttons.length]?.focus();
+      }}
+      onBlur={e => {
+        if (e.relatedTarget instanceof Node && !e.currentTarget.contains(e.relatedTarget) && !menu.anchor.contains(e.relatedTarget)) setMenu(null);
+      }}>
+      {menuWorkspace && (menu.moving ? <>
+        {menuItem('Back', <ChevronRight size={14} className="sb-project-back" />, () => setMenu({ ...menu, moving: false }))}
+        {menuWorkspace.projectId !== null && menuItem('No project', <Folder size={14} />,
+          () => act({ kind: 'move-workspace', id: menuWorkspace.id, projectId: null }))}
+        {projects.filter(p => p.id !== menuWorkspace.projectId).map(p => <button key={p.id} type="button"
+          onClick={() => act({ kind: 'move-workspace', id: menuWorkspace.id, projectId: p.id })}>
+          <Folder size={14} /><span>{p.name}</span></button>)}
+      </> : <>
+        {menuItem('Rename', <Pencil size={14} />, () => act({ kind: 'rename-workspace', id: menuWorkspace.id }))}
+        {!menuWorkspace.archived && menuItem(menuWorkspace.pinned ? 'Unpin' : 'Pin', <Pin size={14} />,
+          () => act({ kind: 'pin-workspace', id: menuWorkspace.id }))}
+        {(projects.some(p => p.id !== menuWorkspace.projectId) || menuWorkspace.projectId !== null)
+          && menuItem('Move to project', <ArrowRight size={14} />, () => setMenu({ ...menu, moving: true }))}
+        {menuWorkspace.id !== SHARED_PROJECT && <>
+          {menuWorkspace.archived
+            ? menuItem('Restore', <RotateCcw size={14} />, () => act({ kind: 'restore-workspace', id: menuWorkspace.id }))
+            : menuItem('Archive', <Archive size={14} />, () => act({ kind: 'archive-workspace', id: menuWorkspace.id }))}
+          {menuItem('Delete permanently', <Trash2 size={14} />, () => act({ kind: 'delete-workspace', id: menuWorkspace.id }), true)}
+        </>}
+      </>)}
+      {menuProject && <>
+        <div className="sb-project-card-title"><FolderOpen size={15} /><strong>{menuProject.name}</strong>
+          {iconButton(menuProject.pinned ? 'Unpin project' : 'Pin project', <Pin size={14} />,
+            () => act({ kind: 'pin-project', id: menuProject.id }))}</div>
+        <div className="sb-project-card-count"><span className="sb-project-card-thread" aria-hidden="true" />
+          {workspaceCount} {workspaceCount === 1 ? 'workspace' : 'workspaces'}</div>
+        <div className="sb-project-card-divider" />
+        {menuItem('Edit project', <Settings size={15} />, () => act({ kind: 'rename-project', id: menuProject.id }))}
+      </>}
+    </div>, document.body);
+  }
+
+  return <aside ref={panel} id="sb-projects-panel" className="sb-project-panel" aria-label="Projects and workspaces"
+    onKeyDown={e => {
+      if (e.key !== 'Escape') return;
+      e.stopPropagation();
+      if (menu) dismissMenu();
+      else if (searchOpen) { setSearchText(''); setSearchOpen(false); searchButton.current?.focus(); }
+      else onClose();
     }}>
-    <div className="sb-project-heading"><h2>Projects</h2>
-      <button type="button" aria-label="New project" data-tooltip="New project" onClick={() => onCommand('create')}><Plus size={17} /></button>
+    <div className="sb-project-brand">
+      <span>Styleboard</span>
+      <button type="button" className="sb-project-icon" aria-label="Search" data-tooltip="Search"
+        aria-expanded={searchOpen} aria-controls="sb-project-search" ref={searchButton}
+        onClick={() => { setSearchOpen(open => !open); if (searchOpen) setSearchText(''); }}><Search size={15} /></button>
     </div>
-    {pinned.length > 0 && <section aria-label="Pinned projects"><h3>Pinned</h3><ul>{rows(pinned)}</ul></section>}
-    <section aria-label="Active projects"><h3>Projects</h3><ul>{rows(normal)}</ul></section>
-    {archived.length > 0 && <details className="sb-project-archive"><summary>
-      <ChevronDown size={14} aria-hidden="true" /> Archive <span>{archived.length}</span>
-    </summary><ul>{rows(archived)}</ul></details>}
+    <div className="sb-project-primary">
+      <button type="button" onClick={() => act({ kind: 'new-workspace', projectId: null })}><SquarePen size={15} /> New workspace</button>
+      <div className="sb-project-search" id="sb-project-search" hidden={!searchOpen}>
+        <Search size={14} aria-hidden="true" />
+        <input ref={searchInput} type="search" aria-label="Search projects and workspaces" placeholder="Search projects and workspaces"
+          value={searchText} onChange={e => setSearchText(e.target.value)} />
+        {!!searchText && iconButton('Clear search', <X size={14} />, () => { setSearchText(''); searchInput.current?.focus(); })}
+      </div>
+    </div>
+    {(pinned.length > 0 || pinnedProjects.length > 0) && <section aria-label="Pinned"><h2>Pinned</h2>
+      <ul>{pinnedProjects.map(p => folder(p, true))}{pinned.map(w => row(w, 'pinned'))}</ul>
+    </section>}
+    <section aria-label="Projects">
+      <div className="sb-project-heading">
+        <h2><button className="sb-project-heading-toggle" type="button" aria-expanded={projectsExpanded || !!query}
+          aria-controls="sb-project-folder-list" onClick={() => setProjectsExpanded(open => !open)}>
+          Projects {projectsExpanded || query ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+        </button></h2>
+        {iconButton('New project', <FolderPlus size={15} />, () => act({ kind: 'new-project' }))}
+      </div>
+      <ul id="sb-project-folder-list" hidden={!projectsExpanded && !query}>{shownProjects.map(p => folder(p))}</ul>
+    </section>
+    <section aria-label="Workspaces">
+      <div className="sb-project-heading"><h2>Workspaces</h2>{iconButton('New workspace', <SquarePen size={14} />,
+        () => act({ kind: 'new-workspace', projectId: null }))}</div>
+      <ul>{anywhere.map(w => row(w, 'unfiled'))}</ul>
+      {anywhere.length === 0 && !query && <p className="sb-project-empty">No workspaces</p>}
+    </section>
+    {archived.length > 0 && <section aria-label="Archived workspaces">
+      <button type="button" className="sb-project-archive" aria-expanded={archiveOpen || !!query}
+        onClick={() => setArchiveOpen(open => !open)}>{archiveOpen || query ? <ChevronDown size={14} /> : <ChevronRight size={14} />} Archive</button>
+      {(archiveOpen || query) && <ul>{archived.map(w => row(w, 'archive'))}</ul>}
+    </section>}
+    {!!query && shownProjects.length === 0 && anywhere.length === 0 && archived.length === 0 && <p className="sb-project-empty" role="status">No results</p>}
+    {actionMenu()}
   </aside>;
 }

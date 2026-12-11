@@ -1,6 +1,6 @@
 import { placeStyleboardTile, placeTile } from './placement';
-import { PROJECT_CATALOG_KEY, PROJECT_TOMBSTONE_PREFIX, SHARED_PROJECT, loadProjectCatalog, newProjectId, projectStorageKey,
-  recordProjectAction, saveProjectValue, type ProjectAction, type ProjectCatalog } from './projects';
+import { PROJECT_CATALOG_KEY, PROJECT_TOMBSTONE_PREFIX, SHARED_PROJECT, WORKSPACE_VIEW_KEY, hasOpenWorkspace, loadProjectCatalog, loadWorkspaceView, newProjectId, newWorkspaceId, projectStorageKey,
+  recordProjectAction, saveProjectValue, type ProjectAction, type ProjectCatalog, type WorkspaceView } from './projects';
 import { ProjectPanel, type ProjectCommand } from './ProjectPanel';
 import { useEditorDialog } from './EditorDialog';
 import { EditorTooltips } from './EditorTooltips';
@@ -800,10 +800,13 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   const { ask: askEditor, element: editorDialog } = useEditorDialog();
   const projectsButtonRef = useRef<HTMLButtonElement>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [projectEditor, setProjectEditor] = useState<{ id: string; name: string } | null>(null);
+  const editingProject = projectEditor && catalog.projects.find(project => project.id === projectEditor.id);
   const [settingsBusy, setSettingsBusy] = useState(false);
   const workspaceLive = useRef(true);
   useEffect(() => { workspaceLive.current = true; return () => { workspaceLive.current = false; }; }, []);
-  const [board, setBoard] = useState<BoardKey>(() => new URLSearchParams(location.search).has('styleboardAi') ? 'styleboard' : 'moodboard');
+  const [savedView] = useState(() => loadWorkspaceView(localStorage, projectId));
+  const [board, setBoard] = useState<BoardKey>(() => new URLSearchParams(location.search).has('styleboardAi') ? 'styleboard' : savedView.board);
   const [items, setItems] = useState<SBItem[]>(() => loadBoard(board, projectId));
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [activeMediaId, setActiveMediaId] = useState<string | null>(null);
@@ -1092,12 +1095,33 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   }, [board]); // ← теперь хэндлер перевешивается при смене борда
 
   const [cameraByBoard, setCameraByBoard] = useState<Record<BoardKey, BoardCamera>>(() => ({
-    moodboard:  { scale: 1, tx: 0, ty: 0 },
-    styleboard: { scale: 1, tx: 0, ty: 0 },
+    moodboard: savedView.cameras.moodboard ?? { scale: 1, tx: 0, ty: 0 },
+    styleboard: savedView.cameras.styleboard ?? { scale: 1, tx: 0, ty: 0 },
   }));
   const cameraRef = useRef(cameraByBoard);
-  const initializedCameraRef = useRef<Record<BoardKey, boolean>>({ moodboard: false, styleboard: false });
+  const initializedCameraRef = useRef<Record<BoardKey, boolean>>({
+    moodboard: Boolean(savedView.cameras.moodboard), styleboard: Boolean(savedView.cameras.styleboard),
+  });
   const initialStyleboardEmptyRef = useRef(false);
+  const lastSavedViewRef = useRef(JSON.stringify(savedView));
+  const saveWorkspaceView = React.useCallback(() => {
+    const cameras: WorkspaceView['cameras'] = {};
+    if (initializedCameraRef.current.moodboard) cameras.moodboard = cameraRef.current.moodboard;
+    // Do not preserve the temporary framing that waits for the first real Styleboard content.
+    if (initializedCameraRef.current.styleboard && !initialStyleboardEmptyRef.current) cameras.styleboard = cameraRef.current.styleboard;
+    const value = JSON.stringify({ board, cameras });
+    if (value !== lastSavedViewRef.current && saveProjectValue(localStorage, projectId, WORKSPACE_VIEW_KEY, value)) {
+      lastSavedViewRef.current = value;
+    }
+  }, [board, projectId]);
+  useEffect(() => {
+    const timer = window.setTimeout(saveWorkspaceView, 300);
+    return () => window.clearTimeout(timer);
+  }, [saveWorkspaceView, cameraByBoard]);
+  useEffect(() => {
+    window.addEventListener('pagehide', saveWorkspaceView);
+    return () => window.removeEventListener('pagehide', saveWorkspaceView);
+  }, [saveWorkspaceView]);
   const cam = cameraByBoard[board];
   const { scale, tx, ty } = cam;
 
@@ -1967,7 +1991,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   const onBoardKey = useTileHandler((e: KeyboardEvent) => {
     const meta = e.metaKey || e.ctrlKey;
     const target = e.target as HTMLElement | null;
-    if (target?.closest('.sb-project-panel, .sb-shell-corner, input, textarea, select, [contenteditable]:not([contenteditable="false"])')
+    if (target?.closest('.sb-project-panel, .sb-project-action-popup, .sb-shell-corner, input, textarea, select, [contenteditable]:not([contenteditable="false"])')
       || document.querySelector('dialog[open]')) return;
 
     if (e.key === 'Escape') {
@@ -2148,50 +2172,94 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   }
 
 
-  async function projectCommand(command: ProjectCommand, project?: ProjectCatalog['projects'][number]) {
-    const affectsOpen = command === 'open' || command === 'create'
-      || ((command === 'archive' || command === 'delete') && project?.id === projectId);
-    if (affectsOpen && (savingBoard || exportTaskRef.current.busy || heavyBusy)) {
-      showToast('Wait for the current board action before switching projects.', 'err');
+  async function projectCommand(command: ProjectCommand) {
+    const current = loadProjectCatalog(localStorage);
+    const id = 'id' in command ? command.id : '';
+    const workspace = current.workspaces.find(w => w.id === id);
+    const project = current.projects.find(p => p.id === id);
+    const affectedByArchive = command.kind === 'archive-project-workspaces' && project
+      && current.workspaces.some(w => w.id === projectId && w.projectId === project.id && w.id !== SHARED_PROJECT);
+    const activeChange = command.kind === 'open' || command.kind === 'new-workspace' || affectedByArchive
+      || ((command.kind === 'archive-workspace' || command.kind === 'delete-workspace') && id === projectId);
+    if (activeChange && (savingBoard || exportTaskRef.current.busy || heavyBusy)) {
+      showToast('Wait for the current board action before switching workspaces.', 'err');
       return;
     }
     const switchSnapshot = () => {
       if (saveBoard(boardRef.current, itemsRef.current, projectId)
         && saveProjectValue(localStorage, projectId, 'sb:canvas:' + boardRef.current,
-          JSON.stringify({ version: 2, ...canvasByBoardRef.current[boardRef.current] }))) return true;
-      showToast('Could not save your edits on this device. The project is still open.', 'err');
+          JSON.stringify({ version: 2, ...canvasByBoardRef.current[boardRef.current] }))) {
+        saveWorkspaceView();
+        return true;
+      }
+      showToast('Could not save your edits on this device. The workspace is still open.', 'err');
       return false;
     };
     const update = (action: ProjectAction) => {
-      if (!onProjectAction(action)) showToast('Could not update the project on this device.', 'err');
+      if (!onProjectAction(action)) showToast('Could not update the workspace list on this device.', 'err');
     };
-    if (command === 'create') {
-      const name = await askEditor({ title: 'New project', detail: 'Start a separate workspace saved on this device.',
-        accept: 'Create project', field: { name: 'Project name' } });
-      if (name && workspaceLive.current && switchSnapshot()) update({ kind: 'new', id: newProjectId(), name, at: Date.now() });
+    if (command.kind === 'new-project' || command.kind === 'new-workspace') {
+      const isProject = command.kind === 'new-project';
+      const label = isProject ? 'project' : 'workspace';
+      const name = await askEditor({ title: 'New ' + label, accept: 'Create', field: { name: isProject ? 'Project name' : 'Workspace name' } });
+      if (!name?.trim() || !workspaceLive.current) return;
+      if (command.kind === 'new-project') update({ kind: 'new-project', id: newProjectId(), name });
+      else if (switchSnapshot()) update({ kind: 'new-workspace', id: newWorkspaceId(), projectId: command.projectId, name, at: Date.now() });
       return;
     }
-    if (!project || !workspaceLive.current) return;
-    const id = project.id;
-    if (command === 'open') {
-      if (id !== projectId && switchSnapshot()) update({ kind: 'select', id });
-    } else if (command === 'rename') {
-      const name = await askEditor({ title: 'Rename project', detail: 'This will not change your boards or their edit date.',
-        accept: 'Rename', field: { name: 'Project name', initial: project.name } });
-      if (name && workspaceLive.current) update({ kind: 'rename', id, name });
-    } else if (command === 'delete') {
-      if (id === SHARED_PROJECT) return;
-      const answer = await askEditor({ title: 'Permanently delete project?', danger: true, accept: 'Delete project',
-        detail: 'This removes both local boards and their sizes. Shared cached media and cloud boards are not removed. Type ' + project.name + ' to confirm.',
-        field: { name: 'Project name' } });
-      if (answer === null || !workspaceLive.current) return;
-      if (answer.trim() !== project.name || loadProjectCatalog(localStorage).projects.find(p => p.id === id)?.name !== project.name) {
-        showToast('Project name did not match. Nothing was deleted.', 'err'); return;
-      }
-      update({ kind: 'delete', id });
-    } else if (command !== 'archive' || id !== projectId || switchSnapshot()) {
-      update({ kind: command, id });
+    if (!workspaceLive.current) return;
+    if (command.kind === 'rename-project') {
+      if (project) setProjectEditor({ id: project.id, name: project.name });
+      return;
     }
+    if (command.kind === 'rename-workspace') {
+      if (!workspace) return;
+      const name = await askEditor({ title: 'Rename workspace', accept: 'Rename',
+        field: { name: 'Workspace name', initial: workspace.name } });
+      if (name?.trim() && workspaceLive.current) update({ kind: command.kind, id, name });
+      return;
+    }
+    if (command.kind === 'remove-project' || command.kind === 'archive-project-workspaces') {
+      if (!project) return;
+      const remove = command.kind === 'remove-project';
+      const accepted = await askEditor({ title: remove ? 'Remove project?' : 'Archive workspaces?',
+        detail: remove ? 'The folder will be removed. Its workspaces stay under Workspaces.' : 'Workspaces in this project move to Archive and can be restored.',
+        accept: remove ? 'Remove project' : 'Archive workspaces' });
+      if (accepted === null || !workspaceLive.current) return;
+      const latest = loadProjectCatalog(localStorage);
+      if (!remove && latest.workspaces.some(w => w.id === projectId && w.projectId === project.id && w.id !== SHARED_PROJECT)
+        && !switchSnapshot()) return;
+      update({ kind: command.kind, id });
+      return;
+    }
+    if (command.kind === 'pin-project') {
+      if (project) update({ kind: command.kind, id });
+      return;
+    }
+    if (!workspace) return;
+    if (command.kind === 'open') {
+      if (!workspace.archived && id !== projectId && switchSnapshot()) update({ kind: 'select', id });
+    } else if (command.kind === 'delete-workspace') {
+      if (id === SHARED_PROJECT) return;
+      const answer = await askEditor({ title: 'Permanently delete workspace?', danger: true, accept: 'Delete workspace',
+        detail: 'This removes the workspace’s local boards and their settings, not cloud data or shared cached media. Type ' + workspace.name + ' to confirm.',
+        field: { name: 'Workspace name' } });
+      if (answer === null || !workspaceLive.current) return;
+      if (answer.trim() !== workspace.name || loadProjectCatalog(localStorage).workspaces.find(w => w.id === id)?.name !== workspace.name) {
+        showToast('Workspace name did not match. Nothing was deleted.', 'err'); return;
+      }
+      update({ kind: command.kind, id });
+    } else if (command.kind === 'move-workspace') {
+      update({ kind: command.kind, id, projectId: command.projectId });
+    } else if (command.kind !== 'archive-workspace' || id !== projectId || switchSnapshot()) {
+      update({ kind: command.kind, id });
+    }
+  }
+
+  function saveProjectEditor() {
+    if (!editingProject || !projectEditor?.name.trim()) return;
+    if (onProjectAction({ kind: 'rename-project', id: editingProject.id, name: projectEditor.name })) setProjectEditor(null);
+    else showToast('Could not update the project on this device.', 'err');
   }
 
   function switchBoard(nextBoard: BoardKey) {
@@ -2526,15 +2594,15 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     <div className="sb-app bg-black text-neutral-200 select-none" data-theme="dark"
       style={chromeFrame ? { '--sb-frame-top': `${chromeFrame.y}px` } as React.CSSProperties : undefined}>
       <div className="sb-editor-chrome">
-        <Glass className="sb-shell-corner sb-shell-corner-left" variant="clear" data-glisse-refraction="off">
+        <Glass className="sb-toolbar-material sb-shell-corner sb-shell-corner-left" variant="clear">
           <Button ref={projectsButtonRef} icon={<Folder size={17} strokeWidth={1.5} aria-hidden="true" />}
             aria-label="Projects" aria-controls="sb-projects-panel" aria-expanded={projectsOpen}
             data-tooltip="Projects" onClick={() => onProjectsOpen(!projectsOpen)} />
         </Glass>
-        {projectsOpen && <ProjectPanel catalog={catalog} onCommand={(kind, project) => void projectCommand(kind, project)}
+        {projectsOpen && <ProjectPanel catalog={catalog} onCommand={command => void projectCommand(command)}
           onClose={() => { onProjectsOpen(false); projectsButtonRef.current?.focus(); }} />}
-        <Glass className="sb-shell-corner sb-shell-corner-right" variant="clear" data-glisse-refraction="off">
-          <Button icon={<StyleboardIcon name="settings" />} aria-label="Settings" aria-haspopup="dialog"
+        <Glass className="sb-toolbar-material sb-shell-corner sb-shell-corner-right" variant="clear">
+          <Button icon={<StyleboardIcon name="settings" />} aria-label="Settings" aria-haspopup="dialog" aria-expanded={settingsOpen}
             data-tooltip="Settings" onClick={() => setSettingsOpen(true)} />
         </Glass>
         <div className="sb-editor-top" ref={topChromeRef}>
@@ -2726,6 +2794,24 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
         </Glass>
       )}
 
+      {projectEditor && editingProject && <Modal open onOpenChange={visible => { if (!visible) setProjectEditor(null); }}
+        title="Edit project" size="md" className="sb-site-dialog" data-glisse-refraction="off"
+        footer={<><Button onClick={() => setProjectEditor(null)}>Cancel</Button>
+          <Button tint="#85c5ff" disabled={!projectEditor.name.trim()} onClick={saveProjectEditor}>Save</Button></>}>
+        <form className="sb-dialog-form" onSubmit={event => { event.preventDefault(); saveProjectEditor(); }}>
+          <label>Project name<Input autoFocus value={projectEditor.name} aria-label="Project name" maxLength={80}
+            onValueChange={name => setProjectEditor({ id: editingProject.id, name })} /></label>
+        </form>
+        <div className="sb-project-editor-actions">
+          <Button disabled={!catalog.workspaces.some(w => w.projectId === editingProject.id && !w.archived && w.id !== SHARED_PROJECT)}
+            onClick={() => { setProjectEditor(null); void projectCommand({ kind: 'archive-project-workspaces', id: editingProject.id }); }}>
+            Archive workspaces
+          </Button>
+          <Button onClick={() => { setProjectEditor(null); void projectCommand({ kind: 'remove-project', id: editingProject.id }); }}>
+            Remove project
+          </Button>
+        </div>
+      </Modal>}
       {editorDialog}
       {settingsOpen && <Modal open onOpenChange={visible => { if (!visible) setSettingsOpen(false); }}
         title="Settings" size="md" className="sb-site-dialog sb-settings-window" data-glisse-refraction="off"
@@ -2734,7 +2820,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
           onConnect={() => void changeOpenRouterConnection(true)} onDisconnect={() => void changeOpenRouterConnection(false)} />
         <section className="sb-settings-storage" aria-label="Board storage">
           <h3>Board storage</h3>
-          <p>{cloudEnabled ? 'The shared workspace retains the existing cloud connection.' : 'This project is stored on this device only.'}</p>
+          <p>{cloudEnabled ? 'Cloud sync is enabled for this workspace.' : 'Stored on this device only.'}</p>
           {cloudEnabled && <Button onClick={() => { setSettingsOpen(false); setSetupGuideOpen(true); }}>Board storage details</Button>}
         </section>
       </Modal>}
@@ -3179,7 +3265,7 @@ export default function App() {
     const refresh = (event: StorageEvent) => {
       if (event.key !== PROJECT_CATALOG_KEY && event.key !== null && !event.key.startsWith(PROJECT_TOMBSTONE_PREFIX)) return;
       const latest = loadProjectCatalog(localStorage);
-      setCatalog(current => ({ ...latest, active: latest.projects.some(p => p.id === current.active && !p.archived)
+      setCatalog(current => ({ ...latest, active: hasOpenWorkspace(latest, current.active)
         ? current.active : latest.active }));
     };
     window.addEventListener('storage', refresh);
@@ -3190,10 +3276,12 @@ export default function App() {
     try {
       const { catalog: latest } = recordProjectAction(localStorage, action);
       setCatalog(current => {
-        const keepOpen = action.kind !== 'select' && action.kind !== 'new'
-          && latest.projects.some(p => p.id === current.active && !p.archived);
-        return { ...latest, active: keepOpen ? current.active : latest.active };
+        const shouldOpen = (action.kind === 'select' || action.kind === 'new-workspace') && hasOpenWorkspace(latest, action.id);
+        const active = shouldOpen ? action.id : hasOpenWorkspace(latest, current.active) ? current.active : latest.active;
+        return { ...latest, active };
       });
+      if (action.kind === 'new-workspace') return hasOpenWorkspace(latest, action.id);
+      if (action.kind === 'new-project') return latest.projects.some(p => p.id === action.id);
       return true;
     } catch { return false; }
   };

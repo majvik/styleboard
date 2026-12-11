@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button, Input, Modal } from 'glisse';
 
 type DialogSpec = {
-  title: string; detail: string; accept: string; cancel?: string; danger?: boolean;
+  title: string; detail?: string; accept: string; cancel?: string; danger?: boolean;
   field?: { name: string; initial?: string; password?: boolean; optional?: boolean };
 };
 type Pending = { seq: number; spec: DialogSpec; resolve: (value: string | null) => void };
@@ -44,7 +44,7 @@ function EditorDialog({ spec, settle }: { spec: DialogSpec; settle: (value: stri
       <Button autoFocus={!spec.field} onClick={() => settle(null)}>{spec.cancel ?? 'Cancel'}</Button>
       <Button tint={spec.danger ? '#ff453a' : '#85c5ff'} aria-disabled={invalid} disabled={invalid} onClick={accept}>{spec.accept}</Button>
     </>}>
-    <p className="sb-dialog-detail">{spec.detail}</p>
+    {spec.detail && <p className="sb-dialog-detail">{spec.detail}</p>}
     {spec.field && <form className="sb-dialog-form" onSubmit={event => { event.preventDefault(); accept(); }}>
       <label>{spec.field.name}<Input autoFocus value={value} onValueChange={setValue}
         type={spec.field.password ? 'password' : 'text'} autoComplete="off" aria-label={spec.field.name}

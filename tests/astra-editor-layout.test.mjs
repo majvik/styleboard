@@ -41,7 +41,8 @@ test('responsive overlay panels wrap without horizontal scrolling and preserve s
     assert.equal(declarations(selector, 'max-width: 700px').get('flex-wrap'), 'wrap');
     assert.equal(declarations(selector, 'max-width: 700px').has('overflow-x'), false);
   }
-  assert.match(declarations('.sb-editor-top').get('inset-block-start'), /safe-area-inset-top/);
+  assert.equal(declarations('.sb-editor-top').get('inset-block-start'), 'var(--sb-command-top)');
+  assert.match(declarations('.sb-app').get('--sb-command-top'), /safe-area-inset-top/);
   assert.match(declarations('.sb-editor-bottom').get('inset-block-end'), /safe-area-inset-bottom/);
   assert.equal(declarations('.sb-toolbar-material .lg-toolbar', 'max-height: 480px').get('overflow-y'), 'auto');
   assert.match(declarations('.sb-media-popover').get('--sb-popover-gutter'), /safe-area-inset-right/);
@@ -135,4 +136,17 @@ test('the closed Board storage rehearsal never paints, but the live Glisse dialo
   assert.match(app, /<div className="sb-skeleton absolute inset-0 grid place-items-center">\s*<Spinner/);
   assert.equal(declarations('.sb-skeleton').has('animation'), false);
   assert.equal(declarations('.sb-toolbar-material.lg-glass').get('--lg-blur'), '5px');
+});
+
+
+test('dialog input focus is painted once on the integrated shell; forced colors keep a focus indicator', () => {
+  const selector = ':is(.sb-site-dialog, .sb-setup-modal) .lg-input';
+  const focusShell = selector + ':is([data-focus-ring], :focus-within)';
+  const nativeInput = selector + ' input:is(:focus, :focus-visible)';
+  assert.equal(declarations(nativeInput).get('outline'), 'none');
+  assert.equal(declarations(nativeInput).get('box-shadow'), 'none');
+  assert.equal(declarations(focusShell).get('outline'), 'none');
+  assert.match(declarations(focusShell).get('box-shadow'), /inset 0 0 0 1px/);
+  assert.notEqual(declarations(selector).get('box-shadow'), declarations(focusShell).get('box-shadow'));
+  assert.equal(declarations(focusShell, 'forced-colors: active').get('outline'), '2px solid Highlight');
 });
