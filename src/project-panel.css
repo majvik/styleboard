@@ -6,8 +6,6 @@
   inline-size: min(339px, calc(100% - var(--sb-command-start, var(--sb-safe-start)) - var(--sb-command-end, var(--sb-safe-end))));
   max-block-size: calc(100% - var(--sb-command-top, .5rem) - var(--sb-command-size, 40px) - 2 * var(--sb-chrome-gap, .5rem));
   overflow: auto;
-  scrollbar-width: thin;
-  scrollbar-color: #494949 transparent;
   overscroll-behavior: contain;
   pointer-events: auto;
   border-radius: 12px;

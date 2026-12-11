@@ -1,0 +1,57 @@
+/* Progressive, first-party overlay treatment. Scrollbars remain native
+   until the fine-pointer enhancement is installed. */
+@property --sb-scrollbar-visible {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 0;
+}
+:where(html, [data-theme="light"]) {
+  --sb-scrollbar-rgb: 0 0 0;
+  --sb-scrollbar-alpha: .46;
+  --sb-scrollbar-hover-alpha: .63;
+}
+:where([data-theme="dark"]) {
+  --sb-scrollbar-rgb: 255 255 255;
+  --sb-scrollbar-alpha: .38;
+  --sb-scrollbar-hover-alpha: .59;
+}
+:where(html[data-sb-scrollbars], html[data-sb-scrollbars] *):where(:not([data-scrollbar="native"], [data-scrollbar="native"] *)) {
+  --sb-scrollbar-visible: 0;
+  scrollbar-width: thin;
+  scrollbar-color: rgb(var(--sb-scrollbar-rgb) / calc(var(--sb-scrollbar-alpha) * var(--sb-scrollbar-visible))) transparent;
+}
+:where(html[data-sb-scrollbars], html[data-sb-scrollbars] *):where([data-sb-scrolling], :focus-visible):where(:not([data-scrollbar="native"], [data-scrollbar="native"] *)) {
+  --sb-scrollbar-visible: 1;
+}
+:where(html[data-sb-scrollbars]) :where([data-scrollbar="native"]) {
+  /* scrollbar-color inherits; let this subtree use the OS treatment. */
+  scrollbar-color: auto;
+}
+@supports selector(::-webkit-scrollbar) {
+  /* Non-auto standard values take precedence over WebKit's thumb/track
+     styling in engines which support both. */
+  :where(html[data-sb-scrollbars], html[data-sb-scrollbars] *):where(:not([data-scrollbar="native"], [data-scrollbar="native"] *)) {
+    scrollbar-width: auto;
+    scrollbar-color: auto;
+  }
+  :where(html[data-sb-scrollbars], html[data-sb-scrollbars] *):where(:not([data-scrollbar="native"], [data-scrollbar="native"] *))::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  :where(html[data-sb-scrollbars], html[data-sb-scrollbars] *):where(:not([data-scrollbar="native"], [data-scrollbar="native"] *))::-webkit-scrollbar-track,
+  :where(html[data-sb-scrollbars], html[data-sb-scrollbars] *):where(:not([data-scrollbar="native"], [data-scrollbar="native"] *))::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+  :where(html[data-sb-scrollbars], html[data-sb-scrollbars] *):where(:not([data-scrollbar="native"], [data-scrollbar="native"] *))::-webkit-scrollbar-thumb {
+    border: 1px solid transparent;
+    border-radius: 999px;
+    background-color: rgb(var(--sb-scrollbar-rgb) / calc(var(--sb-scrollbar-alpha) * var(--sb-scrollbar-visible)));
+    background-clip: padding-box;
+  }
+  :where(html[data-sb-scrollbars], html[data-sb-scrollbars] *):where(:not([data-scrollbar="native"], [data-scrollbar="native"] *))::-webkit-scrollbar-thumb:hover {
+    background-color: rgb(var(--sb-scrollbar-rgb) / calc(var(--sb-scrollbar-hover-alpha) * var(--sb-scrollbar-visible)));
+  }
+  :where(html[data-sb-scrollbars], html[data-sb-scrollbars] *):where(:not([data-scrollbar="native"], [data-scrollbar="native"] *))::-webkit-scrollbar-thumb:active {
+    background-color: rgb(var(--sb-scrollbar-rgb) / var(--sb-scrollbar-hover-alpha));
+  }
+}
