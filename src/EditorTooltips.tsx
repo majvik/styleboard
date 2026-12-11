@@ -37,7 +37,7 @@ export function EditorTooltips() {
         target.setAttribute('aria-describedby', [describedBy, tooltipId].filter(Boolean).join(' '));
         setTip({ text: target.dataset.tooltip, x: Math.max(inset, Math.min(window.innerWidth - inset, rect.left + rect.width / 2)),
           y: above ? rect.top - 8 : rect.bottom + 8, above,
-          host: target.closest<HTMLDialogElement>('dialog[open]') ?? document.body });
+          host: target.closest<HTMLDialogElement>('dialog[open]') ?? target.closest<HTMLElement>('[popover]') ?? document.body });
       }, event.type === 'focusin' ? 100 : 400);
     };
     const out = (event: PointerEvent | FocusEvent) => {

@@ -630,7 +630,8 @@ button:focus-visible, input:focus-visible, label:has(input[type="file"]:focus-vi
 .sb-tile-hud {
   position: absolute;
   --sb-hud-inset: calc(var(--sb-hud-inset-screen, 9) * var(--tile-px));
-  z-index: 10;
+  z-index: 12;
+  pointer-events: none;
   display: flex;
   gap: var(--sb-hud-gap, 6px);
   visibility: hidden;
@@ -663,6 +664,7 @@ button:focus-visible, input:focus-visible, label:has(input[type="file"]:focus-vi
   gap: 6px;
 }
 .sb-tile-hud .sb-tile-hud-button {
+  pointer-events: auto;
   flex: none;
   width: var(--sb-hud-button-size, 32px);
   height: var(--sb-hud-button-size, 32px);

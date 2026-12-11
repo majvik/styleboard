@@ -17,6 +17,7 @@ import { useVisibleTiles } from './useVisibleTiles';
 import { ViewportOverview } from './ViewportOverview';
 import { screenToWorld, worldToScreen, zoomAtScreenPoint } from './viewport-engine';
 import { computeResizeDraft, type Dir } from './resize';
+import { isStageControl, wantsStagePan } from './stage-pointer';
 import React, { useEffect, useRef, useState, useLayoutEffect } from "react";
 import { remoteLoad, remotePoll, remoteSave, remoteSaveNow, remoteSetupStatus, uploadBlobToS3,
   type ArtboardDimensions, type RemoteSaveError, type RemoteSavedResult, type RemoteSaveOptions } from './remote';
@@ -2075,9 +2076,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      const target = event.target as HTMLElement | null;
-      const editing = !!target?.closest('input, textarea, select, button, a, [contenteditable]:not([contenteditable="false"])')
-        || !!document.querySelector('dialog[open]');
+      const editing = isStageControl(event.target) || !!document.querySelector('dialog[open]');
       const held = event.type === 'keydown';
       if (event.code === 'Space' && (!held || !editing)) {
         modifiersRef.current.space = held;
@@ -2092,13 +2091,16 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
       setSpaceHeld(false);
       setCtrlHeld(false);
     };
-    window.addEventListener('keydown', onKey, { passive: false });
-    window.addEventListener('keyup', onKey);
+    const resetHidden = () => { if (document.visibilityState !== 'visible') reset(); };
+    window.addEventListener('keydown', onKey, { capture: true, passive: false });
+    window.addEventListener('keyup', onKey, true);
     window.addEventListener('blur', reset);
+    document.addEventListener('visibilitychange', resetHidden);
     return () => {
-      window.removeEventListener('keydown', onKey);
-      window.removeEventListener('keyup', onKey);
+      window.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('keyup', onKey, true);
       window.removeEventListener('blur', reset);
+      document.removeEventListener('visibilitychange', resetHidden);
     };
   }, []);
 
@@ -2338,7 +2340,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   ) => {
     const stage = containerRef.current;
     if (!stage || event.button !== 0 || !event.isPrimary || modifiersRef.current.space
-      || modifiersRef.current.ctrl || event.ctrlKey || editGestureRef.current || touchPointersRef.current.size) return;
+      || event.ctrlKey || editGestureRef.current || touchPointersRef.current.size) return;
     event.preventDefault();
     event.stopPropagation();
     const base = itemsRef.current;
@@ -2358,8 +2360,8 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     event: React.PointerEvent<HTMLElement>, id: string, fromButton: boolean, onMode: (moving: boolean) => void,
   ) => {
     const stage = containerRef.current;
-    if (!stage || event.button !== 0 || !event.isPrimary || modifiersRef.current.space
-      || modifiersRef.current.ctrl || event.ctrlKey || editGestureRef.current || touchPointersRef.current.size) return;
+    if (!stage || event.button !== 0 || !event.isPrimary
+      || (!fromButton && (modifiersRef.current.space || event.ctrlKey)) || editGestureRef.current || touchPointersRef.current.size) return;
     event.preventDefault();
     event.stopPropagation();
     stage.setPointerCapture(event.pointerId);
@@ -2373,26 +2375,20 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   }
 
   function onStagePointerDownCapture(event: React.PointerEvent<HTMLDivElement>) {
-    if ((event.target as Element).closest('.sb-compact-tile-hud')) return;
-    if (mouseGestureRef.current || editGestureRef.current) return;
-    if (event.pointerType === 'touch') return;
-    const pan = event.button === 1 || (event.button === 0
-      && (modifiersRef.current.space || modifiersRef.current.ctrl || event.ctrlKey));
-    if (!pan) return;
+    if (mouseGestureRef.current || editGestureRef.current || !wantsStagePan(event, modifiersRef.current.space)) return;
     event.preventDefault();
     event.stopPropagation();
     const stage = event.currentTarget;
     stage.focus({ preventScroll: true });
     stage.setPointerCapture(event.pointerId);
-    mouseGestureRef.current = { pointer: event.pointerId, kind: pan ? 'pan' : 'inspect', camera: cameraRef.current[board],
+    mouseGestureRef.current = { pointer: event.pointerId, kind: 'pan', camera: cameraRef.current[board],
       start: stagePoint(event.clientX, event.clientY, stage.getBoundingClientRect()) };
-    if (pan) stage.style.cursor = 'grabbing';
+    stage.style.cursor = 'grabbing';
   }
 
   function onStagePointerDown(event: React.PointerEvent<HTMLDivElement>) {
     const target = event.target as HTMLElement;
-    if (target.closest('button, a, input, textarea, select, video, [role="menu"]')
-      || editGestureRef.current || mouseGestureRef.current) return;
+    if (isStageControl(event.target) || editGestureRef.current || mouseGestureRef.current) return;
     const stage = event.currentTarget;
     const point = stagePoint(event.clientX, event.clientY, stage.getBoundingClientRect());
     if (event.pointerType !== 'touch') {
@@ -2585,6 +2581,15 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     }
   }
 
+  // Glisse generates tool buttons from its item arrays and hardcodes native titles.
+  // Transfer only those titles to the editor tooltip delegate without replacing the buttons.
+  const dockTooltipRef = React.useCallback((dock: HTMLDivElement | null) => {
+    dock?.querySelectorAll<HTMLButtonElement>('.lg-toolbar-item[title]').forEach(button => {
+      button.dataset.tooltip = button.title;
+      button.removeAttribute('title');
+    });
+  }, [board, heavyBusy]);
+
   const clipStart = worldToScreen({ x: contentBounds.x, y: contentBounds.y }, cam);
   const clipEnd = worldToScreen({ x: contentBounds.x + contentBounds.width,
     y: contentBounds.y + contentBounds.height }, cam);
@@ -2614,21 +2619,22 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
           <SegmentedControl
             className="sb-tabs"
             aria-label="Boards"
+            data-tooltip="Switch between Moodboard and Styleboard"
             items={[{ value: 'moodboard', label: 'Moodboard' }, { value: 'styleboard', label: 'Styleboard' }]}
             value={board}
             onValueChange={value => switchBoard(value as BoardKey)}
             size="lg"
           />,
           <div className="sb-canvas-size" role="group" aria-label="Canvas size">
-            <Input value={formW} aria-label="Canvas width" onValueChange={value => editCanvasDimension('w', value)} trailing="px" inputMode="numeric" className="sb-canvas-size-input" />
+            <Input value={formW} aria-label="Canvas width" data-tooltip="Canvas width" onValueChange={value => editCanvasDimension('w', value)} trailing="px" inputMode="numeric" className="sb-canvas-size-input" />
             <StyleboardIcon name="x" />
-            <Input value={formH} aria-label="Canvas height" onValueChange={value => editCanvasDimension('h', value)} trailing="px" inputMode="numeric" className="sb-canvas-size-input" />
+            <Input value={formH} aria-label="Canvas height" data-tooltip="Canvas height" onValueChange={value => editCanvasDimension('h', value)} trailing="px" inputMode="numeric" className="sb-canvas-size-input" />
           </div>,
-          <Button size="sm" className="sb-recalc-button" tint="#f4cb65" aria-label="Recalc canvas size" onClick={applyCanvasSize}>Recalc</Button>,
+          <Button size="sm" className="sb-recalc-button" tint="#f4cb65" aria-label="Recalc canvas size" data-tooltip="Apply the artboard dimensions" onClick={applyCanvasSize}>Recalc</Button>,
           <Glass className="sb-zoom-control" role="group" aria-label="Canvas zoom">
-            <button type="button" aria-label="Zoom out" onClick={() => zoomAt(1 / 1.1)}><StyleboardIcon name="zoomOut" /></button>
+            <button type="button" aria-label="Zoom out" data-tooltip="Zoom out" onClick={() => zoomAt(1 / 1.1)}><StyleboardIcon name="zoomOut" /></button>
             <output aria-label="Zoom level">{scale < 0.01 ? Math.round(scale * 10000) / 100 : Math.round(scale * 100)}%</output>
-            <button type="button" aria-label="Zoom in" onClick={() => zoomAt(1.1)}><StyleboardIcon name="zoomIn" /></button>
+            <button type="button" aria-label="Zoom in" data-tooltip="Zoom in" onClick={() => zoomAt(1.1)}><StyleboardIcon name="zoomIn" /></button>
           </Glass>,
         ]}
       />
@@ -2640,9 +2646,10 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
       <Toolbar
         className="sb-tool-dock"
         aria-label="Board tools"
+        ref={dockTooltipRef}
         items={[
           <div className="sb-add-media-slot">
-            <Button className="sb-add-media-button" {...{ popovertarget: 'sb-add-media-options' }} onClick={event => {
+            <Button className="sb-add-media-button" data-tooltip="Add media" {...{ popovertarget: 'sb-add-media-options' }} onClick={event => {
               const anchor = event.currentTarget.getBoundingClientRect();
               const dockTop = event.currentTarget.closest('.sb-dock-position')?.getBoundingClientRect().top ?? anchor.top;
               const popover = mediaPopoverRef.current;
@@ -2654,8 +2661,8 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
             </Button>
             <div ref={mediaPopoverRef} id="sb-add-media-options" {...{ popover: 'auto' }} className="sb-media-popover" role="group" aria-label="Add media options">
               <Glass variant="regular" className="sb-media-popover-surface">
-                <button type="button" onClick={() => { mediaPopoverRef.current?.hidePopover(); mediaFileInputRef.current?.click(); }}><StyleboardIcon name="image" /> Upload image or video</button>
-                <button type="button" onClick={() => { mediaPopoverRef.current?.hidePopover(); void pasteImageFromClipboard(); }}><StyleboardIcon name="clipboard" /> Paste image from clipboard</button>
+                <button type="button" data-tooltip="Upload image or video" onClick={() => { mediaPopoverRef.current?.hidePopover(); mediaFileInputRef.current?.click(); }}><StyleboardIcon name="image" /> Upload image or video</button>
+                <button type="button" data-tooltip="Paste image from clipboard" onClick={() => { mediaPopoverRef.current?.hidePopover(); void pasteImageFromClipboard(); }}><StyleboardIcon name="clipboard" /> Paste image from clipboard</button>
               </Glass>
             </div>
             <input ref={mediaFileInputRef} type="file" accept="image/*,video/mp4,video/webm,video/ogg,video/quicktime" hidden onChange={async event => { const input = event.currentTarget; const file = input.files?.[0]; input.value = ''; if (file) await addImageBlob(file); }} />
@@ -2665,9 +2672,9 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
             ? [{ label: heavyBusy ? 'Collecting…' : 'Collect', icon: <StyleboardIcon name="combine" />, disabled: heavyBusy || heavyCooldown, onSelect: () => runHeavy('collect', collectFill) }]
             : [{ label: heavyBusy ? 'Shuffling…' : 'Shuffle', icon: <span className="sb-shuffle-button-label"><StyleboardIcon name="shuffle" />{heavyBusy ? 'Shuffling…' : 'Shuffle'}</span>, disabled: heavyBusy || heavyCooldown, onSelect: shuffleFill }],
           board === 'moodboard' && <Glass className="sb-intensity-control" role="group" aria-label="Shuffle intensity">
-            <button type="button" aria-label="Decrease shuffle intensity by 10" disabled={moodShuffleIntensity === 0} onClick={() => { setIntensityDraft(null); setMoodShuffleIntensity(value => Math.max(0, value - 10)); }}><StyleboardIcon name="minus" /></button>
-            <input type="text" inputMode="numeric" aria-label="Shuffle intensity value" value={intensityDraft ?? String(moodShuffleIntensity)} onChange={event => setIntensityDraft(event.currentTarget.value)} onBlur={event => { if (intensityDraft !== null) commitIntensityDraft(event.currentTarget.value); }} onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); event.currentTarget.blur(); } }} />
-            <button type="button" aria-label="Increase shuffle intensity by 10" disabled={moodShuffleIntensity === 100} onClick={() => { setIntensityDraft(null); setMoodShuffleIntensity(value => Math.min(100, value + 10)); }}><StyleboardIcon name="plus" /></button>
+            <button type="button" aria-label="Decrease shuffle intensity by 10" data-tooltip="Decrease shuffle intensity by 10" disabled={moodShuffleIntensity === 0} onClick={() => { setIntensityDraft(null); setMoodShuffleIntensity(value => Math.max(0, value - 10)); }}><StyleboardIcon name="minus" /></button>
+            <input type="text" inputMode="numeric" aria-label="Shuffle intensity value" data-tooltip="Set shuffle intensity from 0 to 100" value={intensityDraft ?? String(moodShuffleIntensity)} onChange={event => setIntensityDraft(event.currentTarget.value)} onBlur={event => { if (intensityDraft !== null) commitIntensityDraft(event.currentTarget.value); }} onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); event.currentTarget.blur(); } }} />
+            <button type="button" aria-label="Increase shuffle intensity by 10" data-tooltip="Increase shuffle intensity by 10" disabled={moodShuffleIntensity === 100} onClick={() => { setIntensityDraft(null); setMoodShuffleIntensity(value => Math.min(100, value + 10)); }}><StyleboardIcon name="plus" /></button>
           </Glass>,
           board === 'styleboard' && <Button size="sm" icon={<StyleboardIcon name="download" />}
             data-design-mode={designMode} data-glisse-refraction={designMode === 'design' ? 'off' : undefined}
@@ -2675,10 +2682,11 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
             className={designMode === 'archive' ? 'sb-recalc-button sb-design-export' : 'sb-design-export'}
             disabled={exportingBoard || !hasApprovedStyleboardReferences(board, items)}
             aria-busy={exportingBoard} aria-label={designMode === 'design' ? 'Generate design.md from approved media' : 'Download ZIP of approved media and links'}
-            data-tooltip={designStatus.state === 'daily' ? 'Design generation resets at midnight UTC' : undefined}
+            data-tooltip={exportingBoard ? 'Preparing export' : designMode === 'design' ? 'Generate design.md from approved media'
+              : designStatus.state === 'daily' ? 'Download ZIP. Design generation resets at midnight UTC.' : 'Download ZIP of approved media and links'}
             onClick={exportApprovedDesign}>{designMode === 'design' ? 'design.md' : '.zip'}</Button>,
-          <Button size="sm" className="sb-reset-button" onClick={resetView}>Reset view</Button>,
-          <Button className="sb-glisse-save" aria-label={savingBoard ? 'Saving board to database' : cloudEnabled ? 'Save board to database' : 'Save board on this device'} data-tooltip={savingBoard ? 'Saving board' : 'Save board to database'} disabled={savingBoard} aria-busy={savingBoard} onClick={saveBoardToCloud} tint="#30d158" loading={savingBoard}>Save</Button>,
+          <Button size="sm" className="sb-reset-button" data-tooltip="Reset the artboard view" onClick={resetView}>Reset view</Button>,
+          <Button className="sb-glisse-save" aria-label={savingBoard ? 'Saving board to database' : cloudEnabled ? 'Save board to database' : 'Save board on this device'} data-tooltip={savingBoard ? 'Saving board' : cloudEnabled ? 'Save board to database' : 'Save board on this device'} disabled={savingBoard} aria-busy={savingBoard} onClick={saveBoardToCloud} tint="#30d158" loading={savingBoard}>Save</Button>,
         ]}
       />
 
@@ -2701,7 +2709,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
           if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)
             && !compactHudHostRef.current?.contains(event.relatedTarget)) focusedTileRef.current = null;
         }}
-        onContextMenu={event => { if (modifiersRef.current.ctrl || event.ctrlKey) event.preventDefault(); }}
+        onContextMenu={event => { if (event.ctrlKey && !isStageControl(event.target)) event.preventDefault(); }}
         onPointerDownCapture={onStagePointerDownCapture}
         onPointerDown={onStagePointerDown}
         onPointerMove={onStagePointerMove}
