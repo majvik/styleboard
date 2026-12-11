@@ -2761,15 +2761,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
 
       >
         <div className="sb-artboard-surface" style={{ clipPath: artboardClip }}>
-          <div className="sb-canvas-window" aria-hidden="true"
-            style={{
-              backgroundImage: GRID * scale < 4 ? 'none' : undefined,
-              backgroundSize: `${GRID * scale}px ${GRID * scale}px`,
-              backgroundPosition: `${tx}px ${ty}px`,
-              '--grid-dot': `${scale}px`,
-            } as React.CSSProperties}>
-            <ReactiveDots viewportRef={containerRef} spacing={GRID * scale} radius={scale} tx={tx} ty={ty} />
-          </div>
+          <ReactiveDots viewportRef={containerRef} tx={tx} ty={ty} />
           <ViewportOverview rects={overviewRects} width={viewport.width} height={viewport.height} />
           <div className="sb-canvas absolute left-0 top-0" style={{
             transform: `translate(${tx}px, ${ty}px) scale(${scale})`,
