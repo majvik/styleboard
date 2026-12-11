@@ -1356,7 +1356,7 @@ function AppInner() {
     ? { gridWidth: W, gridHeight: H, pixelWidth: canvasW, pixelHeight: canvasH } : undefined,
     [board, W, H, canvasW, canvasH]);
   const { visibleTiles, viewport, mediaTileIds, overviewRects, pickTileAt, getTileDisplayExtent } =
-    useVisibleTiles(displayItems, cam, GRID, containerRef, selectedId, effectiveMediaKind, activeMediaId, contentBounds, board, displayEdge);
+    useVisibleTiles(displayItems, cam, GRID, containerRef, selectedId, effectiveMediaKind, activeMediaId, contentBounds, board, displayEdge, board === "moodboard");
   const touchPointersRef = useRef(new Map<number, StagePoint>());
   const touchGestureRef = useRef<StageTouch | null>(null);
   const touchMovedRef = useRef(false);
@@ -2763,6 +2763,7 @@ const Tile = React.memo(function Tile({
       onPointerLeave={() => setHovered(false)}
       data-selected={selected}
       data-tile-id={item.id}
+      data-approved={isMoodboard && item.approved ? "true" : undefined}
       data-swap-target={swapTarget ? '' : undefined}
       data-compact-hud={compactHud ? 'true' : undefined}
       tabIndex={0}
@@ -2815,12 +2816,6 @@ const Tile = React.memo(function Tile({
 
       {!isMoodboard && item.approved && (
         <div className="pointer-events-none absolute -right-8 top-4 rotate-45 bg-emerald-500 text-emerald-950 text-[10px] font-bold px-8 py-1 shadow z-20">APPROVED</div>
-      )}
-
-      {/* Внутренняя зелёная обводка для moodboard */}
-      {isMoodboard && item.approved && (
-        <div className="absolute inset-0 pointer-events-none z-[5]"
-             style={{ boxShadow: 'inset 0 0 0 4px rgba(16,185,129,1)' }} />
       )}
 
       <div className="w-full h-full relative">

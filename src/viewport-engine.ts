@@ -3,6 +3,7 @@ import type { TileMediaBounds } from './tile-media';
 
 export type Point = { x: number; y: number };
 export type WorldRect = Point & { width: number; height: number };
+export type OverviewRect = WorldRect & { approval?: WorldRect | Point };
 export type Camera = { scale: number; tx: number; ty: number };
 export type ViewportSize = { width: number; height: number };
 export type ArtboardEdgeProjection = {
@@ -127,6 +128,7 @@ type ViewportSnapshotKey = {
   contentBounds?: WorldRect;
   sceneKey?: string;
   displayEdgeKey?: string;
+  showApproval?: boolean;
 };
 
 /** A transitional frame may reuse its render plan and media eligibility only as one snapshot. */
@@ -135,6 +137,7 @@ export function mayReuseViewportSnapshot(previous: ViewportSnapshotKey, next: Vi
   const b = next.contentBounds;
   return previous.sceneKey === next.sceneKey && previous.cell === next.cell
     && previous.displayEdgeKey === next.displayEdgeKey
+    && previous.showApproval === next.showApproval
     && previous.camera.scale === next.camera.scale && previous.camera.tx === next.camera.tx
     && previous.camera.ty === next.camera.ty && previous.viewport.width === next.viewport.width
     && previous.viewport.height === next.viewport.height
@@ -185,7 +188,7 @@ function queryBounds(rect: WorldRect, cell: number) {
 }
 
 /** Grid-space R-tree. Changing the camera or non-geometry metadata does not rebuild it. */
-export class ViewportTileIndex<T extends TileMediaBounds> {
+export class ViewportTileIndex<T extends TileMediaBounds & { approved?: boolean }> {
   private readonly tree = new RBush<Entry<T>>();
   private entries = new Map<string, Entry<T>>();
 
@@ -236,7 +239,7 @@ export class ViewportTileIndex<T extends TileMediaBounds> {
     return { visibleWorldRect, entries: this.tree.search(queryBounds(visibleWorldRect, cell)) };
   }
 
-  scene(options: SceneOptions): { detail: T[]; overview: WorldRect[] } {
+  scene(options: SceneOptions): { detail: T[]; overview: OverviewRect[] } {
     const view = this.candidates(options);
     if (!view) return { detail: [], overview: [] };
     const { camera, viewport, cell, selectedId, activeMediaId, previousDetailIds } = options;
@@ -263,11 +266,11 @@ export class ViewportTileIndex<T extends TileMediaBounds> {
     // Sort only the bounded DOM selection, preserving stacking order from the underlying board.
     detail.sort((a, b) => a.entry.order - b.entry.order);
     const detailIds = new Set(detail.map(value => value.entry.item.id));
-    const overview: WorldRect[] = [];
+    const overview: OverviewRect[] = [];
     const columns = Math.max(1, Math.min(OVERVIEW_RECT_LIMIT,
       Math.floor(Math.sqrt(OVERVIEW_RECT_LIMIT * viewport.width / viewport.height))));
     const rows = Math.max(1, Math.floor(OVERVIEW_RECT_LIMIT / columns));
-    const buckets = new Map<number, WorldRect>();
+    const buckets = new Map<number, OverviewRect>();
     for (const entry of view.entries) {
       if (detailIds.has(entry.item.id)) continue;
       const x = Math.max(left, entry.minX * unit + camera.tx);
@@ -277,16 +280,28 @@ export class ViewportTileIndex<T extends TileMediaBounds> {
       const width = maxX - x;
       const height = maxY - y;
       if (!(width > 0 && height > 0)) continue;
+      const approved = options.showApproval && entry.item.approved === true;
       if (view.entries.length - detail.length <= OVERVIEW_RECT_LIMIT) {
-        overview.push({ x, y, width, height });
+        const rect: OverviewRect = { x, y, width, height };
+        if (approved) rect.approval = {
+          x: entry.minX * unit + camera.tx, y: entry.minY * unit + camera.ty,
+          width: (entry.maxX - entry.minX) * unit, height: (entry.maxY - entry.minY) * unit,
+        };
+        overview.push(rect);
         continue;
       }
       const col = Math.min(columns - 1, Math.max(0, Math.floor((x + width / 2) * columns / viewport.width)));
       const row = Math.min(rows - 1, Math.max(0, Math.floor((y + height / 2) * rows / viewport.height)));
       const key = row * columns + col;
       const prior = buckets.get(key);
-      if (!prior) buckets.set(key, { x, y, width, height });
-      else {
+      if (!prior) {
+        const rect: OverviewRect = { x, y, width, height };
+        if (approved) rect.approval = { x: x + width / 2, y: y + height / 2 };
+        buckets.set(key, rect);
+      } else {
+        // A mixed bucket represents many tiles. Mark one approved tile's location,
+        // not the bucket perimeter (which would incorrectly mark its neighbors).
+        if (approved && !prior.approval) prior.approval = { x: x + width / 2, y: y + height / 2 };
         const nextX = Math.min(prior.x, x);
         const nextY = Math.min(prior.y, y);
         prior.width = Math.max(prior.x + prior.width, maxX) - nextX;

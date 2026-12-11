@@ -597,10 +597,22 @@ button:focus-visible, input:focus-visible, label:has(input[type="file"]:focus-vi
   .sb-app svg.sb-control-icon { transition: none; }
 }
 
-.sb-tile[data-selected="true"]::after {
+/* Approval owns the outer perimeter; focus and swap feedback are drawn inside it. */
+.sb-artboard-surface { --sb-approved-color: #10b981; }
+.sb-tile[data-approved="true"] { --sb-approval-width: max(4px, calc(2 * var(--tile-px))); }
+.sb-tile[data-approved="true"]::before {
   content: "";
   position: absolute;
   inset: 0;
+  border: var(--sb-approval-width) solid var(--sb-approved-color);
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 8;
+}
+.sb-tile[data-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: var(--sb-approval-width, 0px);
   border: calc(2 * var(--tile-px)) solid #82c8ff;
   border-radius: inherit;
   pointer-events: none;
@@ -741,7 +753,7 @@ button:focus-visible, input:focus-visible, label:has(input[type="file"]:focus-vi
 .sb-tile[data-swap-target]::after {
   content: "";
   position: absolute;
-  inset: 0;
+  inset: var(--sb-approval-width, 0px);
   z-index: 8;
   border: calc(2 * var(--tile-px)) solid #82c8ff;
   background: rgb(130 200 255 / .15);

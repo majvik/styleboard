@@ -1,12 +1,12 @@
 import { useLayoutEffect, useRef } from 'react';
-import type { WorldRect } from './viewport-engine';
+import type { OverviewRect } from './viewport-engine';
 
 const MAX_BACKING_PIXELS = 4_194_304;
 const MAX_BACKING_SIDE = 4096;
 
 /** One raster backing surface of viewport size, never artboard size. No media or controls. */
 export function ViewportOverview({ rects, width, height }: {
-  rects: readonly WorldRect[];
+  rects: readonly OverviewRect[];
   width: number;
   height: number;
 }) {
@@ -24,10 +24,21 @@ export function ViewportOverview({ rects, width, height }: {
     if (!context) return;
     context.setTransform(pixelWidth / width, 0, 0, pixelHeight / height, 0, 0);
     context.clearRect(0, 0, width, height);
-    context.fillStyle = getComputedStyle(canvas).getPropertyValue('--sb-overview-fill').trim() || 'rgba(255,255,255,.18)';
+    const style = getComputedStyle(canvas);
+    context.fillStyle = style.getPropertyValue('--sb-overview-fill').trim() || 'rgba(255,255,255,.18)';
     for (const rect of rects) {
       // Preserve silhouettes smaller than one logical CSS pixel while still clipping to the surface.
       context.fillRect(rect.x, rect.y, Math.max(rect.width, 1), Math.max(rect.height, 1));
+    }
+    context.fillStyle = context.strokeStyle = style.getPropertyValue('--sb-approved-color').trim() || '#10b981';
+    context.lineWidth = 1;
+    for (const { approval: marker } of rects) {
+      if (!marker) continue;
+      if ('width' in marker && Math.min(marker.width, marker.height) >= 2) {
+        context.strokeRect(marker.x + .5, marker.y + .5, marker.width - 1, marker.height - 1);
+      } else {
+        context.fillRect(marker.x, marker.y, 1, 1);
+      }
     }
   }, [height, rects, width]);
 
