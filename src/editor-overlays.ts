@@ -43,3 +43,13 @@ export function placeCompactTileControls(tile: StageFrame, frame: StageFrame): S
     y: clamp(preferred, frame.y, farY - height), width, height,
   };
 }
+
+/** Preserve the usual centered height and zoom; only the initial x origin may differ. */
+export function artboardStartCamera(frame: StageFrame, artboard: { width: number; height: number },
+  scale: number, leftAligned: boolean) {
+  return {
+    scale,
+    tx: leftAligned ? frame.x : frame.x + (frame.width - artboard.width * scale) / 2,
+    ty: frame.y + (frame.height - artboard.height * scale) / 2,
+  };
+}

@@ -1,8 +1,8 @@
-import { placeTile } from './placement';
+import { placeStyleboardTile, placeTile } from './placement';
 import { CANVAS_RATIO, MAX_ARTBOARD_SIDE, canvasFromCloud, canvasToCloud, containingCanvas, fitsCanvas,
   mergeCanvasSizes, needsModernArtboard, proportionalSize, sameCanvasSize, validCanvasSize, type CanvasSize } from './editor-artboard';
 import { createPortal } from 'react-dom';
-import { frameBetweenChrome, placeCompactTileControls, type StageFrame } from './editor-overlays';
+import { artboardStartCamera, frameBetweenChrome, placeCompactTileControls, type StageFrame } from './editor-overlays';
 import { copyTileLink, copyTileMedia } from './media-clipboard';
 import { shuffleMoodboardToFill } from './shuffle';
 import { LARGE_MOODBOARD_THRESHOLD, layoutLargeMoodboard, partitionMoodboardShuffleSlots } from './mood-layout';
@@ -903,7 +903,7 @@ function AppInner() {
 
       // — styleboard как было —
       console.time('place');
-      const pos = placeTile(prev, gw, gh, curW, curH, GUTTER);
+      const pos = placeStyleboardTile(prev, gw, gh, curW, curH, GUTTER);
       console.timeEnd('place');
       if (!pos) { showToast('Canvas size is limited', 'err'); return prev; }
       const it: SBItem = { id, url, kind: mediaKind, gx: pos.gx, gy: pos.gy, gw, gh, approved: false, board: boardRef.current };
@@ -1079,11 +1079,13 @@ function AppInner() {
   }));
   const cameraRef = useRef(cameraByBoard);
   const initializedCameraRef = useRef<Record<BoardKey, boolean>>({ moodboard: false, styleboard: false });
+  const initialStyleboardEmptyRef = useRef(false);
   const cam = cameraByBoard[board];
   const { scale, tx, ty } = cam;
 
   function setCam(patch: Partial<BoardCamera>) {
     initializedCameraRef.current[board] = true;
+    if (board === 'styleboard') initialStyleboardEmptyRef.current = false;
     const previous = cameraRef.current[board];
     const next = { ...previous, ...patch };
     if (previous.scale === next.scale && previous.tx === next.tx && previous.ty === next.ty) return;
@@ -1321,7 +1323,8 @@ function AppInner() {
     setBoardCanvas(board, size);
     if (!current.length || layout !== current) {
       const currentCam = cameraRef.current[board];
-      setCam({ tx: currentCam.tx + (canvasW - size.w) * currentCam.scale / 2,
+      setCam({ tx: board === 'styleboard' && !current.length ? currentCam.tx
+        : currentCam.tx + (canvasW - size.w) * currentCam.scale / 2,
         ty: currentCam.ty + (canvasH - size.h) * currentCam.scale / 2 });
     }
     showToast('Canvas updated', 'ok');
@@ -1375,8 +1378,12 @@ function AppInner() {
     const frame = measureChromeFrame();
     if (!frame?.width || !frame.height) return;
     const scale = window.matchMedia('(max-width: 680px), (pointer: coarse)').matches ? 0.42 : 1;
-    setCam({ scale, tx: frame.x + frame.width / 2 - canvasW * scale / 2,
-      ty: frame.y + frame.height / 2 - canvasH * scale / 2 });
+    const initialStyleboard = board === 'styleboard'
+      && (!initializedCameraRef.current.styleboard || initialStyleboardEmptyRef.current);
+    const first = board === 'styleboard' ? items[0] : undefined;
+    const leftAligned = board === 'styleboard' && (!first || first.gx === 0);
+    setCam(artboardStartCamera(frame, { width: canvasW, height: canvasH }, scale, leftAligned));
+    if (board === 'styleboard') initialStyleboardEmptyRef.current = initialStyleboard && !first;
   }
 
 
@@ -1389,8 +1396,12 @@ function AppInner() {
   }
 
   useLayoutEffect(() => {
-    if (!initializedCameraRef.current[board] && chromeFrame?.width && chromeFrame.height) resetView();
-  }, [board, chromeFrame]);
+    if (itemsBoard !== board || !chromeFrame?.width || !chromeFrame.height) return;
+    if (!initializedCameraRef.current[board]) resetView();
+    // A verified cloud layout may arrive after an initially empty local board.
+    // Reframe once, but never override a camera the user has already moved.
+    else if (board === 'styleboard' && initialStyleboardEmptyRef.current && items.length) resetView();
+  }, [board, itemsBoard, chromeFrame, items.length]);
 
   useLayoutEffect(() => {
     if (activeMediaId && !mediaTileIds.has(activeMediaId)) {
@@ -1959,7 +1970,7 @@ function AppInner() {
       // — styleboard: только snake-packed, без site-спец.логики —
       // gw/gh уже посчитаны (для image/video — через cellsFromPxNoCrop)
       console.time('place');
-      const pos = placeTile(prev, gw, gh, curW, curH, GUTTER);
+      const pos = placeStyleboardTile(prev, gw, gh, curW, curH, GUTTER);
       console.timeEnd('place');
       if (!pos) { console.warn('[styleboard] no space'); showToast('Canvas size is limited', 'err'); return prev; }
       const it: SBItem = { id: uid(), url: trimmed, kind, gx: pos.gx, gy: pos.gy, gw, gh, approved: false, board: boardRef.current };
