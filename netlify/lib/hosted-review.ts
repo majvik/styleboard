@@ -38,13 +38,13 @@ const hosted = 'sb_hosted_workspaces_v1';
 // Recheck against the database clock inside SQL, not just when a request
 // started. The bound value also covers a server clock ahead of the database.
 const cutoff = "MAX(?, CAST(ROUND((julianday('now') - 2440587.5)*86400000) AS INTEGER))";
-const issue = (guard:string) => `INSERT INTO ${table}
+const issue = (guard:string,quotaGuard:string) => `INSERT INTO ${table}
   (workspace_id,read_hash,revoke_hash,scope,include_private,created_at,expires_at)
   SELECT ?,?,?,?,?,?,? FROM ${hosted} AS w WHERE w.id=? AND w.revision=?
     AND NOT EXISTS (SELECT 1 FROM ${table} WHERE workspace_id=w.id AND revoked_at IS NULL AND expires_at>${cutoff})
     AND (SELECT COUNT(*) FROM ${table} WHERE workspace_id=w.id AND created_at>?)<8
-    AND (SELECT COUNT(*) FROM ${table} WHERE created_at>?)<48
-    AND (SELECT COUNT(*) FROM ${table} WHERE revoked_at IS NULL AND expires_at>${cutoff})<128
+    AND (SELECT COUNT(*) FROM ${table} AS quota WHERE quota.created_at>? ${quotaGuard})<48
+    AND (SELECT COUNT(*) FROM ${table} AS quota WHERE quota.revoked_at IS NULL AND quota.expires_at>${cutoff} ${quotaGuard})<128
   ${guard} RETURNING id`;
 const load = (guard:string) => `SELECT w.id AS workspace_id,w.revision,w.snapshot,l.scope,l.include_private,l.expires_at
   FROM ${table} AS l JOIN ${hosted} AS w ON w.id=l.workspace_id
@@ -163,10 +163,12 @@ function reviewURL(raw: unknown) {
   try {
     const url = new URL(raw);
     const host = url.hostname;
+    const path = decodeURIComponent(url.pathname);
     if (url.protocol !== 'https:' || url.username || url.password || url.port || isIP(host) ||
       !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}$/i.test(host)
       || /\.(?:localhost|local|internal|intranet|lan|home|localdomain|test|invalid|onion|arpa)$/i.test(host)
-      || /(?:^|\/)(?:private|signed|auth|credentials?|tokens?|access[-_]?token|api[-_]?key)(?:\/|$)/i.test(decodeURIComponent(url.pathname))) return '';
+      || /(?:^|\/)(?:private|signed|auth|credentials?|tokens?|access[-_]?token|api[-_]?key|password|secret|signature)(?:[=/]|$)/i.test(path)
+      || /(?:^|\/)[A-Za-z0-9_-]{48,}(?:[./]|$)/.test(path) || /[\x00-\x1f\x7f]/.test(path)) return '';
     return url.href;
   } catch { return ''; }
 }
@@ -202,10 +204,16 @@ export function createHostedReview({ query, now = Date.now, anchorId }: { query:
   // publication and mutation additionally checks deployment membership in SQL.
   if (anchorId!==undefined && !validID(anchorId, WORKSPACE_ID)) throw unavailable();
   const guard = (column:string) => anchorId
-    ? ` AND EXISTS (SELECT 1 FROM sb_hosted_members_v1 m WHERE m.workspace_id=${column} AND m.anchor_id=? AND m.archived=0)` : '';
+    ? ` AND EXISTS (SELECT 1 FROM sb_hosted_members_v1 m WHERE m.workspace_id=${column} AND m.anchor_id=? AND m.archived=0
+        AND EXISTS (SELECT 1 FROM sb_hosted_members_v1 a JOIN ${hosted} aw ON aw.id=a.workspace_id
+          WHERE a.workspace_id=m.anchor_id AND a.anchor_id=a.workspace_id AND a.archived=0))` : '';
   const bound = (args:unknown[]) => anchorId ? [...args,anchorId] : args;
   const checkLink=check(guard('w.id')), loadLink=load(guard('w.id'));
-  const saveLink=persist(guard(hosted+'.id')), publishLink=issue(guard('w.id')), closeLink=revokeSql(guard(table+'.workspace_id'));
+  const saveLink=persist(guard(hosted+'.id')), closeLink=revokeSql(guard(table+'.workspace_id'));
+  // Digest uniqueness is database-wide, but one deployment must not consume
+  // another deployment's Review publication budget in a shared database.
+  const quotaGuard = anchorId ? ' AND EXISTS (SELECT 1 FROM sb_hosted_members_v1 m WHERE m.workspace_id=quota.workspace_id AND m.anchor_id=?)' : '';
+  const publishLink=issue(guard('w.id'),quotaGuard);
   let ready: Promise<unknown> | undefined;
   const run: Query = async (sql, args) => {
     try {
@@ -247,7 +255,8 @@ export function createHostedReview({ query, now = Date.now, anchorId }: { query:
         + (anchorId ? ` AND workspace_id IN (SELECT workspace_id FROM sb_hosted_members_v1 WHERE anchor_id=?)` : ''),
         bound([at,at-DAY]));
       const [created] = await run(publishLink,bound([workspaceId,keyHash(readKey),keyHash(revokeKey),JSON.stringify(scope),
-        options.includePrivateMedia ? 1 : 0,at,expiry,workspaceId,options.revision,at,at-DAY,at-DAY,at]));
+        options.includePrivateMedia ? 1 : 0,at,expiry,workspaceId,options.revision,at,at-DAY,
+        ...bound([at-DAY]),...bound([at])]));
       if (!created) {
         const [current] = await run(`SELECT revision FROM ${hosted} WHERE id=?`+guard(hosted+'.id'),bound([workspaceId]));
         if (!current) throw missing();

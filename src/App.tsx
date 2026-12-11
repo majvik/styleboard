@@ -818,7 +818,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     });
   }
   function saveWorkspaceData(key:string,value:string) {
-    const status=workspaceDisk.write(key,value);
+    const status=hostedDraft&&!hostedDraft.isCurrent()?'conflict':workspaceDisk.write(key,value);
     markLocalSave(key,status);
     return status==='saved';
   }
@@ -830,13 +830,14 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
       for (const key of ['styleboard:'+board, 'sb:canvas:'+board]) {
-        if ((event.key===null || event.key===(mediaScope?'sb:hosted-v1:'+mediaScope+':':'')+projectStorageKey(projectId,key)) && workspaceDisk.stale(key))
-          markLocalSave(key,'conflict');
+        const changedHostedDraft=hostedDraft&&hostedDraft.isRelatedStorageEvent(event.key)&&!hostedDraft.isCurrent();
+        const changedLocalDraft=!hostedDraft&&(event.key===null || event.key===(mediaScope?'sb:hosted-v1:'+mediaScope+':':'')+projectStorageKey(projectId,key))&&workspaceDisk.stale(key);
+        if(changedHostedDraft||changedLocalDraft)markLocalSave(key,'conflict');
       }
     };
     window.addEventListener('storage',onStorage);
     return () => window.removeEventListener('storage',onStorage);
-  },[board,projectId,workspaceDisk,mediaScope]);
+  },[board,projectId,workspaceDisk,mediaScope,hostedDraft]);
   const compactEditor = React.useSyncExternalStore(subscribeCompactEditor, compactEditorMatches, () => false);
   const tablet = React.useSyncExternalStore(subscribeTabletEditor, tabletEditorMatches, () => false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -1503,7 +1504,10 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
       const boardData=(key:BoardKey)=>{
         const fallback=key==='moodboard'?{w:3840,h:2160}:{w:3840,h:3840};
         const currentBoard=isCurrent && boardRef.current===key;
-        if (recovery) return currentBoard ? {canvas:canvasByBoardRef.current[key],items:backupItems(itemsRef.current)} : {canvas:fallback,items:[]};
+        if (recovery && !hosted) return currentBoard ? {canvas:canvasByBoardRef.current[key],items:backupItems(itemsRef.current)} : {canvas:fallback,items:[]};
+        // A hosted conflict can affect edits on both boards. The inactive
+        // board comes from the current tab's draft, never the other tab.
+        if (recovery && currentBoard) return {canvas:canvasByBoardRef.current[key],items:backupItems(itemsRef.current)};
         try {
           const source=localStorage.getItem(projectStorageKey(localId,'styleboard:'+key));
           const stored=parseSavedBackupBoard(source) as SBItem[];
@@ -1547,7 +1551,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
       if (!workspaceLive.current) return;
       const base=source.name.replace(/[^\p{L}\p{N}._-]+/gu,'-').slice(0,64) || 'project';
       offerBackupDownload(result.blob,base+'.styleboard.zip');
-      showToast(recovery ? 'Recovery ZIP prepared for the current board only.'
+      showToast(recovery ? (hosted?'Recovery ZIP prepared for both boards in this tab.':'Recovery ZIP prepared for the current board only.')
         : 'Backup prepared. Download ZIP keeps local originals and external references.', 'ok');
     } catch(error) {
       showToast(error instanceof ProjectBackupError ? error.message : 'Could not prepare a complete backup.', 'err');
@@ -2061,7 +2065,8 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
       const code=error instanceof HostedRequestError?error.code:'unavailable';
       showToast(code==='protected_workspace'?'This workspace is protected.'
         :code==='stale_revision'||code==='catalog_changed'?'The cloud workspace changed. Reopen Projects and try again.'
-        :'The cloud workspace action did not complete. Your local draft is kept.', 'err');
+        :code==='timeout'?'No confirmation arrived. Reopen Projects to check before retrying. Your draft is kept.'
+        :'Could not confirm the cloud workspace action. Your local draft is kept.', 'err');
     }
   }
 
@@ -2199,12 +2204,15 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     hostedOperation.current=true;setHostedBusy(true);
     const target=boardRef.current,sampling=itemsRef.current;
     try{
-      const localCanvas=canvasByBoardRef.current[target];
+      if(!hostedDraft.isCurrent())throw new HostedRequestError('local_draft_conflict',409);
+      const canvases=canvasByBoardRef.current;
+      const localCanvas=canvases[target];
       if(!saveBoard(target,sampling,projectId)||!saveWorkspaceData('sb:canvas:'+target,JSON.stringify({version:2,...localCanvas})))
         throw new HostedRequestError('local_draft_unsaved',409);
+      const baseRevision=hostedDraft.revision(), draftVersion=hostedDraft.version();
       const boards={} as HostedWorkspace['boards'];
       for(const key of HOSTED_BOARDS){
-        const size=canvasByBoardRef.current[key];
+        const size=canvases[key];
         // Do not use the editor's forgiving empty-on-corruption loader for a cloud replacement.
         const stored=localStorage.getItem(projectStorageKey(projectId,'styleboard:'+key));
         const items=key===target?sampling:parseSavedBackupBoard(stored) as SBItem[];
@@ -2215,25 +2223,35 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
           return staged?{...item,url:'',mediaKey:staged}:{...item};
         })};
       }
-      const output=await buildHostedSave(boards,id=>idbGetBlob(id,mediaScope),blob=>hostedUpload(hosted,blob));
+      const output=await buildHostedSave(boards,id=>idbGetBlob(id,mediaScope),blob=>{
+        if(!workspaceLive.current||!hostedDraft.isCurrent())throw new HostedRequestError('local_draft_conflict',409);
+        return hostedUpload(hosted,blob);
+      });
       for(const key of HOSTED_BOARDS)for(let i=0;i<output[key].items.length;i++){
         const original=boards[key].items[i], saved=output[key].items[i];
         if(original.url.startsWith('idb://')&&saved.mediaKey)uploadCache.current.set(original.url,saved.mediaKey);
       }
-      const {workspace}=await hostedRequest<{workspace:HostedWorkspace}>('save',
-        {baseRevision:hostedDraft.revision(),boards:output},undefined,hosted.workspace.workspaceId);
       if(!workspaceLive.current)return;
-      if(!workspace||!Number.isSafeInteger(workspace.revision))throw new HostedRequestError('unavailable',503);
-      const unchanged=boardRef.current===target&&itemsRef.current===sampling;
+      if(!hostedDraft.isCurrent())throw new HostedRequestError('local_draft_conflict',409);
+      const {workspace}=await hostedRequest<{workspace:HostedWorkspace}>('save',
+        {baseRevision,boards:output},undefined,hosted.workspace.workspaceId);
+      if(!workspaceLive.current)return;
+      if(!checkHostedWorkspace(workspace)||workspace.workspaceId!==hosted.workspace.workspaceId||workspace.revision!==baseRevision+1)
+        throw new HostedRequestError('uncertain_save',503);
+      const unchanged=boardRef.current===target&&itemsRef.current===sampling
+        &&canvasByBoardRef.current===canvases&&hostedDraft.version()===draftVersion;
       const revisionSaved=hostedDraft.setRevision(workspace.revision,unchanged);
       void onHostedRefresh?.().catch(()=>undefined);
-      showToast(revisionSaved?'Saved to the cloud workspace.':'Saved to cloud. This browser could not save the new draft revision.',
-        revisionSaved?'ok':'err');
+      showToast(!revisionSaved?'Saved to cloud. The browser could not update the local draft revision. Download a recovery backup.'
+        :unchanged?'Saved to the cloud workspace.':'Saved the earlier snapshot. Later edits still need to be saved.',revisionSaved?'ok':'err');
     }catch(error){
       const code=error instanceof HostedRequestError?error.code:'unavailable';
       showToast(code==='stale_revision'?'Cloud changed since this draft. No cloud overwrite. Your draft is still here.'
+        :code==='local_draft_conflict'?'Another tab changed this draft, or it could not be read. No cloud overwrite. Back up your open edits before closing this tab.'
+        :code==='local_draft_unsaved'?'This browser could not keep a local recovery copy. No cloud save was sent.'
+        :code==='timeout'||code==='uncertain_save'?'No confirmation arrived. Your draft is still on this device. Reopen Projects to check before retrying.'
         :code==='unauthorized'?'Cloud session expired. Your draft is still here. Reopen the project to sign in.'
-        :'Could not save to cloud. Your draft is still on this device.', 'err');
+        :'Cloud save was not confirmed. Your draft is still on this device.', 'err');
     }finally{hostedOperation.current=false;setHostedBusy(false);}
   }
 
@@ -3396,7 +3414,13 @@ type HostedShellProps={entry:HostedEditorState;reply:HostedCatalogReply;projects
   open:(id:string)=>Promise<void>;act:(command:HostedCatalogAction)=>Promise<void>;refresh:()=>Promise<void>;
   shareChanged:(id:string,expiresAt:number|null)=>void};
 function HostedWorkspaceShell({entry,reply,projectsOpen,setProjectsOpen,open,act,refresh,shareChanged}:HostedShellProps){
-  const [draft]=useState(()=>makeHostedDraft(window.localStorage,entry));
+  const [draft]=useState(()=>{
+    const unavailable=()=>{throw new Error('Browser storage unavailable');};
+    let shared:WorkspaceStorage={getItem:unavailable,setItem:unavailable,removeItem:unavailable};
+    let tab:WorkspaceStorage|null=null;
+    try{shared=window.localStorage;tab=window.sessionStorage;}catch{}
+    return makeHostedDraft(shared,entry,tab);
+  });
   return <AppInner projectId={SHARED_PROJECT} catalog={reply.catalog} storage={draft.storage} mediaScope={draft.scope}
     hosted={entry} hostedDraft={draft} hostedCatalog={reply} onHostedOpen={open} onHostedAction={act} onHostedRefresh={refresh} onHostedShareChanged={shareChanged}
     projectsOpen={projectsOpen} onProjectsOpen={setProjectsOpen} onProjectAction={action=>action.kind==='edit'} onBackupRestored={()=>undefined}/>;

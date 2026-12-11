@@ -1,10 +1,13 @@
 import { createHash,createHmac,randomUUID,timingSafeEqual } from 'node:crypto';
+import { isIP } from 'node:net';
 import { createHostedReview } from './hosted-review.ts';
 import { createHostedCatalog,memberGuard } from './hosted-catalog.mjs';
 
 export const HOSTED_BOARD_NAMES=['moodboard','styleboard'];
 const idle=1800, maxBody=900_000, maxFile=96*1024*1024;
 const ownerCookie='__Host-sb-hosted-editor';
+const privateHeaders={'cache-control':'private, no-store, max-age=0','netlify-cdn-cache-control':'no-store',
+  'referrer-policy':'no-referrer','x-content-type-options':'nosniff'};
 const supportedMime=/^(?:image\/(?:png|jpeg|gif|webp|avif|bmp|heic|heif)|video\/(?:mp4|webm|ogg|quicktime))$/;
 const dbIDPattern=/^[a-zA-Z0-9_-]{1,96}$/;
 const versionPattern=/^[a-zA-Z0-9_-]{16,96}$/;
@@ -23,7 +26,7 @@ const denied=()=>problem(401,'unauthorized','Enter the project password to conti
 const invalid=()=>problem(400,'invalid','This request contains invalid values.');
 const gone=()=>problem(404,'link_closed','This review link is unavailable.');
 function safeResponse(body,status=200,extra={}){
-  return new Response(body===null?null:JSON.stringify(body),{status,headers:{'content-type':'application/json; charset=utf-8','cache-control':'private, no-store','referrer-policy':'no-referrer','x-content-type-options':'nosniff',...extra}});
+  return new Response(body===null?null:JSON.stringify(body),{status,headers:{'content-type':'application/json; charset=utf-8',...privateHeaders,'cross-origin-resource-policy':'same-origin',...extra}});
 }
 function responseError(e){
   const known={400:'This request contains invalid values.',401:'Enter the project password to continue.',403:'This request is not allowed.',404:'This review link is unavailable.',405:'This request method is not allowed.',422:'This review request is invalid.',409:'Cloud changed. Your draft remains on this device.',413:'This board or attachment exceeds the permitted size.',429:'Too many attempts. Wait and try again.',503:'Cloud is unavailable. Your draft remains on this device.'};
@@ -38,8 +41,11 @@ export function hostedConfiguration(env){
   return {origin,workspaceId,secret,password};
 }
 async function body(request){
-  if(!request.headers.get('content-type')?.toLowerCase().startsWith('application/json'))throw invalid();
-  if(Number(request.headers.get('content-length'))>maxBody)throw problem(413,'too_large');
+  if(request.headers.get('content-type')?.split(';',1)[0].trim().toLowerCase()!=='application/json'||
+    (request.headers.has('content-encoding')&&request.headers.get('content-encoding')!=='identity'))throw invalid();
+  const length=request.headers.get('content-length');
+  if(length!==null&&!/^\d+$/.test(length))throw invalid();
+  if(length!==null&&Number(length)>maxBody)throw problem(413,'too_large');
   if(!request.body)throw invalid();
   const reader=request.body.getReader();let size=0;const chunks=[];
   try{
@@ -48,6 +54,7 @@ async function body(request){
     if(!isObj(parsed))throw invalid();
     return parsed;
   }catch(e){if(e?.status)throw e;throw invalid();}
+  finally{reader.releaseLock();}
 }
 const exact=(o,keys)=>isObj(o)&&Object.keys(o).every(key=>keys.includes(key));
 // A password-authenticated session belongs to this deployment, not a particular
@@ -155,9 +162,9 @@ function ownerView(state){
   return {...state,boards};
 }
 async function limitLogin(config,db,ip,now){
-  if(typeof ip!=='string'||!ip||ip.length>100)throw unavailable();
+  if(typeof ip!=='string'||!isIP(ip))throw unavailable();
   const bucket=Math.floor(now/600);
-  const who=hmac(config.secret,'login:'+ip+':'+bucket);
+  const who=hmac(config.secret,JSON.stringify(['login',config.origin,config.workspaceId,ip,bucket]));
   const rows=await db.query(
     'INSERT INTO sb_hosted_login_rate_v1 (key,bucket,attempts) VALUES (?,?,1) ON CONFLICT(key) DO UPDATE SET attempts=attempts+1 WHERE attempts<8 RETURNING attempts',[who,bucket]);
   if(!rows.length)throw problem(429,'rate_limited');
@@ -178,12 +185,23 @@ export function createHostedWorkspace({env,db,r2,r2ForWorkspace,now=nowSec}){
       const haveSession=hasSession(config,request,time);
       const isGet=request.method==='GET';
       if(!isGet&&request.method!=='POST')throw problem(405,'method');
-      if(!isGet&&request.headers.get('origin')!==config.origin)throw problem(403,'origin');
+      const origin=request.headers.get('origin'),site=request.headers.get('sec-fetch-site');
+      if((origin!==null&&origin!==config.origin)||(!isGet&&origin!==config.origin)||
+        (site!==null&&site!=='same-origin'&&site!=='none'))throw problem(403,'origin');
       if(op==='session'&&isGet)return safeResponse({status:haveSession?'editor':'gate'});
       if((op==='unlock'||op==='review-unlock')&&!isGet){
         const parsed=await body(request);
         if(!exact(parsed,['password'])||typeof parsed.password!=='string'||parsed.password.length>1024)throw invalid();
-        if(op==='review-unlock'&&!auth)throw gone();
+        if(op==='review-unlock'){
+          if(!auth)throw gone();
+          // Browser startup can resume an existing owner, but a review
+          // capability alone never authenticates or renews an owner cookie.
+          if(parsed.password===''){
+            if(!haveSession)throw denied();
+            const live=await review.resolve(auth);
+            return safeResponse({scope:'editor',workspaceId:live.workspaceId});
+          }
+        }
         await limitLogin(config,db,context.ip,time);
         if(!secureEq(parsed.password,config.password))throw problem(401,'bad_password');
         const headers={'set-cookie':issueCookie(config,time)};
@@ -205,12 +223,19 @@ export function createHostedWorkspace({env,db,r2,r2ForWorkspace,now=nowSec}){
         const remaining=Math.floor(Date.parse(view.expiresAt)/1000)-now();
         if(remaining<=0)throw gone();
         const media=storage(view.workspaceId);
+        let signedPrivate=false;
         for(const board of HOSTED_BOARD_NAMES)await Promise.all(boards[board].items.map(async item=>{
           item.url=publicReference(item.url)||'';
           const scopedKey=view.privateKeys.get(board+':'+item.id);
-          if(media&&item.privateMedia===true&&mediaKey(scopedKey,view.workspaceId))item.url=await media.read(scopedKey,Math.min(120,remaining));
+          if(media&&item.privateMedia===true&&mediaKey(scopedKey,view.workspaceId)){
+            signedPrivate=true;
+            item.url=await media.read(scopedKey,Math.min(120,remaining));
+          }
         }));
         const {revision,workspaceId,expiresAt}=view;
+        // Do not release prepared capabilities if the owner closed the link,
+        // archived the workspace, or replaced a source while signing.
+        if(signedPrivate&&(await review.resolve(auth,workspaceId)).revision!==revision)throw problem(409,'review_changed');
         return safeResponse({workspaceId,revision,expiresAt,boards,includePrivateMedia:view.includePrivateMedia===true});
       }
       if(op==='review-save'&&!isGet){
@@ -228,8 +253,8 @@ export function createHostedWorkspace({env,db,r2,r2ForWorkspace,now=nowSec}){
       // older linked-editor routes still requires the new full owner session.
       const linked=op.startsWith('review-')||url.searchParams.get('link')==='1';
       if(linked&&!auth)throw gone();
-      const link=linked?await review.resolve(auth):null;
       if(!haveSession)throw denied();
+      const link=linked?await review.resolve(auth):null;
       if(op==='owner-catalog'&&isGet)return safeResponse(await catalog.read());
       if(op==='project-action'&&!isGet)return safeResponse(await catalog.action(await body(request)));
       if(url.searchParams.getAll('workspace').length>1)throw invalid();
@@ -251,7 +276,7 @@ export function createHostedWorkspace({env,db,r2,r2ForWorkspace,now=nowSec}){
         const selected=current.boards[board].items.find(x=>x.id===id);
         const media=storage(workspaceId);
         if(!selected?.mediaKey||!media)throw unavailable();
-        return new Response(null,{status:302,headers:{location:await media.read(selected.mediaKey),'cache-control':'private, no-store','referrer-policy':'no-referrer'}});
+        return new Response(null,{status:302,headers:{location:await media.read(selected.mediaKey),...privateHeaders}});
       }
       if((op==='upload' || op==='review-upload')&&!isGet){
         const input=await body(request), media=storage(workspaceId);
@@ -266,10 +291,14 @@ export function createHostedWorkspace({env,db,r2,r2ForWorkspace,now=nowSec}){
         if(previous.revision!==input.baseRevision)throw problem(409,'stale_revision');
         const updated=sanitizeHostedSnapshot(input.boards,workspaceId,previous.boards);
         const media=storage(workspaceId);
-        for(const key of updated.freshMedia){
-          if(!media)throw unavailable();
-          const metadata=await media.head(key);
-          if(!metadata||!supportedMime.test(metadata.type||'')||!Number.isSafeInteger(metadata.bytes)||metadata.bytes<1||metadata.bytes>maxFile)throw invalid();
+        if(updated.freshMedia.length&&!media)throw unavailable();
+        // Metadata validation is read-only. Bound concurrency to avoid a
+        // serial round trip for every card without flooding the bucket.
+        for(let offset=0;offset<updated.freshMedia.length;offset+=8){
+          await Promise.all(updated.freshMedia.slice(offset,offset+8).map(async key=>{
+            const metadata=await media.head(key);
+            if(!metadata||!supportedMime.test(metadata.type||'')||!Number.isSafeInteger(metadata.bytes)||metadata.bytes<1||metadata.bytes>maxFile)throw invalid();
+          }));
         }
         const serialized=JSON.stringify(updated.snapshot);
         if(Buffer.byteLength(serialized)>maxBody)throw problem(413,'too_large');

@@ -18,10 +18,10 @@ function synthetic({seed=true,items=[card('first')],r2}={}){
   const all=[];
   const db={query:async(q,params)=>{all.push(q);return sql.prepare(q).all(...params);}};
   const handler=createHostedWorkspace({env,db,r2});
-  const ask=(op,{payload,cookie,key,host=origin,source=origin,more=''}={})=>handler(new Request(host+path+'?op='+op+more,{
+  const ask=(op,{payload,cookie,key,host=origin,source=origin,more='',header={}}={})=>handler(new Request(host+path+'?op='+op+more,{
     method:payload===undefined?'GET':'POST',headers:{
       ...(payload===undefined?{}:{'content-type':'application/json',origin:source}),
-      ...(cookie?{cookie}:{}),...(key?{authorization:'Bearer '+key}:{}),
+      ...(cookie?{cookie}:{}),...(key?{authorization:'Bearer '+key}:{}),...header,
     },...(payload===undefined?{}:{body:JSON.stringify(payload)}),
   }),{ip:'198.51.100.22'});
   return {sql,all,ask};
@@ -34,6 +34,13 @@ test('no workspace queries before gate or on bad password; scoped HTTPS session 
   const gated=await s.ask('session');
   assert.deepEqual(await gated.json(),{status:'gate'});
   assert.equal(s.all.length,0);
+  assert.equal(gated.headers.get('netlify-cdn-cache-control'),'no-store');
+  assert.match(gated.headers.get('cache-control'),/private, no-store/);
+  assert.equal(gated.headers.get('cross-origin-resource-policy'),'same-origin');
+  assert.equal((await s.ask('session',{header:{'sec-fetch-site':'cross-site'}})).status,403);
+  assert.equal((await s.ask('session',{header:{origin:'https://other.example'}})).status,403);
+  const notJSON=await s.ask('unlock',{payload:{password},header:{'content-type':'text/plain'}});
+  assert.equal(notJSON.status,400);
   assert.equal((await s.ask('workspace')).status,401);
   assert.equal(s.all.length,0);
   const wrong=await s.ask('unlock',{payload:{password:'incorrect'}});
@@ -93,7 +100,8 @@ test('review link gate, distinct auth and monotonic safe merge via the real API'
 test('private R2 previews only through owner auth or review opt-in, reviewed scope cannot access unrelated objects',async()=>{
   const mediaKey='hosted/expected/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
   const reads=[];
-  const s=synthetic({items:[card('private','',{mediaKey}),card('signed','https://images.example/a?token=never-ech0')],
+  const s=synthetic({items:[card('private','',{mediaKey}),card('signed','https://images.example/a?token=never-ech0'),
+      card('opaque','https://images.example/a/'+('b'.repeat(56))+'/preview.png'),card('explicit','https://images.example/token=not-public/c.jpg')],
     r2:{read:async(key,ttl)=>{reads.push([key,ttl]);return 'https://00000000000000000000000000000000.r2.cloudflarestorage.com/private?signature=fixture';}}});
   assert.equal((await s.ask('media',{more:'&board=moodboard&id=private'})).status,401);
   const owner=await login(s);
@@ -101,7 +109,7 @@ test('private R2 previews only through owner auth or review opt-in, reviewed sco
   const closed=await launch.json();
   const redacted=await (await s.ask('review-read',{key:closed.readKey})).json();
   assert.equal(redacted.boards.moodboard.items[0].url,'');
-  assert.equal(redacted.boards.moodboard.items[1].url,'');
+  assert.deepEqual(redacted.boards.moodboard.items.map(item=>item.url),['','','','']);
   assert.equal(JSON.stringify(redacted).includes(mediaKey),false);
   assert.deepEqual(reads,[]);
   await s.ask('revoke-review',{key:closed.revokeKey,payload:{}});
@@ -223,6 +231,13 @@ test('workspace review omits siblings, upgrade authenticates the instance, owner
   assert.ok(!JSON.stringify(list).includes(link.readKey));
   assert.ok(!JSON.stringify(list).includes(link.revokeKey));
   const key=link.readKey;
+  const noResume=await s.ask('review-unlock',{key,payload:{password:''}});
+  assert.equal(noResume.status,401);assert.equal(cookie(noResume),undefined);
+  const loginCount=()=>s.sql.prepare('SELECT SUM(attempts) AS attempts FROM sb_hosted_login_rate_v1').get().attempts;
+  const beforeResume=loginCount();
+  const resumed=await s.ask('review-unlock',{key,cookie:owner,payload:{password:''}});
+  assert.equal(resumed.status,200);assert.equal(cookie(resumed),undefined);
+  assert.deepEqual(await resumed.json(),{scope:'editor',workspaceId:id});assert.equal(loginCount(),beforeResume);
   const no=await s.ask('review-unlock',{key,payload:{password:'wrong'}});
   assert.equal(no.status,401);assert.equal(cookie(no),undefined);
   assert.equal((await s.ask('owner-catalog',{key})).status,401);
@@ -249,6 +264,7 @@ test('workspace review omits siblings, upgrade authenticates the instance, owner
   const stopped=await s.ask('owner-revoke-review',{cookie:global,more:query(id),payload:{shareExpiresAt:shown.shareExpiresAt}});
   assert.equal(stopped.status,204);
   assert.equal((await s.ask('review-read',{key})).status,404);
+  assert.equal((await s.ask('review-unlock',{key,cookie:global,payload:{password:''}})).status,404);
   assert.equal((await s.ask('review-save',{key,payload})).status,404);
   const retry=await s.ask('review-unlock',{key,payload:{password}});
   assert.equal(retry.status,404);assert.equal(cookie(retry),undefined);
@@ -294,7 +310,72 @@ test('hosted media uses targeted owner workspace and cannot carry a different wo
   assert.equal((await s.ask('save',{cookie:owner,more:query(id),payload})).status,200);
   const current=await get(s,owner,id);
   assert.equal(new URL(current.boards.moodboard.items[0].url,origin).searchParams.get('workspace'),id);
-  assert.equal((await s.ask('media',{cookie:owner,more:query(id)+'&board=moodboard&id=photo'})).status,302);
+  const redirect=await s.ask('media',{cookie:owner,more:query(id)+'&board=moodboard&id=photo'});
+  assert.equal(redirect.status,302);
+  assert.equal(redirect.headers.get('netlify-cdn-cache-control'),'no-store');
+  assert.match(redirect.headers.get('cache-control'),/private, no-store/);
   assert.deepEqual(calls.map(x=>x[0]),['write','head','read']);
   assert.ok(calls.every(x=>x[1]===mediaKey));
+});
+
+test('closing a link while its private previews are prepared returns no asset URL',async t=>{
+  const mediaKey='hosted/expected/bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
+  let signalStarted,finishSigning;
+  const started=new Promise(resolve=>{signalStarted=resolve;});
+  const signing=new Promise(resolve=>{finishSigning=resolve;});
+  const s=synthetic({items:[card('private','',{mediaKey})],r2:{read:()=>{signalStarted();return signing;}}});
+  t.after(()=>s.sql.close());
+  const owner=await login(s),link=await issue(s,owner,'expected',0,true);
+  const view=s.ask('review-read',{key:link.readKey});
+  await started;
+  assert.equal((await s.ask('owner-revoke-review',{cookie:owner,more:query('expected'),payload:{}})).status,204);
+  finishSigning('https://storage.example/temporary-test-asset');
+  const result=await view;
+  assert.equal(result.status,404);
+  assert.equal((await result.text()).includes('temporary-test-asset'),false);
+});
+
+test('review publication limits are accounted per deployment in a shared D1',async t=>{
+  const s=synthetic();t.after(()=>s.sql.close());
+  const owner=await login(s);
+  const insert=s.sql.prepare(`INSERT INTO sb_hosted_review_links_v1
+    (workspace_id,scope,include_private,created_at,expires_at,revoked_at) VALUES (?,'[]',0,?,?,?)`);
+  const now=Date.now(),expiry=now+86_400_000;
+  for(let i=0;i<48;i++)insert.run('elsewhere',now,expiry,now);
+  const link=await issue(s,owner,'expected');
+  assert.equal((await s.ask('review-status',{key:link.readKey})).status,200);
+  const another=await child(s,owner);
+  assert.ok(await issue(s,owner,another));
+});
+
+test('review goes closed when its deployment anchor no longer exists',async t=>{
+  const s=synthetic();t.after(()=>s.sql.close());
+  const owner=await login(s),id=await child(s,owner);
+  const link=await issue(s,owner,id);
+  s.sql.prepare('DELETE FROM sb_hosted_workspaces_v1 WHERE id=?').run('expected');
+  assert.equal((await s.ask('review-status',{key:link.readKey})).status,404);
+  assert.equal((await s.ask('review-read',{key:link.readKey})).status,404);
+  assert.equal((await s.ask('review-unlock',{key:link.readKey,cookie:owner,payload:{password:''}})).status,404);
+});
+
+test('batch media verification is bounded; invalid metadata never commits a workspace',async t=>{
+  let inflight=0,peak=0,count=0,invalidLast=true;
+  const r2={head:async key=>{
+    count++;peak=Math.max(peak,++inflight);
+    await new Promise(resolve=>setImmediate(resolve));
+    inflight--;
+    return {type:'image/png',bytes:invalidLast&&key.endsWith('00009')?0:10};
+  }};
+  const s=synthetic({r2});t.after(()=>s.sql.close());
+  const owner=await login(s);
+  const input=workspace(Array.from({length:10},(_,i)=>card('new-'+i,'',{
+    mediaKey:'hosted/expected/aaaaaaaa-aaaa-aaaa-aaaa-'+String(i).padStart(12,'0'),
+  })));
+  const payload={baseRevision:0,boards:input};
+  assert.equal((await s.ask('save',{cookie:owner,payload})).status,400);
+  assert.equal((await get(s,owner,'expected')).revision,0);
+  assert.equal(count,10);assert.equal(peak,8);
+  invalidLast=false;
+  assert.equal((await s.ask('save',{cookie:owner,payload})).status,200);
+  assert.equal((await get(s,owner,'expected')).boards.moodboard.items.length,10);
 });
