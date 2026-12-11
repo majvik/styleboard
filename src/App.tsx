@@ -9,7 +9,7 @@ import { LARGE_MOODBOARD_THRESHOLD, layoutLargeMoodboard, partitionMoodboardShuf
 import { useVisibleTiles } from './useVisibleTiles';
 import { ViewportOverview } from './ViewportOverview';
 import { screenToWorld, worldToScreen, zoomAtScreenPoint } from './viewport-engine';
-import { computeEdgeShift, computeResizeDraft, type Dir } from './resize';
+import { computeResizeDraft, type Dir } from './resize';
 import React, { useEffect, useRef, useState, useLayoutEffect } from "react";
 import { remoteLoad, remotePoll, remoteSave, remoteSaveNow, remoteSetupStatus, uploadBlobToS3,
   type ArtboardDimensions, type RemoteSaveError, type RemoteSavedResult, type RemoteSaveOptions } from './remote';
@@ -17,7 +17,7 @@ import { BoardStorageDialog } from './BoardStorageDialog';
 import { mergeBoardItems } from './collaboration';
 import { approvedStyleboardMarkdown } from './design-export';
 import { Check, ChevronDown, ClipboardPaste, Combine, Copy, Download, Hand, ImagePlus, Link2, Minus, Move, Plus, RotateCcw, Settings2, Shuffle, Trash2, X, ZoomIn, ZoomOut } from 'lucide-react';
-import { Button, Glass, Input, Modal, Progress, SegmentedControl, Spinner, Toolbar } from 'glisse';
+import { Button, Glass, Input, Progress, SegmentedControl, Spinner, Toolbar } from 'glisse';
 /**
  * Website Styleboard — Local (React + TS + Tailwind)
  * - Two boards (Moodboard / Styleboard)
@@ -66,52 +66,14 @@ interface SBItem {
 
 const GRID = 16;
 const GUTTER = 1; // 1 клетка (16px) вокруг каждого материала
-const DEBUG = true;
-const TILE_W = 45;        // 720px
-const TILE_H = 30;        // 480px
 const TILE_IFRAME_W = 90; // 1440/16
 const TILE_IFRAME_H = 68; // ~1088/16 ~ 68 (render exact 1080px)
 
-const CANVAS_W = 12000;
-const CANVAS_H = 12000;
-const WORLD_COLS = Math.floor(CANVAS_W / GRID);
-const WORLD_ROWS = Math.floor(CANVAS_H / GRID);
-
-// ——— Moodboard config ———
-const HD = { BASE_W: 1920, BASE_H: 1080, MIN_SIDE: 480, MAX_SIDE: 1920 };
-const MOOD_ASPECTS = [1, 4/3, 3/4, 16/9, 9/16, 3/2, 2/3];
 
 // ——— Moodboard aspect bounds ———
 const R_MIN = 9 / 16;  // 0.5625   (не уже чем 9:16)
 const R_MAX = 16 / 9;  // 1.7777…  (не шире чем 16:9)
 
-// NEW: расширенный набор аспектов и утилиты для пачек/шахматности
-const MOOD_ASPECTS_EXT = [
-  1, 4/3, 3/4, 16/9, 9/16, 3/2, 2/3, 5/4, 4/5, 7/5, 5/7
-].map(r => clamp(r, R_MIN, R_MAX));
-
-// слегка «вкуснее» распределение размеров строк: короткая/высокая
-function pickRowHeight(baseMin:number, baseMax:number, rowIndex:number){
-  // чётные строки — «короче», нечётные — «выше», чтобы получалась «стяжка» как в Picasa
-  const shortMin = Math.max(baseMin, Math.floor((baseMin*1.0)));
-  const shortMax = Math.max(shortMin, Math.floor((baseMax*0.78)));
-  const tallMin  = Math.max(baseMin, Math.floor((baseMin*1.1)));
-  const tallMax  = Math.min(baseMax, Math.floor((baseMax*1.15)));
-  const [lo, hi] = (rowIndex % 2 === 0) ? [shortMin, shortMax] : [tallMin, tallMax];
-  return randInt(lo, hi);
-}
-
-// NEW: «фаза» ослабления аспектов, чтобы гарантированно заполнить строку/артборд
-const RATIO_EPS_BASE = 0.00;   // старт: строго натуральные аспекты
-const RATIO_EPS_STEP = 0.03;   // шаг расширения допусков (±3%)
-const RATIO_EPS_MAX  = 0.10;   // максимум ±10% от натурального аспекта
-
-// Небольшое «прилипание» к колонкам между соседними строками (чем больше — тем сильней)
-const COLUMN_BIAS = 0.35;      // 0..1 (0 — нет, 1 — максимум) — низкий приоритет, как просили
-
-// 480..1920 → в клетках 16px
-const MIN_SIDE_CELLS = Math.floor(HD.MIN_SIDE / GRID); // 30
-const MAX_SIDE_CELLS_MOOD = Math.floor(HD.MAX_SIDE / GRID); // 120
 
 const MIN_ARTBOARD_SIDE = 1_000;
 type BoardSnapshot = { items: SBItem[]; canvas: CanvasSize };
@@ -137,7 +99,6 @@ function loadCanvasSize(board: BoardKey, fallback: CanvasSize): CanvasSize {
 }
 
 function randInt(min:number, max:number){ return Math.floor(Math.random()*(max-min+1))+min; }
-function randChoice<T>(arr:T[]){ return arr[Math.floor(Math.random()*arr.length)]; }
 function shuffleInPlace<T>(a:T[]){ for(let i=a.length-1;i>0;i--){ const j=Math.floor(Math.random()*(i+1)); [a[i],a[j]]=[a[j],a[i]]; } return a; }
 
 // NEW: извлечение натуральных размеров из Blob (используйте при добавлении изображений)
@@ -176,9 +137,6 @@ function assignNatSizeToItem(item: SBItem, blob: Blob, onReady?: ()=>void) {
 const MAX_SIDE = 1440;           // px
 const MAX_SIDE_CELLS = Math.floor(MAX_SIDE / GRID); // 90
 
-function nearestGrid(px: number) {
-  return Math.max(1, Math.round(px / GRID));
-}
 function capToMaxSide(w:number, h:number, maxSide=MAX_SIDE) {
   const m = Math.max(w, h);
   if (m <= maxSide) return { w, h };
@@ -291,15 +249,6 @@ function validateImageUrl(url: string): Promise<boolean> {
     im.src = url;
   });
 }
-function validateVideoUrl(url: string): Promise<boolean> {
-  return new Promise<boolean>((resolve) => {
-    const v = document.createElement('video');
-    v.preload = 'metadata';
-    v.onloadedmetadata = () => { v.remove(); resolve(true); };
-    v.onerror = () => { v.remove(); resolve(false); };
-    v.src = url;
-  });
-}
 async function validateUrl(u: string): Promise<boolean> {
   if (!/^https?:\/\//i.test(u)) return false;
   const kind = detectKind(u);
@@ -394,39 +343,6 @@ type StageTouch =
   | { kind: 'pan'; start: StagePoint; camera: BoardCamera }
   | { kind: 'pinch'; world: StagePoint; distance: number; camera: BoardCamera };
 
-function canPlaceRect(gx:number, gy:number, gw:number, gh:number, items:SBItem[], W:number, H:number) {
-  // границы полотна
-  if (gx < 0 || gy < 0) return false;
-  if (gx + gw > W || gy + gh > H) return false;
-
-  // прямоугольные пересечения с учётом GUTTER
-  const me = {
-    x1: gx - GUTTER, y1: gy - GUTTER,
-    x2: gx + gw + GUTTER - 1, y2: gy + gh + GUTTER - 1
-  };
-  for (const it of items) {
-    const o = {
-      x1: it.gx - GUTTER, y1: it.gy - GUTTER,
-      x2: it.gx + it.gw + GUTTER - 1, y2: it.gy + it.gh + GUTTER - 1
-    };
-    // пересечение?
-    if (!(me.x2 < o.x1 || o.x2 < me.x1 || me.y2 < o.y1 || o.y2 < me.y1)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function canPlaceWithStdGutter(
-  gx:number, gy:number, gw:number, gh:number,
-  others: SBItem[], W:number, H:number
-){
-  if (gx < 0 || gy < 0 || gx + gw > W || gy + gh > H) return false;
-  return others.every(it =>
-    gx + gw <= it.gx - GUTTER || gx >= it.gx + it.gw + GUTTER ||
-    gy + gh <= it.gy - GUTTER || gy >= it.gy + it.gh + GUTTER
-  );
-}
 
 function getBBoxTight(items: SBItem[]) {
   if (!items.length) return null as any;
@@ -444,82 +360,10 @@ function getBBoxTight(items: SBItem[]) {
   return { minX, minY, maxX, maxY };
 }
 
-function getBBox(items: SBItem[]) {
-  if (!items.length) return null as null | {minX:number,minY:number,maxX:number,maxY:number};
-  let minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity;
-  for (const it of items) {
-    const x1 = it.gx - GUTTER;
-    const y1 = it.gy - GUTTER;
-    const x2 = it.gx + it.gw + GUTTER - 1;
-    const y2 = it.gy + it.gh + GUTTER - 1;
-    if (x1<minX) minX=x1;
-    if (y1<minY) minY=y1;
-    if (x2>maxX) maxX=x2;
-    if (y2>maxY) maxY=y2;
-  }
-  return { minX, minY, maxX, maxY };
-}
-
-function spawnFor(gw:number, gh:number, W:number, H:number) {
-  const cx = Math.floor(W / 2) - Math.floor(gw/2);
-  const cy = Math.floor(H / 2) - Math.floor(gh/2);
-  return { gx: cx, gy: cy };
-}
 
 // --- utils ---
 function clamp(v:number, lo:number, hi:number){ return Math.max(lo, Math.min(hi, v)); }
 
-// --- только для site ---
-function getSiteItems(items: SBItem[]) { return items.filter(i => i.kind === 'site'); }
-
-function getNextSiteRingSide(items: SBItem[]) {
-  const n = getSiteItems(items).length;
-  if (n === 0) return { ring: 0, side: -1 as -1 | 0 | 1 | 2 | 3 }; // первый — в центр
-  const k = n - 1;
-  return { ring: Math.floor(k / 4), side: (k % 4) as 0 | 1 | 2 | 3 }; // 0:R 1:D 2:L 3:U
-}
-
-// БАЗОВЫЕ координаты стороны: строго с зазором 1 клетка (2*GUTTER в сумме двух footprint'ов)
-function sideOffsetCoords(
-  origin: { gx:number; gy:number; gw:number; gh:number },
-  gw:number, gh:number,
-  ring:number, side:0|1|2|3
-) {
-  const XMIN=0, YMIN=0, XMAX=WORLD_COLS - gw, YMAX=WORLD_ROWS - gh;
-
-  // шаг кольца от размера ПЕРВОГО site
-  const stepX = origin.gw + 2*GUTTER;
-  const stepY = origin.gh + 2*GUTTER;
-
-  // важно: используем ±(2*GUTTER), а не "+GUTTER (+1)"
-  const baseRightX = origin.gx + origin.gw + 2*GUTTER + ring * stepX;
-  const baseDownY  = origin.gy + origin.gh + 2*GUTTER + ring * stepY;
-  const baseLeftX  = origin.gx - gw - 2*GUTTER - ring * stepX;
-  const baseUpY    = origin.gy - gh - 2*GUTTER - ring * stepY;
-
-  let x=origin.gx, y=origin.gy;
-  if (side===0) { x = baseRightX; y = origin.gy; }         // RIGHT
-  else if (side===1) { y = baseDownY;  x = origin.gx; }    // DOWN
-  else if (side===2) { x = baseLeftX;  y = origin.gy; }    // LEFT
-  else {                y = baseUpY;    x = origin.gx; }    // UP
-
-  return { gx: clamp(x, XMIN, XMAX), gy: clamp(y, YMIN, YMAX) };
-}
-
-// компактный центр-наружу по 1D (0, +1, −1, +2, −2) для МАЛЕНЬКОЙ компенсации
-function* centerOut1D(anchor:number, lo:number, hi:number){
-  let step = 0;
-  while (true){
-    const a = anchor + step;
-    if (a >= lo && a <= hi) yield a;
-    if (step !== 0) {
-      const b = anchor - step;
-      if (b >= lo && b <= hi) yield b;
-    }
-    step++;
-    if (anchor - step < lo && anchor + step > hi) break;
-  }
-}
 
 // === IndexedDB for media blobs ===
 const IDB_NAME = 'styleboard';
@@ -594,36 +438,6 @@ async function idbGetBlob(id: string): Promise<Blob | null> {
   return blob;
 }
 
-// === fast occupancy: grid + prefix sums (O(1) проверка прямоугольника) ===
-
-type OccPS = { grid: Uint8Array; ps: Uint32Array };
-
-function buildOccPS(items: SBItem[], W:number, H:number): OccPS {
-  const grid = new Uint8Array(W * H);
-
-  for (const it of items) {
-    const minX = Math.max(0, it.gx - GUTTER);
-    const maxX = Math.min(W - 1, it.gx + it.gw + GUTTER - 1);
-    const minY = Math.max(0, it.gy - GUTTER);
-    const maxY = Math.min(H - 1, it.gy + it.gh + GUTTER - 1);
-    for (let y = minY; y <= maxY; y++) {
-      const rowStart = y * W + minX;
-      const rowEnd   = y * W + maxX + 1;
-      grid.fill(1, rowStart, rowEnd);
-    }
-  }
-
-  // 2D prefix sums
-  const ps = new Uint32Array((W + 1) * (H + 1));
-  for (let y = 1; y <= H; y++) {
-    let rowSum = 0;
-    for (let x = 1; x <= W; x++) {
-      rowSum += grid[(y - 1) * W + (x - 1)];
-      ps[y * (W + 1) + x] = ps[(y - 1) * (W + 1) + x] + rowSum;
-    }
-  }
-  return { grid, ps };
-}
 
 // === exact occupancy (без GUTTER) для moodboard-проверок ===
 function hasOverlapExact(items: SBItem[]): boolean {
@@ -646,496 +460,6 @@ function hasOverlapExact(items: SBItem[]): boolean {
   return false;
 }
 
-function rectHasOcc(ps: Uint32Array, x1: number, y1: number, x2: number, y2: number, W: number) {
-  const S = W + 1;
-  const A = ps[y1 * S + x1];
-  const B = ps[y1 * S + (x2 + 1)];
-  const C = ps[(y2 + 1) * S + x1];
-  const D = ps[(y2 + 1) * S + (x2 + 1)];
-  return (D - B - C + A) > 0;
-}
-
-function canPlacePS(gx:number, gy:number, gw:number, gh:number, ps: Uint32Array, W:number, H:number) {
-  if (gx < 0 || gy < 0) return false;
-  if (gx + gw > W || gy + gh > H) return false;
-  return !rectHasOcc(ps, gx, gy, gx + gw - 1, gy + gh - 1, W);
-}
-
-// 2) Быстрая проверка "можно ли поставить сюда"
-function canPlaceFast(gx:number, gy:number, gw:number, gh:number, occ:Set<string>) {
-  // в пределах мира (без учета собственного GUTTER — он уже включен в occ соседей)
-  if (gx < 0 || gy < 0) return false;
-  if (gx + gw > WORLD_COLS || gy + gh > WORLD_ROWS) return false;
-
-  // клетки прямоугольника кандидата
-  for (let y = 0; y < gh; y++) {
-    const yy = gy + y;
-        for (let x = 0; x < gw; x++) {
-      const xx = gx + x;
-      if (occ.has(`${xx},${yy}`)) return false;
-    }
-  }
-  return true;
-}
-
-// граница вокруг каждого айтема (кольцо шириной 1 клетка, с учётом GUTTER)
-function buildFrontierFromItems(items: SBItem[], grid: Uint8Array, W:number, H:number) {
-  const f = new Set<string>();
-  for (const it of items) {
-    const minX = Math.max(0, it.gx - GUTTER);
-    const maxX = Math.min(W - 1, it.gx + it.gw + GUTTER - 1);
-    const minY = Math.max(0, it.gy - GUTTER);
-    const maxY = Math.min(H - 1, it.gy + it.gh + GUTTER - 1);
-
-    const yTop = minY - 1, yBot = maxY + 1, xLeft = minX - 1, xRight = maxX + 1;
-
-    if (yTop >= 0) for (let x = minX; x <= maxX; x++) if (grid[yTop * W + x] === 0) f.add(`${x},${yTop}`);
-    if (yBot <  H) for (let x = minX; x <= maxX; x++) if (grid[yBot * W + x] === 0) f.add(`${x},${yBot}`);
-    if (xLeft >= 0) for (let y = minY; y <= maxY; y++) if (grid[y * W + xLeft] === 0) f.add(`${xLeft},${y}`);
-    if (xRight <  W) for (let y = minY; y <= maxY; y++) if (grid[y * W + xRight] === 0) f.add(`${xRight},${y}`);
-  }
-  return f;
-}
-
-// Быстрый подсчёт касания рёбер (нужен порог >=2, >=1)
-function edgeTouchSum(gx:number, gy:number, gw:number, gh:number, grid: Uint8Array, W:number, H:number) {
-  let s = 0;
-  for (let x=gx; x<gx+gw; x++) {
-    if (gy-1>=0 && grid[(gy-1)*W + x]) s++;         // top
-    if (gy+gh<H && grid[(gy+gh)*W + x]) s++;        // bottom
-  }
-  for (let y=gy; y<gy+gh; y++) {
-    if (gx-1>=0 && grid[y*W + (gx-1)]) s++;         // left
-    if (gx+gw<W && grid[y*W + (gx+gw)]) s++;        // right
-  }
-  return s;
-}
-
-// подсчёт «прижима» по рёбрам (используем grid — быстро)
-function edgeTouchScore(gx:number, gy:number, gw:number, gh:number, grid: Uint8Array, anchor: SBItem, W:number, H:number) {
-  let top=0,bottom=0,left=0,right=0;
-
-  for (let x = gx; x < gx + gw; x++) {
-    if (gy - 1 >= 0 && grid[(gy - 1) * W + x]) top++;
-    if (gy + gh <  H && grid[(gy + gh) * W + x]) bottom++;
-  }
-  for (let y = gy; y < gy + gh; y++) {
-    if (gx - 1 >= 0 && grid[y * W + (gx - 1)]) left++;
-    if (gx + gw <  W && grid[y * W + (gx + gw)]) right++;
-  }
-
-  const bySide = [right, bottom, left, top]; // R,D,L,U
-  const sum = top + bottom + left + right;
-  const cornerBonus =
-    (bySide[0] && bySide[3]) || (bySide[0] && bySide[1]) ||
-    (bySide[2] && bySide[3]) || (bySide[2] && bySide[1]) ? 1000 : 0;
-
-  const ax = anchor.gx + anchor.gw/2, ay = anchor.gy + anchor.gh/2;
-  const cx = gx + gw/2,               cy = gy + gh/2;
-  const dist = Math.abs(cx - ax) + Math.abs(cy - ay);
-  const sideIdx = sideIndexRDLU(anchor, gx, gy, gw, gh); // твоя функция
-
-  return sum * 100000 + cornerBonus - dist * 10 - sideIdx;
-}
-
-// сколько я «касаюсь» существующих по рёбрам (учитываем R,D,L,U в таком порядке)
-function edgeTouchCount(gx:number, gy:number, gw:number, gh:number, occ:Set<string>) {
-  let top=0,bottom=0,left=0,right=0;
-  for (let x=gx; x<gx+gw; x++) {
-    if (occ.has(`${x},${gy-1}`)) top++;
-    if (occ.has(`${x},${gy+gh}`)) bottom++;
-  }
-  for (let y=gy; y<gy+gh; y++) {
-    if (occ.has(`${gx-1},${y}`)) left++;
-    if (occ.has(`${gx+gw},${y}`)) right++;
-  }
-  const bySide = [right, bottom, left, top]; // R, D, L, U
-  const sum = top + bottom + left + right;
-  return { sum, bySide };
-}
-
-// куда лежит кандидат относительно якоря — для R→D→L→U tie-break'а
-function sideIndexRDLU(anchor: SBItem, gx:number, gy:number, gw:number, gh:number) {
-  const ax = anchor.gx + anchor.gw/2, ay = anchor.gy + anchor.gh/2;
-  const cx = gx + gw/2,            cy = gy + gh/2;
-  const dx = cx - ax,               dy = cy - ay;
-  if (Math.abs(dx) >= Math.abs(dy)) return dx >= 0 ? 0 : 2; // R/L
-  return dy >= 0 ? 1 : 3; // D/U
-}
-
-// 3) Жёсткая R → D → L → U раскладка для site, с углами и ограничением количества колец
-function findPlacementSiteRDLUStrict(items: SBItem[], gw: number, gh: number, W:number, H:number) {
-  // первый site — в центр
-  const anchor = items.find(i => i.kind === 'site') ?? null;
-  if (!anchor) return spawnFor(gw, gh, W, H);
-
-  const { ps } = buildOccPS(items, W, H);
-
-  const XMAX = W - gw;
-  const YMAX = H - gh;
-
-  // шаг кольца — от РАЗМЕРА site-тайла (фикс: 90x68) + двойной GUTTER
-  const stepX = anchor.gw + 2 * GUTTER;
-  const stepY = anchor.gh + 2 * GUTTER;
-
-  // максимальный номер кольца, который ещё может попадать в границы мира
-  const rRightMax = Math.floor((XMAX - (anchor.gx + anchor.gw + 2*GUTTER)) / stepX);
-  const rLeftMax  = Math.floor((anchor.gx - gw - 2*GUTTER) / stepX);
-  const rDownMax  = Math.floor((YMAX - (anchor.gy + anchor.gh + 2*GUTTER)) / stepY);
-  const rUpMax    = Math.floor((anchor.gy - gh - 2*GUTTER) / stepY);
-  const RMAX = Math.max(rRightMax, rLeftMax, rDownMax, rUpMax);
-
-  if (RMAX < 0) return null; // совсем некуда
-
-  // перечисляем координаты в строгом порядке R → D → L → U,
-  // на каждой стороне — топ-даун/лево-направо, + добавляем 4 угла
-  for (let r = 0; r <= RMAX; r++) {
-    const xR = anchor.gx + anchor.gw + 2*GUTTER + r*stepX;
-    const yD = anchor.gy + anchor.gh + 2*GUTTER + r*stepY;
-    const xL = anchor.gx - gw - 2*GUTTER - r*stepX;
-    const yU = anchor.gy - gh - 2*GUTTER - r*stepY;
-
-    // RIGHT: фикс x, y: top -> bottom
-    if (xR >= 0 && xR <= XMAX) {
-      for (let k = -r; k <= r; k++) {
-        const y = anchor.gy + k*stepY;
-        if (y < 0 || y > YMAX) continue;
-        if (canPlacePS(xR, y, gw, gh, ps, W, H)) return { gx: xR, gy: y };
-      }
-      // угол TR (вне полосы [-r..r], закрывает "дырку")
-      if (yU >= 0 && yU <= YMAX && canPlacePS(xR, yU, gw, gh, ps, W, H)) return { gx: xR, gy: yU };
-    }
-
-    // DOWN: фикс y, x: left -> right
-    if (yD >= 0 && yD <= YMAX) {
-      for (let k = -r; k <= r; k++) {
-        const x = anchor.gx + k*stepX;
-        if (x < 0 || x > XMAX) continue;
-        if (canPlacePS(x, yD, gw, gh, ps, W, H)) return { gx: x, gy: yD };
-      }
-      // угол BR
-      if (xR >= 0 && xR <= XMAX && canPlacePS(xR, yD, gw, gh, ps, W, H)) return { gx: xR, gy: yD };
-    }
-
-    // LEFT: фикс x, y: top -> bottom
-    if (xL >= 0 && xL <= XMAX) {
-      for (let k = -r; k <= r; k++) {
-        const y = anchor.gy + k*stepY;
-        if (y < 0 || y > YMAX) continue;
-        if (canPlacePS(xL, y, gw, gh, ps, W, H)) return { gx: xL, gy: y };
-      }
-      // угол BL
-      if (yD >= 0 && yD <= YMAX && canPlacePS(xL, yD, gw, gh, ps, W, H)) return { gx: xL, gy: yD };
-    }
-
-    // UP: фикс y, x: left -> right
-    if (yU >= 0 && yU <= YMAX) {
-      for (let k = -r; k <= r; k++) {
-        const x = anchor.gx + k*stepX;
-        if (x < 0 || x > XMAX) continue;
-        if (canPlacePS(x, yU, gw, gh, ps, W, H)) return { gx: x, gy: yU };
-      }
-      // угол TL
-      if (xL >= 0 && xL <= XMAX && canPlacePS(xL, yU, gw, gh, ps, W, H)) return { gx: xL, gy: yU };
-    }
-  }
-
-  // нет места на всём холсте
-  return null;
-}
-
-// Змейка: центр-наружу по X (колонки), в колонке — центр-наружу по Y
-function findPlacementPacked(items: SBItem[], gw: number, gh: number, W:number, H:number) {
-  if (!items.length) return spawnFor(gw, gh, W, H);
-
-  const { grid, ps } = buildOccPS(items, W, H);
-  const frontier = buildFrontierFromItems(items, grid, W, H);
-  const anchor = items[items.length - 1];
-
-  const candidates = new Set<string>();
-
-  // генерим узкий набор top-left, «прижатых» к занятым
-  for (const key of frontier) {
-    const [fx, fy] = key.split(',').map(Number);
-
-    const leftOcc  = (fx - 1 >= 0) && grid[fy * W + (fx - 1)] === 1;
-    const rightOcc = (fx + 1 <  W) && grid[fy * W + (fx + 1)] === 1;
-    const upOcc    = (fy - 1 >= 0) && grid[(fy - 1) * W + fx] === 1;
-    const downOcc  = (fy + 1 <  H) && grid[(fy + 1) * W + fx] === 1;
-
-    // прижать справа от соседнего блока
-    if (leftOcc)  for (let t = 0; t < gh; t++) candidates.add(`${fx},${fy - t}`);
-    // прижать слева от соседнего блока
-    if (rightOcc) for (let t = 0; t < gh; t++) candidates.add(`${fx - gw + 1},${fy - t}`);
-    // прижать снизу от соседнего блока
-    if (upOcc)    for (let t = 0; t < gw; t++) candidates.add(`${fx - t},${fy}`);
-    // прижать сверху от соседнего блока
-    if (downOcc)  for (let t = 0; t < gw; t++) candidates.add(`${fx - t},${fy - gh + 1}`);
-  }
-
-  let best: { gx:number; gy:number; score:number } | null = null;
-
-  for (const c of candidates) {
-    const [gx, gy] = c.split(',').map(Number);
-    if (!canPlacePS(gx, gy, gw, gh, ps, W, H)) continue; // O(1) проверка
-    const score = edgeTouchScore(gx, gy, gw, gh, grid, anchor, W, H);
-    if (!best || score > best.score) best = { gx, gy, score };
-  }
-
-  if (best) return { gx: best.gx, gy: best.gy };
-
-  // запасные варианты (дешёвые)
-  return findPlacementRDLUDense(items, gw, gh, W, H) || findPlacementGeneric(items, gw, gh, W, H);
-}
-
-function findPlacementRDLUDense(items: SBItem[], gw: number, gh: number, W:number, H:number) {
-  if (!items.length) return spawnFor(gw, gh, W, H);
-
-  const { ps } = buildOccPS(items, W, H); // включает GUTTER вокруг ВСЕХ существующих
-  const XMAX = W - gw;
-  const YMAX = H - gh;
-
-  // якорь — последний добавленный (чтобы «прилипать» к уже растущему кластеру)
-  const anchor = items[items.length - 1];
-
-  // базовые «вплотную» координаты: +GUTTER (а не 2*GUTTER!)
-  const baseR = anchor.gx + anchor.gw + GUTTER;
-  const baseL = anchor.gx - gw - GUTTER;
-  const baseD = anchor.gy + anchor.gh + GUTTER;
-  const baseU = anchor.gy - gh - GUTTER;
-
-  const tryFast = (x:number,y:number)=> (
-    x>=0 && y>=0 && x<=XMAX && y<=YMAX && canPlacePS(x,y,gw,gh,ps,W,H)
-  );
-
-  // макс радиус по границам мира
-  const rMaxR = Math.max(0, XMAX - baseR);
-  const rMaxL = Math.max(0, baseL);
-  const rMaxD = Math.max(0, YMAX - baseD);
-  const rMaxU = Math.max(0, baseU);
-  const RMAX = Math.max(rMaxR, rMaxL, rMaxD, rMaxU);
-
-  for (let r = 0; r <= RMAX; r++) {
-    // RIGHT: x фиксируем, y сверху вниз около anchor.gy
-    {
-      const x = baseR + r;
-      if (x >= 0 && x <= XMAX) {
-        for (let y = anchor.gy - r; y <= anchor.gy + r; y++) {
-          if (tryFast(x, y)) return { gx: x, gy: y };
-        }
-      }
-    }
-    // DOWN: y фиксируем, x слева направо около anchor.gx
-    {
-      const y = baseD + r;
-      if (y >= 0 && y <= YMAX) {
-        for (let x = anchor.gx - r; x <= anchor.gx + r; x++) {
-          if (tryFast(x, y)) return { gx: x, gy: y };
-        }
-      }
-    }
-    // LEFT
-    {
-      const x = baseL - r;
-      if (x >= 0 && x <= XMAX) {
-        for (let y = anchor.gy - r; y <= anchor.gy + r; y++) {
-          if (tryFast(x, y)) return { gx: x, gy: y };
-        }
-      }
-    }
-    // UP
-    {
-      const y = baseU - r;
-      if (y >= 0 && y <= YMAX) {
-        for (let x = anchor.gx - r; x <= anchor.gx + r; x++) {
-          if (tryFast(x, y)) return { gx: x, gy: y };
-        }
-      }
-    }
-  }
-  return null; // нет места
-}
-
-// Общий fallback для image/video — спираль от центра под конкретный размер
-function findPlacementGeneric(items: SBItem[], gw: number, gh: number, W:number, H:number) {
-  const o = spawnFor(gw, gh, W, H);
-  const ok = (x:number,y:number)=> canPlaceRect(x,y,gw,gh,items,W,H);
-  return spiralFrom(o.gx, o.gy, ok, 30000);
-}
-
-// Спираль от точки (sx, sy) по часовой с шагом 1 клетка
-function spiralFrom(
-  sx:number, sy:number,
-  ok:(x:number,y:number)=>boolean,
-  maxRun=6000
-): {gx:number;gy:number}|null {
-  let x = sx, y = sy;
-  if (ok(x,y)) return { gx:x, gy:y };
-  let run = 1;
-  const walk = (dx:number,dy:number,steps:number) => {
-    for (let i=0;i<steps;i++){
-      x += dx; y += dy;
-      if (ok(x,y)) return true;
-    }
-    return false;
-  };
-  while (run<maxRun){
-    if (walk(1,0,run)) return {gx:x,gy:y};   // R
-    if (walk(0,1,run)) return {gx:x,gy:y};   // D
-    run++;
-    if (walk(-1,0,run)) return {gx:x,gy:y};  // L
-    if (walk(0,-1,run)) return {gx:x,gy:y};  // U
-    run++;
-  }
-  return null;
-}
-
-function* zigzag(start:number, step:number, min:number, max:number) {
-  const seen = new Set<number>();
-  let k = 0;
-  const clamp = (v:number)=> Math.max(min, Math.min(max, v));
-  while (true) {
-    const off = (k===0) ? 0 : Math.ceil(k/2) * (k%2===0 ? -step : step);
-    const v = clamp(start + off);
-    if (!seen.has(v)) {
-      seen.add(v);
-      yield v;
-    }
-    if (seen.size >= Math.floor((max-min)/step) + 1) break;
-    k++;
-  }
-}
-
-// возвращает [lo, hi], выровненные к классу (start mod step)
-function alignedBounds(start:number, step:number, min:number, max:number){
-  const lo = start + Math.ceil((min - start)/step)*step;
-  const hi = start + Math.floor((max - start)/step)*step;
-  return [lo, hi];
-}
-
-// центр-наружу, только по допустимым выровненным точкам в [min,max]
-function* zigzagAligned(start:number, step:number, min:number, max:number) {
-  const [lo, hi] = alignedBounds(start, step, min, max);
-  if (lo > hi) return;
-  const clamp = (v:number)=> Math.max(lo, Math.min(hi, v));
-  const c = clamp(start);
-
-  yield c;
-  for (let off = step; ; off += step) {
-    let any = false;
-    const a = c + off; if (a <= hi) { yield a; any = true; }
-    const b = c - off; if (b >= lo) { yield b; any = true; }
-    if (!any) break;
-  }
-}
-
-// ——— Layout для Moodboard: justified-строки без отступов ———
-// Возвращает [mins[], maxs[]] для рядовых карточек при высоте h и допуске eps
-function rowRangesForRatios(ratios:number[], h:number, eps:number, minCell:number, maxCell:number) {
-  const mins:number[] = [];
-  const maxs:number[] = [];
-  for (const r of ratios) {
-    const rLo = Math.max(r * (1 - eps), R_MIN); // не меньше глобального минимума
-    const rHi = Math.min(r * (1 + eps), R_MAX); // не больше глобального максимума
-    const wMin = Math.max(minCell, Math.ceil(rLo * h));
-    const wMax = Math.min(maxCell, Math.floor(rHi * h));
-    mins.push(wMin);
-    maxs.push(Math.max(wMax, wMin)); // safety
-  }
-  return { mins, maxs };
-}
-
-// ——— Колонки: обратные диапазоны по высоте при фиксированной ширине колонки w ———
-function colRangesForRatios(ratios:number[], w:number, eps:number, minCell:number, maxCell:number) {
-  const mins:number[] = [];
-  const maxs:number[] = [];
-  for (const r of ratios) {
-    const rLo = Math.max(r * (1 - eps), R_MIN);
-    const rHi = Math.min(r * (1 + eps), R_MAX);
-    // h = w / r  → при ослаблении берём диапазон [w / rHi, w / rLo]
-    const hMin = Math.max(minCell, Math.ceil(w / rHi));
-    const hMax = Math.min(maxCell, Math.floor(w / rLo));
-    mins.push(hMin);
-    maxs.push(Math.max(hMax, hMin));
-  }
-  return { mins, maxs };
-}
-
-type MoodLayoutMode = 'rows' | 'cols' | 'combo';
-type MoodShuffleMode = 'auto' | 'rows' | 'cols' | 'combo';
-type MoodOpts = {
-  fullFill: boolean;
-  keepAspect: boolean;
-  mode: MoodLayoutMode;
-  intensity: number;   // 0..1
-  columnBias: number;  // 0..1
-};
-
-function layoutMoodboardCombo(itemsIn: SBItem[], W:number, H:number, optsBase: MoodOpts): SBItem[] {
-  const items = itemsIn.filter(Boolean).map(i => ({ ...i }));
-  if (!items.length) return items;
-
-  const fullFill = !!optsBase.fullFill;
-  if (fullFill) shuffleInPlace(items);
-
-  // разбиваем на 2 или 3 блока
-  const blocks = (Math.random() < (0.5 + 0.4*optsBase.intensity)) ? 3 : 2;
-  // случайно — вертикальные (делим W) или горизонтальные (делим H)
-  const vertical = Math.random() < 0.5;
-
-  // пропорции (мягкие, чтобы не было «узких» полос)
-  const parts:number[] = [];
-  let rest = 1;
-  for (let i=0;i<blocks-1;i++){
-    const p = clamp(Math.random()*0.5 + 0.25, 0.2, 0.6); // 0.25..0.75
-    const take = (i===blocks-1) ? rest : clamp(p*rest, 0.2, rest - 0.2*(blocks-1-i));
-    parts.push(take); rest -= take;
-  }
-  parts.push(rest);
-
-  // раздаём айтемы пропорционально площади блока
-  const counts = parts.map(p => Math.max(1, Math.round(items.length * p)));
-  // поправка, чтобы сумма была ровно N
-  let diff = counts.reduce((a,b)=>a+b,0) - items.length;
-  while (diff !== 0) {
-    for (let i=0;i<counts.length && diff!==0;i++) {
-      if (diff > 0 && counts[i] > 1) { counts[i]--; diff--; }
-      else if (diff < 0) { counts[i]++; diff++; }
-    }
-  }
-
-  // разрезаем список и раскладываем каждый блок своим режимом
-  let cursor = 0;
-  let offX = 0, offY = 0;
-  const out: SBItem[] = [];
-
-  for (let bi=0; bi<blocks; bi++) {
-    const cnt = counts[bi];
-    const batch = items.slice(cursor, cursor + cnt).map(i => ({ ...i }));
-    cursor += cnt;
-
-    const wPart = vertical ? Math.max(1, Math.floor(W * parts[bi])) : W;
-    const hPart = vertical ? H : Math.max(1, Math.floor(H * parts[bi]));
-
-    // иногда в блоке — строки, иногда — колонки
-    const mode: MoodLayoutMode = Math.random() < 0.5 ? 'rows' : 'cols';
-    const opts: MoodOpts = { ...optsBase, mode, fullFill: true };
-
-    const laid = layoutMoodboard(batch, wPart, hPart, { fullFill: true, intensity: opts.intensity });
-
-    // сдвигаем координаты блоком
-    for (const it of laid) {
-      const i2 = { ...it, gx: it.gx + offX, gy: it.gy + offY };
-      out.push(i2);
-    }
-
-    if (vertical) offX += wPart; else offY += hPart;
-  }
-
-  return out;
-}
-
-type MoodBspOpts = { fullFill: boolean; intensity: number }; // intensity: 0..1
 
 type Region = { x:number; y:number; w:number; h:number; n:number; depth:number };
 
@@ -1458,30 +782,6 @@ function growTileEdge(items: SBItem[], tile: SBItem, direction: Dir, bounds: { m
   if (!backwards && limit > end) tile[size] = limit - start;
 }
 
-function stretchToCanvasEdges(arrIn: SBItem[], W:number, H:number): SBItem[] {
-  const arr = arrIn.map(i => ({ ...i }));
-  const target = { minX: 0, minY: 0, maxX: W-1, maxY: H-1 };
-
-  // порядок обхода: сначала тянем к левому/верхнему краю (чтобы «прилипли»),
-  // потом к правому/нижнему (закрываем финальные щели)
-  const stages: Dir[] = ['left','up','right','down'];
-
-  // упорядочиваем индексы под конкретный этап (к ближайшему краю)
-  const sortFor = (dir: Dir) => {
-    const idxs = arr.map((_,i)=>i);
-    if (dir==='left')  idxs.sort((a,b)=>arr[a].gx - arr[b].gx);
-    if (dir==='right') idxs.sort((a,b)=> (arr[b].gx + arr[b].gw) - (arr[a].gx + arr[a].gw));
-    if (dir==='up')    idxs.sort((a,b)=>arr[a].gy - arr[b].gy);
-    if (dir==='down')  idxs.sort((a,b)=> (arr[b].gy + arr[b].gh) - (arr[a].gy + arr[a].gh));
-    return idxs;
-  };
-
-  // Every edge reaches its first obstacle in one pass. Later growth can only reduce free space.
-  for (const direction of stages) {
-    for (const index of sortFor(direction)) growTileEdge(arr, arr[index], direction, target);
-  }
-  return arr;
-}
 
 // A tile's handlers must see the latest board even when a camera move skips its render.
 function useTileHandler<A extends unknown[], R>(handler: (...args: A) => R) {
@@ -2675,7 +1975,6 @@ function AppInner() {
   }
 
 
-
   function switchBoard(nextBoard: BoardKey) {
     if (nextBoard === board) return;
     clearStageGestures();
@@ -3458,7 +2757,7 @@ const Tile = React.memo(function Tile({
       </> );
 
   return (
-    <div 
+    <div
       ref={rootRef}
       onPointerEnter={event => setHovered(event.pointerType !== 'touch')}
       onPointerLeave={() => setHovered(false)}
