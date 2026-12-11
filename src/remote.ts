@@ -14,7 +14,8 @@ export type RemoteSaveResult = RemoteSavedResult | { status: 'superseded' };
 export type SetupStatus = { d1Configured: boolean; r2Configured: boolean; writePasswordConfigured: boolean; ready: boolean; d1Reachable?: boolean; r2Reachable?: boolean; artboardMetadataVersion?: ArtboardMetadataVersion };
 import { boardItemGap, mergeBoardItems } from './collaboration';
 
-const API = import.meta.env?.VITE_API_BASE || '/api';
+const API = '/api';
+const readOptions = (pass: string): RequestInit => ({ cache: 'no-store', credentials: 'omit', redirect: 'error', headers: { 'x-pass': pass } });
 const LEGACY_ARTBOARD_LIMIT = 20_000;
 const GRID = 16;
 
@@ -73,9 +74,10 @@ function makeConflict(message: string, remote: RemoteArtboardMetadata & { revisi
   return error;
 }
 
-export async function remoteSetupStatus(): Promise<SetupStatus | null> {
+export async function remoteSetupStatus(pass?: string): Promise<SetupStatus | null> {
+  if (!pass) return null;
   try {
-    const response = await fetch(`${API}?op=setup-status`);
+    const response = await fetch(`${API}?op=setup-status`, readOptions(pass));
     if (!response.ok) return null;
     const status = await response.json();
     return {
@@ -88,40 +90,23 @@ export async function remoteSetupStatus(): Promise<SetupStatus | null> {
   } catch { return null; }
 }
 
-export async function verifyRemoteSetup(): Promise<Pick<SetupStatus, 'd1Reachable' | 'r2Reachable' | 'writePasswordConfigured'> | null> {
+export async function verifyRemoteSetup(pass?: string): Promise<Pick<SetupStatus, 'd1Reachable' | 'r2Reachable' | 'writePasswordConfigured'> | null> {
+  if (!pass) return null;
   try {
-    const response = await fetch(`${API}?op=verify-setup`);
+    const response = await fetch(`${API}?op=verify-setup`, readOptions(pass));
     if (!response.ok) return null;
     const result = await response.json();
     return { d1Reachable: !!result.d1Reachable, r2Reachable: !!result.r2Reachable, writePasswordConfigured: !!result.writePasswordConfigured };
   } catch { return null; }
 }
 
-export async function uploadBlobToS3(board: BoardKey, id: string, blob: Blob, pass: string) {
-  const mime = blob.type || 'application/octet-stream';
-
-  // 1) просим у бэка presigned PUT
-  const sig = await fetch(`${API}?op=sign-upload`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-pass': pass },
-    body: JSON.stringify({ board, id, mime })
-  });
-  if (!sig.ok) throw new Error(await sig.text());
-  const { signedUrl, publicUrl } = await sig.json();
-
-  // 2) грузим прямо в S3 endpoint Supabase
-  const put = await fetch(signedUrl, { method: 'PUT', headers: { 'content-type': mime }, body: blob });
-  if (!put.ok) throw new Error(`upload failed ${put.status}`);
-
-  return { publicUrl };
-}
-
-async function requestBoard(board: BoardKey, knownRevision?: number): Promise<RemotePollResult | null> {
+async function requestBoard(board: BoardKey, knownRevision?: number, pass?: string): Promise<RemotePollResult | null> {
+  if (!pass) return null;
   const params = new URLSearchParams({ op: 'list', board });
   const hasRevision = knownRevision !== undefined && Number.isSafeInteger(knownRevision) && knownRevision >= 0;
   if (hasRevision) params.set('knownRevision', String(knownRevision));
   try {
-    const r = await fetch(API + '?' + params, { cache: 'no-store' });
+    const r = await fetch(API + '?' + params, readOptions(pass));
     if (!r.ok) return null;
     const j = await r.json();
     const metadata = decodeMetadata(j, board);
@@ -135,14 +120,14 @@ async function requestBoard(board: BoardKey, knownRevision?: number): Promise<Re
   } catch { return null; }
 }
 
-export async function remoteLoad(board: BoardKey): Promise<RemoteBoard | null> {
-  const data = await requestBoard(board);
+export async function remoteLoad(board: BoardKey, pass?: string): Promise<RemoteBoard | null> {
+  const data = await requestBoard(board, undefined, pass);
   return data && !('unchanged' in data) ? data : null;
 }
 
 /** Polls by revision; old API versions may still return a full snapshot. */
-export function remotePoll(board: BoardKey, knownRevision: number): Promise<RemotePollResult | null> {
-  return requestBoard(board, knownRevision);
+export function remotePoll(board: BoardKey, knownRevision: number, pass?: string): Promise<RemotePollResult | null> {
+  return requestBoard(board, knownRevision, pass);
 }
 
 type PendingSave = { timer: number; resolve: (result: RemoteSaveResult) => void; reject: (error: Error) => void };
@@ -161,16 +146,16 @@ async function saveSnapshot(
   const op = writesMetadata ? 'save-artboard' : 'save';
   const submittedArtboard = options.artboard;
   const res = await fetch(API + '?op=' + op, {
-    method: 'POST',
+    method: 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store',
     headers: { 'Content-Type': 'application/json', 'x-pass': pass },
     body: JSON.stringify({
-      board, items, pass, baseRevision,
+      board, items, baseRevision,
       ...(writesMetadata ? { artboard: submittedArtboard, artboardMetadataVersion: 1 } : {}),
     }),
   });
   const body = await res.json().catch(() => ({}));
   if (res.status === 409) {
-    const latest = await remoteLoad(board);
+    const latest = await remoteLoad(board, pass);
     const error = makeConflict(body.error || 'This board changed elsewhere.',
       latest ?? { ...decodeMetadata(body, board), revision: body.revision });
     if (allowMerge && latest) {
@@ -196,6 +181,7 @@ async function saveSnapshot(
   if (!res.ok) {
     const error: RemoteSaveError = new Error(body.error || (res.status + ' ' + await res.text().catch(() => '')));
     error.status = res.status;
+    if (typeof body.code === 'string') error.code = body.code;
     throw error;
   }
   if (!Number.isInteger(body.revision)) throw new Error('Server did not return the new board revision');

@@ -42,16 +42,15 @@ test('round trip empty dimensions and distinguish legacy metadata from an explic
   assert.deepEqual(mergeCanvasSizes(base, larger, { w: 6400, h: 3600 }), { size: larger, conflict: true });
 });
 
-test('App uses the full committed model and schedules even a dimension-only edit', () => {
+test('App persists dimension-only changes locally and explicit cloud save uses the committed model', () => {
   const resize = app.slice(app.indexOf('function applyCanvasSize()'), app.indexOf('const containerRef ='));
-  assert.match(resize, /markBoardEdit\(board\)[\s\S]*if \(layout !== current\)[\s\S]*setBoardCanvas\(board, size\)/);
+  assert.match(resize, /markBoardEdit\(\)[\s\S]*if \(layout !== current\)[\s\S]*setBoardCanvas\(board, size\)/);
   assert.match(resize, /if \(!fitsCanvas\(size, current\)\)/);
-  assert.match(app, /remoteSave\(board, snapshot, passRef\.current, baseRevision, baseItems, saveOptions\(board, canvas\)\)/);
-  assert.match(app, /\[board, items, itemsBoard, canvas, collaborationConflict, savingBoard, remoteReadyVersion\]/);
+  assert.match(app, /function setBoardCanvas[\s\S]*?saveWorkspaceData\('sb:canvas:' \+ targetBoard/);
   assert.match(app, /sourceItems = itemsRef\.current\.map/);
-  assert.match(app, /applyBoardSnapshot\(targetBoard, remoteItems, canvasFromCloud\(targetBoard, artboard\)\)/);
-  assert.match(app, /overwrite: !!conflict/);
-  assert.match(app, /needsModernArtboard\(sourceSize\) && options\.artboardMetadataVersion !== 1/);
+  assert.match(app, /remoteSaveNow\(targetBoard,sourceItems,password,review\.revision,review\.items/);
+  assert.match(app, /overwrite:true,artboard:canvasToCloud\(sourceSize\)/);
+  assert.match(app, /needsModernArtboard\(sourceSize\) && review\.artboardMetadataVersion!==1/);
   assert.doesNotMatch(app, /remoteSave(?:Now)?\([^\n]*visibleTiles/);
 });
 
@@ -66,13 +65,13 @@ test('a clipboard fallback reports success strictly on an actual URL write', () 
   assert.doesNotMatch(app, /if \(await copyTileLink/);
 });
 
-test('reopening a board waits for any in-flight save and never uses stale pending state', () => {
-  const load = app.slice(app.indexOf('const loadAfterWrites ='), app.indexOf('[board]);', app.indexOf('const loadAfterWrites =')));
-  assert.match(load, /while \(isCurrent\(\)\)[\s\S]*?boardSaveRequestsRef\.current\[requestedBoard\][\s\S]*?await new Promise/);
-  assert.match(load, /const data = await remoteLoad\(requestedBoard\);\s*if \(!isCurrent\(\)\) return null;\s*\/\/[^\n]+\s*if \(!boardSaveRequestsRef\.current\[requestedBoard\]\) return data;/);
-  assert.match(load, /pendingOnEntry && hasPendingLocalBoard\(requestedBoard\)/);
-  assert.match(load, /active = false; cancelWait\?\.\(\)/);
-  assert.match(app, /function finishBoardRequest[\s\S]*?for \(const complete of boardSaveSettledRef\.current\[targetBoard\]\) complete\(\)/);
+test('launch/reopening is local-only; an explicit cloud review cannot apply a stale response', () => {
+  assert.match(app, /const \[cloudPass,setCloudPass\] = useState<string\|null>\(null\)/);
+  const review = app.slice(app.indexOf('async function reviewLegacyCloud'), app.indexOf('async function downloadPreviousCloud'));
+  assert.match(review, /await remoteLoad\(target,password\)/);
+  assert.match(review, /cloudPassRef\.current!==password[\s\S]*boardSelectionEpochRef\.current!==epoch/);
+  assert.doesNotMatch(review, /setItems\(|applyBoardSnapshot\(/);
+  assert.doesNotMatch(app, /remotePoll\(|remoteSave\(/);
 });
 
 test('enlarging an occupied board keeps its camera when no items are repacked', () => {

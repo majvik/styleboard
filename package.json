@@ -5,10 +5,13 @@
   "type": "module",
   "scripts": {
     "dev": "dotenv -e .env -- concurrently -k \"vite\" \"dotenv -e .env -- netlify functions:serve --port 9999\"",
+    "dev:local": "vite",
     "build": "vite build",
     "preview": "vite preview",
     "test": "node --experimental-strip-types --test tests/*.test.mjs",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit --incremental false --noUnusedLocals --noUnusedParameters",
+    "release:check": "npm test && npm run typecheck && npm run build",
+    "bench:beta": "node --experimental-strip-types scripts/bench-beta.mjs"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.884.0",
@@ -38,6 +41,6 @@
     "vite": "^8.3.8"
   },
   "engines": {
-    "node": ">=22.13.0"
+    "node": ">=24.24.0 <25"
   }
 }

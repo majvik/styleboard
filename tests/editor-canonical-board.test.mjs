@@ -33,8 +33,9 @@ test('App wiring keeps manual save and export sourced from canonical items, not 
   // Static wiring check: the offscreen export behavior above is exercised independently.
   // This deliberately does not call the user's cloud database or pretend to be an E2E Save test.
   assert.match(app, /async function exportApprovedDesign\(\)[\s\S]*?const items = itemsRef\.current;[\s\S]*?collectStyleboardExport\(target, items,/);
-  assert.match(app, /async function saveBoardToCloud\(\)[\s\S]*?explicitCloudSave\(targetBoard\)/);
-  assert.match(app, /async function explicitCloudSave\([\s\S]*?const sourceItems = itemsRef\.current\.map\(item => \(\{ \.\.\.item \}\)\);[\s\S]*?upgradeIdbUrls\(sourceItems, targetBoard, password\)[\s\S]*?remoteSaveNow\(targetBoard, upgraded, password/);
+  assert.match(app, /function saveBoardOnDevice\(\)[\s\S]*?saveBoard\(targetBoard,itemsRef\.current,projectId\)/);
+  assert.match(app, /async function explicitCloudSave\([\s\S]*?const sourceItems = itemsRef\.current\.map\([\s\S]*?remoteSaveNow\(targetBoard,sourceItems,password/);
+  assert.doesNotMatch(app, /uploadBlobToS3\(/);
   assert.doesNotMatch(app, /(?:saveBoard|remoteSave|collectStyleboardExport)\([^\n]*visibleTiles/);
 });
 

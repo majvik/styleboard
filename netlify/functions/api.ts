@@ -2,50 +2,37 @@
 import type { Handler } from '@netlify/functions';
 import { handleStyleboardAi } from '../lib/styleboard-ai.ts';
 
-// AWS SDK signs browser uploads to Cloudflare R2.
-import { S3Client, PutObjectCommand, ListObjectsV2Command } from '@aws-sdk/client-s3';
-import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import { createHash, timingSafeEqual } from 'node:crypto';
 
 const CF_ACCOUNT_ID = process.env.CLOUDFLARE_ACCOUNT_ID || '';
 const CF_API_TOKEN = process.env.CLOUDFLARE_API_TOKEN || '';
 const D1_DATABASE_ID = process.env.D1_DATABASE_ID || '';
-
-// Cloudflare R2 configuration
-const R2_ENDPOINT = process.env.R2_ENDPOINT || (CF_ACCOUNT_ID ? `https://${CF_ACCOUNT_ID}.r2.cloudflarestorage.com` : '');
-const R2_ACCESS_KEY = process.env.R2_ACCESS_KEY_ID || '';
-const R2_SECRET_KEY = process.env.R2_SECRET_ACCESS_KEY || '';
-const R2_BUCKET = process.env.R2_BUCKET || '';
-const R2_PUBLIC_URL = process.env.R2_PUBLIC_URL || '';
-const R2_REGION = process.env.R2_REGION || 'auto';
-
-// R2 uses the S3 API with path-style bucket addressing.
-const s3 = new S3Client({
-  region: R2_REGION,
-  credentials: { accessKeyId: R2_ACCESS_KEY || 'unconfigured', secretAccessKey: R2_SECRET_KEY || 'unconfigured' },
-  endpoint: R2_ENDPOINT || undefined,
-  forcePathStyle: true,
-});
+const d1Configured = !!(CF_ACCOUNT_ID && CF_API_TOKEN && D1_DATABASE_ID);
+const BOARD_CARD_LIMIT = 100;
+const MAX_LEGACY_BODY_BYTES = 1_000_000;
 
 async function d1Query(sql: string, params: unknown[] = []) {
   if (!CF_ACCOUNT_ID || !CF_API_TOKEN || !D1_DATABASE_ID) throw new Error('Cloudflare D1 is not configured');
   const response = await fetch(`https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/d1/database/${D1_DATABASE_ID}/query`, {
-    method: 'POST',
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(6000),
     headers: { Authorization: `Bearer ${CF_API_TOKEN}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ sql, params }),
   });
-  const result = await response.json() as { success?: boolean; errors?: Array<{ message?: string }>; result?: Array<{ results?: any[] }> };
-  if (!response.ok || !result.success) throw new Error(result.errors?.[0]?.message || `D1 request failed (${response.status})`);
+  if (!response.ok) throw new Error('D1 query failed');
+  const result = await response.json() as { success?: boolean; result?: Array<{ success?: boolean; results?: any[] }> };
+  if (!result.success || !result.result?.[0] || result.result[0].success === false) throw new Error('D1 query failed');
   return result.result?.[0]?.results || [];
 }
 async function d1Batch(batch: Array<{ sql: string; params?: unknown[] }>) {
   if (!CF_ACCOUNT_ID || !CF_API_TOKEN || !D1_DATABASE_ID) throw new Error('Cloudflare D1 is not configured');
   const response = await fetch(`https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/d1/database/${D1_DATABASE_ID}/query`, {
-    method: 'POST',
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(6000),
     headers: { Authorization: `Bearer ${CF_API_TOKEN}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ batch }),
   });
-  const result = await response.json() as { success?: boolean; errors?: Array<{ message?: string }>; result?: Array<{ success?: boolean; results?: any[]; meta?: { changes?: number } }> };
-  if (!response.ok || !result.success || result.result?.some(statement => statement.success === false)) throw new Error(result.errors?.[0]?.message || `D1 batch failed (${response.status})`);
+  if (!response.ok) throw new Error('D1 batch failed');
+  const result = await response.json() as { success?: boolean; result?: Array<{ success?: boolean; results?: any[]; meta?: { changes?: number } }> };
+  if (!result.success || result.result?.length !== batch.length || result.result.some(statement => statement.success === false)) throw new Error('D1 batch failed');
   return result.result || [];
 }
 
@@ -115,7 +102,7 @@ function upgradeRequired() {
   return ok(428, JSON.stringify({
     code: 'upgrade_required',
     error: 'Update the editor to save or clear a board larger than 20,000 px.',
-  }), cors());
+  }));
 }
 
 // The D1 limit on any one bound string is 2 MB. Keeping JSON inputs at or below
@@ -146,105 +133,78 @@ function pickHeader(headers: Record<string,string|undefined>, name: string) {
   return undefined;
 }
 
-function cryptoRandom() {
-  if (typeof crypto !== 'undefined' && 'randomUUID' in crypto) return crypto.randomUUID();
-  return `id_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`;
+function legacyOrigin() {
+  if (process.env.STYLEBOARD_LEGACY_CLOUD_ENABLED !== 'true' || !process.env.WRITE_PASSWORD) return;
+  let url: URL;
+  try { url = new URL(process.env.STYLEBOARD_LEGACY_CLOUD_ORIGIN || ''); } catch { return; }
+  if (url.username || url.password || url.search || url.hash || url.pathname !== '/') return;
+  const local = process.env.NETLIFY_DEV === 'true' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  if (url.protocol === 'https:' || (local && url.protocol === 'http:')) return url.origin;
 }
+const passwordHash = (value: string) => createHash('sha256').update(value, 'utf8').digest();
 
 export const handler: Handler = async (event) => {
-  const url = new URL(event.rawUrl);
+  let url: URL;
+  try { url = new URL(event.rawUrl); } catch { return err(400, 'Invalid request'); }
   const op = url.searchParams.get('op') || 'list';
   if (op.startsWith('design-')) {
-    return handleStyleboardAi(op, event, {
-      env: process.env, db: CF_ACCOUNT_ID && CF_API_TOKEN && D1_DATABASE_ID ? d1Query : undefined,
-    });
+    return handleStyleboardAi(op, event, { env: process.env, db: d1Configured ? d1Query : undefined });
   }
 
-
-  // CORS
-  if (event.httpMethod === 'OPTIONS') {
-    return ok(200, '', { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'Content-Type, x-pass', 'Access-Control-Allow-Methods': 'GET,POST,OPTIONS' });
+  // This is the original installation-wide pair of boards, not a multi-tenant
+  // workspace service. Public deployments leave it disabled even with D1 set.
+  const allowedOrigin = legacyOrigin();
+  if (!allowedOrigin) return err(503, 'Legacy cloud is disabled on this site.', 'legacy_cloud_disabled');
+  const method = event.httpMethod;
+  const origin = pickHeader(event.headers, 'origin');
+  const site = pickHeader(event.headers, 'sec-fetch-site');
+  if (url.origin !== allowedOrigin || (origin !== undefined && origin !== allowedOrigin) ||
+    (site !== undefined && site !== 'same-origin' && site !== 'none') || (method === 'POST' && origin !== allowedOrigin)) {
+    return err(403, 'Request origin is not allowed.', 'origin_not_allowed');
   }
+  for (const key of url.searchParams.keys()) {
+    if (!['op', 'board', 'knownRevision'].includes(key) || url.searchParams.getAll(key).length !== 1) {
+      return err(400, 'Unknown or duplicate request parameter.');
+    }
+  }
+  const pass = pickHeader(event.headers, 'x-pass');
+  if (!pass || Buffer.byteLength(pass) > 1024 || !timingSafeEqual(passwordHash(pass), passwordHash(process.env.WRITE_PASSWORD!))) {
+    return err(401, 'Cloud authorization required.', 'unauthorized');
+  }
+
+  const savesArtboard = op === 'save-artboard';
+  const saves = op === 'save' || savesArtboard;
+  const mutating = op === 'clear' || saves || op === 'sign-upload';
+  if (method !== (mutating ? 'POST' : 'GET')) return err(405, mutating ? 'POST required' : 'GET required');
+  if (op === 'sign-upload') return err(503, 'Media uploads are disabled on legacy cloud.', 'legacy_upload_disabled');
 
   try {
     if (op === 'setup-status') {
-      const d1Configured = !!(CF_ACCOUNT_ID && CF_API_TOKEN && D1_DATABASE_ID);
-      const r2Configured = !!(R2_ENDPOINT && R2_ACCESS_KEY && R2_SECRET_KEY && R2_BUCKET && R2_PUBLIC_URL);
-      const writePasswordConfigured = !!process.env.WRITE_PASSWORD;
       return ok(200, JSON.stringify({
-        d1Configured,
-        r2Configured,
-        writePasswordConfigured,
-        ready: d1Configured && r2Configured && writePasswordConfigured,
-        artboardMetadataVersion: ARTBOARD_METADATA_VERSION,
-      }), cors());
+        d1Configured, r2Configured: false, writePasswordConfigured: true, ready: d1Configured,
+        mediaUploadsEnabled: false, artboardMetadataVersion: ARTBOARD_METADATA_VERSION,
+      }));
     }
     if (op === 'verify-setup') {
-      const d1Configured = !!(CF_ACCOUNT_ID && CF_API_TOKEN && D1_DATABASE_ID);
-      const r2Configured = !!(R2_ENDPOINT && R2_ACCESS_KEY && R2_SECRET_KEY && R2_BUCKET && R2_PUBLIC_URL);
-      const checks = await Promise.allSettled([
-        d1Configured ? d1Query('SELECT 1 AS ok') : Promise.reject(new Error('not configured')),
-        r2Configured ? s3.send(new ListObjectsV2Command({ Bucket: R2_BUCKET, MaxKeys: 1 })) : Promise.reject(new Error('not configured')),
-      ]);
+      if (d1Configured) await d1Query('SELECT 1 AS ok');
       return ok(200, JSON.stringify({
-        d1Reachable: checks[0].status === 'fulfilled',
-        r2Reachable: checks[1].status === 'fulfilled',
-        writePasswordConfigured: !!process.env.WRITE_PASSWORD,
-      }), cors());
+        d1Reachable: d1Configured, r2Reachable: false, writePasswordConfigured: true, mediaUploadsEnabled: false,
+      }));
     }
-    const savesArtboard = op === 'save-artboard';
-    const mutating = op === 'clear' || op === 'save' || savesArtboard || op === 'sign-upload';
-    if (mutating && event.httpMethod !== 'POST') return err(405, 'POST required');
+    if (!d1Configured) return err(503, 'Cloud board storage is unavailable.', 'cloud_unavailable');
     let body: any = {};
-    if (mutating && event.body) {
-      try { body = JSON.parse(event.body); }
-      catch { return err(400, 'Invalid JSON body'); }
-      if (!body || typeof body !== 'object' || Array.isArray(body)) return err(400, 'Invalid JSON body');
-    }
-    const authorized = () => !!process.env.WRITE_PASSWORD &&
-      (pickHeader(event.headers as any, 'x-pass') || body.pass || '') === process.env.WRITE_PASSWORD;
-    // ─────────────────────────────────────────────────────────────
-    // 1) ПОДПИСЬ ЗАГРУЗКИ В S3 (Supabase Storage S3-совместимый)
-    // ─────────────────────────────────────────────────────────────
-    if (op === 'sign-upload') {
-      if (!authorized()) {
-        return { statusCode: 401, headers: { ...cors(), 'Content-Type': 'application/json' }, body: JSON.stringify({ error: 'unauthorized' }) };
+    if (saves) {
+      if (pickHeader(event.headers, 'content-type')?.split(';', 1)[0].trim().toLowerCase() !== 'application/json' || event.isBase64Encoded) {
+        return err(415, 'Use a JSON request body.');
       }
-
-      // Проверяем, что S3 переменные определены
-      if (!R2_ENDPOINT || !R2_ACCESS_KEY || !R2_SECRET_KEY || !R2_BUCKET || !R2_PUBLIC_URL) {
-        return { statusCode: 503, headers: { ...cors(), 'Content-Type': 'application/json' }, body: JSON.stringify({ error: 'Cloudflare R2 is not configured' }) };
+      if (!event.body) return err(400, 'Invalid JSON body');
+      if (event.body.length > MAX_LEGACY_BODY_BYTES || Buffer.byteLength(event.body) > MAX_LEGACY_BODY_BYTES) {
+        return err(413, 'Cloud save is too large.');
       }
-
-      const board: BoardKey = body.board === 'styleboard' ? 'styleboard' : 'moodboard';
-      const id: string = body.id || cryptoRandom();
-      const mime: string = typeof body.mime === 'string' && body.mime ? body.mime : 'application/octet-stream';
-      if (!/^(image|video)\/[a-z0-9.+-]+$/i.test(mime)) return err(400, 'Only image and video uploads are supported');
-      const subtype = mime.split('/')[1].toLowerCase();
-      const ext = subtype === 'jpeg' ? 'jpg' : subtype === 'quicktime' ? 'mov' : subtype === 'x-msvideo' ? 'avi' : subtype === 'x-matroska' ? 'mkv' : subtype;
-      const objectKey = `${board}/${id}.${ext}`;
-
-      // Подписываем однократный PUT на 5 минут
-      const cmd = new PutObjectCommand({
-        Bucket: R2_BUCKET,
-        Key: objectKey,
-        ContentType: mime,
-      });
-      const signedUrl = await getSignedUrl(s3, cmd, { expiresIn: 60 * 5 });
-
-      // Публичный URL (для чтения) через Supabase public endpoint:
-      const publicUrl = `${R2_PUBLIC_URL.replace(/\/$/, '')}/${objectKey}`;
-
-      return {
-        statusCode: 200,
-        headers: { ...cors(), 'Content-Type': 'application/json' },
-        body: JSON.stringify({ signedUrl, publicUrl, id, objectKey })
-      };
+      try { body = JSON.parse(event.body); } catch { return err(400, 'Invalid JSON body'); }
+      if (!body || typeof body !== 'object' || Array.isArray(body) || 'pass' in body || 'password' in body) return err(400, 'Invalid JSON body');
     }
 
-    // ─────────────────────────────────────────────────────────────
-    // 2) CRUD в БД (как и раньше)
-    // ─────────────────────────────────────────────────────────────
     if (op === 'list') {
       const board = url.searchParams.get('board');
       if (!board) return err(400, 'board is required');
@@ -264,18 +224,16 @@ export const handler: Handler = async (event) => {
       const artboard = readArtboard(rows[0]);
       const metadata = { artboardMetadataVersion: ARTBOARD_METADATA_VERSION, ...(artboard ? { artboard } : {}) };
       if (rows.length && knownRevision === revision) {
-        return ok(200, JSON.stringify({ unchanged: true, revision, ...metadata }), { ...cors(), 'Cache-Control': 'no-store' });
+        return ok(200, JSON.stringify({ unchanged: true, revision, ...metadata }));
       }
       const items = rows.filter((row: any) => row.id !== null).map(({ mediaZoom, mediaX, mediaY, artboardWidth: _width, artboardHeight: _height, ...item }: any) => ({
         ...item,
         ...(mediaZoom == null ? {} : { mediaView: { zoom: mediaZoom, x: mediaX, y: mediaY } }),
       }));
-      return ok(200, JSON.stringify({ items, revision, ...metadata }), { ...cors(), 'Cache-Control': 'no-store' });
+      return ok(200, JSON.stringify({ items, revision, ...metadata }));
     }
 
     if (op === 'clear') {
-      if (!authorized()) return err(401, 'Unauthorized');
-
       const board = url.searchParams.get('board'); // можно указать конкретный
       if (board && board !== 'moodboard' && board !== 'styleboard') return err(400, 'invalid board');
       await ensureD1Schema();
@@ -289,12 +247,10 @@ export const handler: Handler = async (event) => {
         { sql: "UPDATE sb_board_revisions SET revision = revision + 1 WHERE board IN ('moodboard', 'styleboard') AND " + target + guard, params },
       ]);
       if (results[results.length - 1]?.meta?.changes !== (board ? 1 : 2)) return upgradeRequired();
-      return ok(200, JSON.stringify({ ok: true }), cors());
+      return ok(200, JSON.stringify({ ok: true }));
     }
 
-    if (op === 'save' || savesArtboard) {
-      if (!authorized()) return err(401, 'Unauthorized');
-
+    if (saves) {
       const { board, items } = body;
       if (!board) return err(400, 'board is required');
       if (board !== 'moodboard' && board !== 'styleboard') return err(400, 'invalid board');
@@ -306,8 +262,11 @@ export const handler: Handler = async (event) => {
         if (!validArtboard(board, body.artboard)) return err(400, 'Invalid artboard dimensions');
         artboard = { width: body.artboard.width, height: body.artboard.height };
       }
+      const submittedIDs = new Set<string>();
       const validItems = items.every((it: any) => {
-        if (!it || typeof it !== 'object' || typeof it.id !== 'string' || !it.id.trim() || typeof it.url !== 'string') return false;
+        if (!it || typeof it !== 'object' || typeof it.id !== 'string' || !it.id.trim()
+          || submittedIDs.has(it.id) || typeof it.url !== 'string') return false;
+        submittedIDs.add(it.id);
         if (!['image', 'video', 'site'].includes(it.kind)) return false;
         if (it.mediaView !== undefined) {
           const view = it.mediaView;
@@ -322,7 +281,7 @@ export const handler: Handler = async (event) => {
           return false;
         }
       });
-      if (!validItems) return err(400, 'Invalid item; save local media through R2 and use external HTTP(S) URLs');
+      if (!validItems) return err(400, 'Invalid item. Keep local-only media on this device or use an external HTTP(S) reference.');
 
       const widthCells = Math.floor((artboard?.width ?? LEGACY_ARTBOARD_LIMIT) / GRID);
       const heightCells = Math.floor((artboard?.height ?? LEGACY_ARTBOARD_LIMIT) / GRID);
@@ -334,6 +293,24 @@ export const handler: Handler = async (event) => {
       // D1 batch. Each statement is a no-op on stale revision; old clients
       // are also blocked when the stored metadata marks a large artboard.
       const revision = body.baseRevision as number;
+      await ensureD1Schema();
+      if (items.length > BOARD_CARD_LIMIT) {
+        // Grandfather an oversized board without trimming it. The SELECT reads
+        // IDs and revision in one snapshot; the batch CAS below rejects any
+        // interleaving write before it can delete or insert a row.
+        const existing = await d1Query(
+          'SELECT i.id, r.revision, a.width AS artboardWidth, a.height AS artboardHeight FROM sb_board_revisions r LEFT JOIN sb_items i ON i.board = r.board LEFT JOIN sb_board_artboards a ON a.board = r.board WHERE r.board = ?',
+          [board],
+        );
+        const latestRevision = Number(existing[0]?.revision ?? 0);
+        const latestArtboard = readArtboard(existing[0]);
+        if (!artboard && isLargeArtboard(latestArtboard)) return upgradeRequired();
+        if (latestRevision !== revision) return conflict(latestRevision, latestArtboard);
+        const existingIDs = new Set(existing.map(row => row.id).filter(id => typeof id === 'string'));
+        if (existingIDs.size <= BOARD_CARD_LIMIT || [...submittedIDs].some(id => !existingIDs.has(id))) {
+          return err(413, 'This board can keep its existing cards, but cannot add cards beyond 100.', 'board_card_limit');
+        }
+      }
       const guard = 'EXISTS (SELECT 1 FROM sb_board_revisions r WHERE r.board = ? AND r.revision = ? AND (? = 1 OR NOT EXISTS (SELECT 1 FROM sb_board_artboards a WHERE a.board = r.board AND (a.width > 20000 OR a.height > 20000))))';
       const guardParams = [board, revision, artboard ? 1 : 0];
       const batch: Array<{ sql: string; params: unknown[] }> = [
@@ -377,34 +354,38 @@ export const handler: Handler = async (event) => {
       }
       batch.push({ sql: 'UPDATE sb_board_revisions SET revision = revision + 1 WHERE board = ? AND ' + guard, params: [board, ...guardParams] });
 
-      await ensureD1Schema();
       const results = await d1Batch(batch);
       const revisionChanges = results[results.length - 1]?.meta?.changes;
       if (revisionChanges !== 1) {
         const latestRows = await d1Query('SELECT r.revision, a.width AS artboardWidth, a.height AS artboardHeight FROM sb_board_revisions r LEFT JOIN sb_board_artboards a ON a.board = r.board WHERE r.board = ?', [board]);
         const latestArtboard = readArtboard(latestRows[0]);
         if (!artboard && isLargeArtboard(latestArtboard)) return upgradeRequired();
-        return ok(409, JSON.stringify({
-          error: 'Board changed on the server; reload or explicitly replace with your version.',
-          revision: Number(latestRows[0]?.revision ?? revision),
-          artboardMetadataVersion: ARTBOARD_METADATA_VERSION,
-          ...(latestArtboard ? { artboard: latestArtboard } : {}),
-        }), cors());
+        return conflict(Number(latestRows[0]?.revision ?? revision), latestArtboard);
       }
       return ok(200, JSON.stringify({
         ok: true, revision: revision + 1,
         ...(artboard ? { artboardMetadataVersion: ARTBOARD_METADATA_VERSION, artboard } : {}),
-      }), cors());
+      }));
     }
 
     return err(400, 'Unknown op');
-  } catch (e) {
-    return err(500, 'Internal: ' + (e as Error).message);
+  } catch {
+    return err(503, 'Cloud board storage is unavailable.', 'cloud_unavailable');
   }
 };
 
-function cors() {
-  return { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'Content-Type, x-pass', 'Access-Control-Allow-Methods': 'GET,POST,OPTIONS' };
+function conflict(revision: number, artboard?: Artboard) {
+  return ok(409, JSON.stringify({
+    error: 'Board changed on the server; reload or explicitly replace with your version.',
+    revision, artboardMetadataVersion: ARTBOARD_METADATA_VERSION, ...(artboard ? { artboard } : {}),
+  }));
 }
-function ok(status: number, body = '', headers: Record<string,string> = {}) { return { statusCode: status, headers: { 'Content-Type': 'application/json', ...headers }, body }; }
-function err(status: number, msg: string) { return ok(status, JSON.stringify({ error: msg }), cors()); }
+function ok(status: number, body: string) {
+  return { statusCode: status, headers: {
+    'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'private, no-store, max-age=0',
+    'Netlify-CDN-Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff',
+  }, body };
+}
+function err(status: number, error: string, code?: string) {
+  return ok(status, JSON.stringify({ error, ...(code ? { code } : {}) }));
+}

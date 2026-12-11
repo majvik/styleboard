@@ -117,7 +117,7 @@ test('actual sidebar delete action requires exact workspace name; no cloud/cache
   assert.match(app, /<AppInner key=\{catalog.active\}/);
   assert.match(app, /saveBoard\(boardRef.current, itemsRef.current, projectId\)/);
   assert.match(app, /aria-controls="sb-projects-panel" aria-expanded=\{projectsOpen\}/);
-  assert.match(app, /if \(!cloudEnabled\) return;\s*const requestedBoard = board/);
+  assert.match(app, /const \[cloudPass,setCloudPass\] = useState<string\|null>\(null\)/);
   assert.doesNotMatch(app, /(?:\bwindow\.)?(?:confirm|prompt|alert)\(/);
   const fn = app.slice(app.indexOf('async function projectCommand'), app.indexOf('  function switchBoard'));
   const db = workspace();

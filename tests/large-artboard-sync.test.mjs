@@ -27,6 +27,7 @@ async function sqliteFixture(t) {
   const values = {
     CLOUDFLARE_ACCOUNT_ID: 'fixture-account', CLOUDFLARE_API_TOKEN: 'fixture-token',
     D1_DATABASE_ID: 'fixture-database', WRITE_PASSWORD: 'fixture-password',
+    STYLEBOARD_LEGACY_CLOUD_ENABLED: 'true', STYLEBOARD_LEGACY_CLOUD_ORIGIN: 'https://fixture-board.example.test',
   };
   const old = Object.fromEntries(Object.keys(values).map(k => [k, process.env[k]]));
   Object.assign(process.env, values);
@@ -43,6 +44,7 @@ async function sqliteFixture(t) {
   db.exec(schema.slice(0, schema.indexOf('CREATE TABLE IF NOT EXISTS sb_board_artboards')));
   const { handler } = await import('../netlify/functions/api.ts?fixture=' + encodeURIComponent(t.name));
   const batches = [];
+  let beforeBatch;
   t.mock.method(globalThis, 'fetch', async (_url, init) => {
     const { sql, params, batch } = JSON.parse(init.body);
     if (!batch) {
@@ -52,6 +54,7 @@ async function sqliteFixture(t) {
       return Response.json({ success: true, result: [{ results }] });
     }
     batches.push(batch);
+    const interleave = beforeBatch; beforeBatch = undefined; interleave?.();
     db.exec('BEGIN');
     try {
       const result = batch.map(stmt => ({
@@ -70,14 +73,14 @@ async function sqliteFixture(t) {
     if (board) query.set('board', board);
     if (knownRev !== undefined) query.set('knownRevision', String(knownRev));
     const r = await handler({
-      rawUrl: 'http://localhost/api?' + query,
+      rawUrl: 'https://fixture-board.example.test/api?' + query,
       httpMethod: method,
-      headers: { 'x-pass': 'fixture-password' },
+      headers: { 'x-pass': 'fixture-password', origin: 'https://fixture-board.example.test', 'content-type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     return { status: r.statusCode, json: JSON.parse(r.body) };
   };
-  return { req, batches };
+  return { req, batches, db, interleaveBeforeBatch: callback => { beforeBatch = callback; } };
 }
 
 test('modern save restores full 65k session, dimensions-only empty board and unchanged polls; stale CAS is a no-op', async t => {
@@ -149,14 +152,19 @@ test('new snapshots validate exact ratio/cap, partial cells and unknown version 
   assert.equal((await req('save-artboard', saveBody('moodboard', 0, [tile('last-full-cell', 0, 134)], moodSmall))).status, 200);
 });
 
-test('large multi-chunk replacement keeps media; a midway insert collision rolls back all writes', async t => {
-  const { req, batches } = await sqliteFixture(t);
-  assert.equal((await req('save', saveBody('moodboard', 0, [tile('other-board')]))).status, 200);
+function seedLegacyCards(db, board, items) {
+  const insert = db.prepare('INSERT INTO sb_items (id,board,url,kind,gx,gy,gw,gh) VALUES (?,?,?,?,?,?,?,?)');
+  for (const item of items) insert.run(item.id, board, item.url, item.kind, item.gx, item.gy, item.gw, item.gh);
+}
+
+test('existing multi-chunk replacement keeps media; a later storage failure rolls back every write', async t => {
+  const { req, batches, db } = await sqliteFixture(t);
   const items = Array.from({ length: 1_450 }, (_, i) =>
     tile('x' + i, i, 0, {
       url: 'https://example.test/' + 'é'.repeat(250) + i,
       ...(i % 3 === 0 ? { kind: 'video', mediaView: { zoom: 125, x: 2, y: -3 } } : {}),
     }));
+  seedLegacyCards(db, 'styleboard', items);
   const r = await req('save-artboard', saveBody('styleboard', 0, items, styleLarge));
   assert.equal(r.status, 200);
   const inserts = batches.at(-1).filter(stmt => stmt.sql.startsWith('INSERT INTO sb_items'));
@@ -166,11 +174,58 @@ test('large multi-chunk replacement keeps media; a midway insert collision rolls
   assert.deepEqual(snapshot.json.artboard, styleLarge);
   assert.equal(snapshot.json.items.length, items.length);
   assert.equal(snapshot.json.items.filter(t => t.mediaView).length, items.filter(t => t.mediaView).length);
-  // Same ID already exists on the other board. The delete and an earlier
-  // INSERT chunk must not be visible if the later chunk fails.
-  const collision = [...items.slice(0, 1_448), tile('other-board', 1_449)];
-  assert.equal((await req('save-artboard', saveBody('styleboard', 1, collision, { width: 45_000, height: 45_000 }))).status, 500);
+  db.exec("CREATE TRIGGER blocked_fixture_insert BEFORE INSERT ON sb_items WHEN NEW.id = 'x1449' BEGIN SELECT RAISE(ABORT, 'fixture storage failure'); END");
+  const failed = await req('save-artboard', saveBody('styleboard', 1, items, { width: 45_000, height: 45_000 }));
+  assert.equal(failed.status, 503);
+  assert.equal(failed.json.code, 'cloud_unavailable');
+  assert.doesNotMatch(failed.json.error, /fixture storage failure/);
   assert.deepEqual(await req('list', undefined, 'styleboard'), snapshot);
+});
+
+test('server board cap preserves older oversized snapshots and allows only existing IDs until at most 100', async t => {
+  const { req, batches, db } = await sqliteFixture(t);
+  const items = Array.from({ length: 104 }, (_, i) => tile('card-' + i, i, 0));
+  const fresh = await req('save-artboard', saveBody('styleboard', 0, items, styleLarge));
+  assert.equal(fresh.status, 413);
+  assert.equal(fresh.json.code, 'board_card_limit');
+  assert.equal(batches.length, 0);
+  assert.equal((await req('save-artboard', saveBody('styleboard', 0, items.slice(0, 100), styleLarge))).status, 200);
+  seedLegacyCards(db, 'styleboard', items.slice(100));
+  const board = await req('list', undefined, 'styleboard');
+  assert.equal(board.json.items.length, 104);
+  const atBatches = batches.length;
+  for (const candidate of [[...items, tile('new-105', 150)], [...items.slice(1), tile('different-card', 151)]]) {
+    assert.equal((await req('save-artboard', saveBody('styleboard', 1, candidate, styleLarge))).json.code, 'board_card_limit');
+  }
+  assert.equal((await req('save-artboard', saveBody('styleboard', 0, items, styleLarge))).status, 409);
+  assert.equal(batches.length, atBatches);
+  assert.deepEqual(await req('list', undefined, 'styleboard'), board);
+  const changed = items.slice(0, 101).map((item, index) => ({ ...item, gy: 1, approved: index === 100 }));
+  assert.equal((await req('save-artboard', saveBody('styleboard', 1, changed, styleLarge))).status, 200);
+  let snapshot = await req('list', undefined, 'styleboard');
+  assert.equal(snapshot.json.items.length, 101);
+  assert.equal(snapshot.json.items.find(item => item.id === 'card-100').approved, 1);
+  assert.equal((await req('save-artboard', saveBody('styleboard', 2, changed.slice(0, 99), styleLarge))).status, 200);
+  assert.equal((await req('save-artboard', saveBody('styleboard', 3, [...changed.slice(0, 99), tile('new-card', 200)], styleLarge))).status, 200);
+  snapshot = await req('list', undefined, 'styleboard');
+  assert.equal(snapshot.json.items.length, 100);
+  assert.ok(snapshot.json.items.some(item => item.id === 'new-card'));
+});
+
+test('oversized cap authorization never survives a concurrent revision change', async t => {
+  const { req, db, interleaveBeforeBatch } = await sqliteFixture(t);
+  const items = Array.from({ length: 103 }, (_, i) => tile('concurrent-' + i, i, 0));
+  seedLegacyCards(db, 'styleboard', items);
+  interleaveBeforeBatch(() => {
+    db.prepare("DELETE FROM sb_items WHERE id = 'concurrent-102'").run();
+    db.prepare("UPDATE sb_board_revisions SET revision = 1 WHERE board = 'styleboard'").run();
+  });
+  const result = await req('save-artboard', saveBody('styleboard', 0, items, styleLarge));
+  assert.equal(result.status, 409);
+  const after = await req('list', undefined, 'styleboard');
+  assert.equal(after.json.revision, 1);
+  assert.equal(after.json.items.length, 102);
+  assert.equal(after.json.items.some(item => item.id === 'concurrent-102'), false);
 });
 
 test('cloud client never silently downgrades a large save to legacy and requires saved dimensions confirmation', async t => {

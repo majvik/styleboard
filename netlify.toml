@@ -1,5 +1,5 @@
 [build]
-  command = "npm run build"
+  command = "git diff --exit-code -- package-lock.json && npm run release:check"
   publish = "dist"
   functions = "netlify/functions"
 

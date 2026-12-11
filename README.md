@@ -2,6 +2,8 @@
 
 Тёмный минималистичный мудборд/стайлборд для локального запуска.
 
+**Backups:** Settings → Project backup includes both boards and local originals. Restore creates a new local project. External assets stay as references; this private ZIP is not a share link.
+
 ## Что внутри
 - React + TypeScript + Vite + Tailwind
 - Две доски (moodboard / styleboard), локальное хранилище
@@ -9,26 +11,28 @@
 - Панорамирование как в Miro: Space + drag
 - Зум: кнопки, горячие клавиши (⌘/Ctrl +, −, 0), **колесо/пинч с ⌘/Ctrl**
 - Сетка 16px, авторазмещение
-- HUD: copy, Approve (лента), Delete
-- Iframe сайтов ровно 1440×1080
+- HUD: copy, Approved (зелёная обводка), Delete
+- Видимые медиа загружаются в пределах бюджета; вне экрана остаётся только состояние доски
 
 ## Локальный запуск
 
-Нужен Node.js 22.13 или новее. Для проверки в браузере используй Chrome на компьютере.
+Версия Node.js LTS закреплена в `.nvmrc` и используется GitHub CI и Netlify. Для локального запуска через nvm:
 
 ```bash
+nvm install
+nvm use
 npm ci
-npm run dev
-# открой http://localhost:5173
+npm run dev:local
+# http://localhost:5173
 ```
 
-Vite проксирует запросы `/api` к локальным Netlify Functions на порту 9999.
+В режиме `dev:local` доступны локальные доски и ZIP без облачных секретов. Если нужен отдельный синтетический тест Netlify Functions, скопируй `.env.example` в `.env`, заполни только необходимые переменные изолированного окружения и запусти `npm run dev`: он запускает Vite и локальные Functions (9999). Не используй данные или секреты продакшена.
 
-Перед релизом запусти `npm test`, `npm run typecheck` и `npm run build`.
+`npm run release:check` выполняет офлайн-тесты, проверку типов и production-сборку. Это тот же набор проверок, который выполняют GitHub CI и Netlify перед успешной публикацией. [Чеклист закрытой беты](docs/closed-beta.md).
 
 ## Projects and Settings
 
-Open Projects from the folder button at top left. Projects group independent workspaces, and unfiled ones appear under Workspaces. Pin and rename either, move a workspace between folders, search by name, or restore a workspace from Archive. Removing a folder keeps its workspaces. Within every workspace, the two boards, their artboard sizes and the last view stay separate. New workspaces are stored on this device; permanent deletion removes that workspace’s local snapshots and view, not cloud data or shared cached media. The protected Shared workspace continues to use the original cloud boards. Upgrading the previous project list keeps the existing boards under their original names without copying media.
+Open Projects from the folder button at top left. Projects group independent workspaces, and unfiled ones appear under Workspaces. Pin and rename either, move a workspace between folders, search by name, or restore a workspace from Archive. Removing a folder keeps its workspaces. Within every workspace, the two boards, their artboard sizes and the last view stay separate. New workspaces are stored on this device; permanent deletion removes that workspace’s local snapshots and view, not cloud data or shared cached media. The legacy Shared workspace is local by default. It connects to the original cloud boards only when the server is configured and the visitor explicitly connects. The closed-beta limit is 100 cards per board; existing oversized boards remain intact and cannot grow further. Upgrading the previous project list keeps the existing boards under their original names without copying media.
 
 Open the round Settings button at top right to connect or disconnect your OpenRouter account and find the owner’s Netlify environment-variable setup. Sign-in itself does not send media.
 
@@ -56,7 +60,7 @@ The existing D1 settings are required. The flag does not enable any paid model. 
 
 ## Cloudflare storage setup
 
-The API uses Cloudflare R2 for image/video objects and D1 for board records. It has no Supabase or PostgreSQL runtime fallback. Add these server-side variables to `.env` and Netlify Functions:
+Legacy Shared cloud access is off by default. To enable it in an approved, isolated environment only, set `STYLEBOARD_LEGACY_CLOUD_ENABLED=true`, `STYLEBOARD_LEGACY_CLOUD_ORIGIN` to the exact HTTPS origin, and the server-side passphrase in `WRITE_PASSWORD`. The browser does not restore the legacy passphrase after reload. Legacy R2 upload signing is disabled; already-public media links remain public. The API has no Supabase or PostgreSQL runtime fallback. Configure only the storage variables needed by the selected optional features; all stay server-side:
 
 - `CLOUDFLARE_ACCOUNT_ID`
 - `CLOUDFLARE_API_TOKEN` with D1 read/write permissions for the selected database
@@ -67,6 +71,6 @@ The API uses Cloudflare R2 for image/video objects and D1 for board records. It 
 - `R2_PUBLIC_URL` (the bucket's public custom domain or enabled `r2.dev` URL)
 - `WRITE_PASSWORD`
 
-The R2 region defaults to `auto`. `netlify/schema.sql` defines the D1 table; the API also creates it idempotently. Configure [R2 bucket CORS](https://developers.cloudflare.com/r2/buckets/cors/) for the app origins with `GET` (ZIP export), `PUT` (uploads) and `content-type`. R2 public URLs require public bucket access; Cloudflare recommends a custom domain for production and limits `r2.dev` to development. Keep all credentials out of client-side variables.
+The R2 region defaults to `auto`. `netlify/schema.sql` defines the D1 table; the API also creates it idempotently. For already-published remote media, check [R2 bucket CORS](https://developers.cloudflare.com/r2/buckets/cors/) for `GET` from the exact permitted origin (ZIP export). Use a stable production host and do not regard a public R2 URL as private. Keep all credentials out of client-side variables.
 
 The prior PostgreSQL/Supabase database and objects are untouched. Before switching the deployment, export the old `sb_items` rows and retain a backup. Import them into the new D1 table using a one-time, non-destructive `INSERT OR IGNORE` migration after configuring Cloudflare credentials; existing object URLs remain in the records and continue to reference their current storage until separately copied to R2. No migration runs automatically and no old remote data is deleted.
