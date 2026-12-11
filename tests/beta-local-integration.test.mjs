@@ -129,7 +129,7 @@ test('a complete backup never misrepresents unreadable stored data as an empty b
   storage.setItem(projectStorageKey(id,'styleboard:styleboard'),'not a stored board');
   const code=app.slice(app.indexOf('  function buildLocalBackup('),app.indexOf('  async function prepareLocalBackup('));
   const run=runInNewContext(compile(code+'\nbuildLocalBackup;'),{
-    localStorage:storage,loadProjectCatalog:()=>({projects:[],workspaces:[{id,name:'Board',archived:false,pinned:false}]}),
+    hosted:undefined,localStorage:storage,loadProjectCatalog:()=>({projects:[],workspaces:[{id,name:'Board',archived:false,pinned:false}]}),
     projectId:id, boardRef:{current:'moodboard'},canvasByBoardRef:{current:{moodboard:{w:3840,h:2160},styleboard:{w:3840,h:3840}}},
     itemsRef:{current:[card()]}, parseSavedBackupBoard, projectStorageKey, ProjectBackupError, MAX_ARTBOARD_SIDE:65536,
     loadWorkspaceView:()=>({board:'moodboard',cameras:{}}), BOARD_KEYS:['moodboard','styleboard'],

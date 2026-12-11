@@ -156,7 +156,7 @@ test('actual export button function sends only after consent and cannot retry a 
     workspaceLive: { current: true }, askEditor: async () => consent ? 'confirmed' : null,
     effectiveMediaKind: item => item.kind, hasApprovedStyleboardReferences, makeExportZip, collectStyleboardExport,
     styleboardArchiveEntries, designMode: 'design', setDesignStatus: status => {
-      if (status.state === 'daily') ctx.designMode = 'archive';
+      if ((typeof status==='function'?status({state:'ready',connected:true}):status).state === 'daily') ctx.designMode = 'archive';
     },
     designAiRequest: async op => {
       calls.push(op);

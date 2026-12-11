@@ -4,6 +4,7 @@ import ts from 'typescript';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { publicShareMediaUrl } from '../src/project-share.ts';
+import { HostedReviewHandoffError, consumeHostedReviewHandoff, navigateReviewToEditor } from '../src/hosted-review-handoff.ts';
 
 const source = readFileSync(new URL('../src/HostedReviewGate.tsx', import.meta.url), 'utf8');
 const css = readFileSync(new URL('../src/hosted-review.css', import.meta.url), 'utf8');
@@ -27,8 +28,15 @@ const fixture = () => {
 const defaults = { 'review-status': () => ({valid:true}), 'review-read': fixture, 'review-unlock': () => reject(401) };
 
 // Exercise the actual handlers and effects without a browser, network or persisted data.
-function mount(answers = {}, key = readKey) {
-  const events = new Map(), calls = [], entries = [];
+function mount(answers = {}, key = readKey, { storageDenied = false } = {}) {
+  const events = new Map(), calls = [], navigations = [], storage = new Map();
+  const browser = {
+    location:{replace:url=>navigations.push(url)},
+    get sessionStorage(){
+      if(storageDenied)throw Error('storage denied');
+      return {getItem:key=>storage.get(key)??null,setItem:(key,value)=>storage.set(key,value),removeItem:key=>storage.delete(key)};
+    },
+  };
   const slots = [], effects = [];
   let pointer = 0, tree, timer;
   const react = {
@@ -56,6 +64,7 @@ function mount(answers = {}, key = readKey) {
       'react/jsx-runtime':{jsx:element,jsxs:element},react,
       glisse:{Button:'Button',Glass:'Glass',Input:'Input',Modal:'Modal'},
       'lucide-react':{},'./EditorTooltips':{EditorTooltips:'Tooltips'},'./project-share':{publicShareMediaUrl},'./hosted-review.css':{},
+      './hosted-review-handoff':{HostedReviewHandoffError,navigateReviewToEditor:(...args)=>navigateReviewToEditor(...args,browser)},
     })[name] ?? assert.fail(name),
   });
   const props = {
@@ -65,7 +74,6 @@ function mount(answers = {}, key = readKey) {
       calls.push({action, payload:payload && plain(payload)});
       return (answers[action] ?? defaults[action] ?? (()=>assert.fail('unexpected '+action)))(payload);
     },
-    onEditor:(result,pending,board) => entries.push(plain({result,pending,board})),
   };
   const root = exports.HostedReviewGate(props);
   const render = () => {
@@ -101,7 +109,8 @@ function mount(answers = {}, key = readKey) {
     return result;
   };
   render();
-  return { all, calls, entries, flush, click, action, submit, keydown, find, media, recheck:async()=>{timer();await flush();},
+  return { all, calls, navigations, storage, flush, click, action, submit, keydown, find, media, recheck:async()=>{timer();await flush();},
+    consume:workspaceId=>consumeHostedReviewHandoff(workspaceId,Date.now(),browser),
     text:()=>JSON.stringify(tree, (k,v)=>k==='key'?undefined:v) };
 }
 
@@ -124,7 +133,7 @@ test('Review gate validates the new capability before showing either role, no fa
   await ui.submit('not-the-password');
   assert.match(ui.text(),/Incorrect password/);
   assert.equal(ui.find('Input').props.value,'');
-  assert.equal(ui.entries.length,0);
+  assert.equal(ui.navigations.length,0);
   await ui.click('Review');
   assert.equal(ui.calls.at(-1).action,'review-read');
   assert.equal(ui.calls.at(-1).payload,undefined);
@@ -161,7 +170,7 @@ test('Save sends only version-bound positive approvals from both boards, skips c
 });
 
 test('Reset and keyboard editing require editor auth; retry preserves pending and does not execute the blocked action',async()=>{
-  const editor = {scope:'editor',workspace:{workspaceId:'one',revision:3}};
+  const editor = {scope:'editor',workspaceId:'one'};
   const ui=mount({'review-unlock':body=>body.password==='synthetic-good'?editor:reject(401)});
   await ui.flush();await ui.click('Review');await ui.click('Styleboard');await ui.click('Approve ·');
   assert.equal(await ui.keydown('0',{target:{closest:()=>true}}),false);
@@ -176,18 +185,23 @@ test('Reset and keyboard editing require editor auth; retry preserves pending an
     assert.ok(ui.find('Modal'));await ui.click('Back to Review');
   }
   await ui.click('Reset');await ui.submit('synthetic-good');
-  assert.deepEqual(ui.entries,[{result:editor,board:'styleboard',pending:[{board:'styleboard',id:'first',version:'first-immutable-version'}]}]);
+  assert.deepEqual(ui.navigations,['/?workspace=one']);
+  assert.match(ui.text(),/Opening editor/);
+  assert.doesNotMatch([...ui.storage.values()].join(''),/r2_Q|synthetic-good|image\.example/);
+  assert.deepEqual(ui.consume('one'),{board:'styleboard',pending:[{board:'styleboard',id:'first',version:'first-immutable-version'}]});
+  assert.equal(ui.consume('one'),null);
   assert.deepEqual(ui.calls.map(c=>c.action),['review-status','review-read','review-unlock','review-unlock']);
 });
 
-test('only a matching session resumes implicitly; expiration during resume stays at gate; revocation closes an active review',async()=>{
+test('a valid link with an existing instance-editor session hard-navigates; expiration during resume stays at gate',async()=>{
   let status={valid:true,editor:true};
-  const ui=mount({'review-status':()=>status,'review-unlock':()=>({scope:'editor',workspace:{workspaceId:'one'}})});
+  const ui=mount({'review-status':()=>status,'review-unlock':()=>({scope:'editor',workspaceId:'one'})});
   await ui.flush();
   assert.deepEqual(ui.calls.at(-1),{action:'review-unlock',payload:{password:''}});
-  assert.equal(ui.entries.length,1);
+  assert.deepEqual(ui.navigations,['/?workspace=one']);
+  assert.deepEqual(ui.consume('one'),{board:'moodboard',pending:[]});
   const stale=mount({'review-status':()=>status});
-  await stale.flush();assert.ok(stale.find('Input'));assert.equal(stale.entries.length,0);
+  await stale.flush();assert.ok(stale.find('Input'));assert.equal(stale.navigations.length,0);
   await stale.click('Review');await stale.click('Approve ·');
   status={valid:false};await stale.recheck();
   assert.match(stale.text(),/Review link unavailable/);assert.equal(stale.find('article'),undefined);
@@ -225,4 +239,42 @@ test('media policy, icon Reset, touch targets and phone-width chrome remain scop
   assert.match(css,/width: fit-content/);assert.match(css,/@media \(max-width: 640px\)[\s\S]*?width: 100%/);
   assert.match(css,/sb-review-approve \{[\s\S]*?inline-size: 2\.625rem/);
   assert.doesNotMatch(source,/localStorage|sessionStorage|indexedDB|\.innerHTML|<iframe/);
+});
+
+
+test('only a scoped Editor response for the expected workspace starts a hard editor navigation',async()=>{
+  const success={scope:'editor',workspaceId:'one'};
+  const fresh=mount({'review-unlock':()=>success});
+  await fresh.flush();await fresh.submit('synthetic-password');
+  assert.deepEqual(fresh.navigations,['/?workspace=one']);
+  assert.deepEqual(fresh.calls.map(c=>c.action),['review-status','review-unlock']);
+  assert.doesNotMatch(fresh.text(),/synthetic-password|r2_Q/);
+  for(const response of [
+    {scope:'review',workspaceId:'one'}, {scope:'editor',workspace:{workspaceId:'one'}},
+    {scope:'editor',workspaceId:'//other.test'}, {scope:'editor',workspaceId:'another'},
+  ]){
+    const retained=mount({'review-unlock':()=>response});
+    await retained.flush();await retained.click('Review');await retained.click('Approve ·');
+    await retained.click('Reset');await retained.submit('synthetic-password');
+    assert.deepEqual(retained.navigations,[]);
+    assert.equal(retained.storage.size,0);
+    assert.ok(retained.find('Modal'));
+    await retained.click('Back to Review');
+    assert.equal(retained.action('Undo approval').props['aria-pressed'],true);
+    assert.doesNotMatch(retained.text(),/another|other\.test/);
+  }
+});
+
+test('storage denial never silently drops pending approvals, but allows a draft-free transition',async()=>{
+  const ui=mount({'review-unlock':()=>({scope:'editor',workspaceId:'one'}),
+    'review-save':body=>({revision:4,approved:body.approvals,alreadyApproved:[],skipped:[]})},readKey,{storageDenied:true});
+  await ui.flush();await ui.click('Review');await ui.click('Approve ·');
+  await ui.click('Reset');await ui.submit('synthetic-password');
+  assert.deepEqual(ui.navigations,[]);
+  assert.match(ui.text(),/Save them in Review first/);
+  await ui.click('Back to Review');
+  assert.equal(ui.action('Undo approval').props['aria-pressed'],true);
+  await ui.click('Save');await ui.click('Reset');await ui.submit('synthetic-password');
+  assert.deepEqual(ui.navigations,['/?workspace=one']);
+  assert.equal(ui.storage.size,0);
 });

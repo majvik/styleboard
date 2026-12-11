@@ -1,10 +1,21 @@
 import { useEffect,useState,type FormEvent, type ReactNode } from 'react';
 import { Button,Glass,Input } from 'glisse';
-import { checkHostedWorkspace, hostedRequest, HostedRequestError, type HostedWorkspace } from './hosted-workspace';
+import { checkHostedWorkspace, hostedRequest, HostedRequestError,loadHostedOwnerEntry, type HostedWorkspace,type HostedOwnerState } from './hosted-workspace';
+import {consumeHostedReviewHandoff} from './hosted-review-handoff';
 import './hosted-access.css';
 
-type State={mode:'checking'|'gate'|'opening'|'demo'|'editor';error?:string;workspace?:HostedWorkspace};
-type Props={demo:(notice?:string)=>ReactNode;editor:(workspace:HostedWorkspace)=>ReactNode};
+type State={mode:'checking'|'gate'|'opening'|'demo'|'editor';error?:string;owner?:HostedOwnerState};
+type Props={demo:(notice?:string)=>ReactNode;editor:(owner:HostedOwnerState)=>ReactNode};
+
+function requestedWorkspace(){
+  return new URLSearchParams(window.location.search).get('workspace');
+}
+function resumeReview(owner:HostedOwnerState):HostedOwnerState{
+  const id=owner.initial.workspace.workspaceId;
+  if(requestedWorkspace()!==id)return owner;
+  const handoff=consumeHostedReviewHandoff(id);
+  return handoff?{...owner,initial:{...owner.initial,board:handoff.board,pending:handoff.pending}}:owner;
+}
 
 export function HostedAccess({demo,editor}:Props) {
   const [state,setState]=useState<State>({mode:'checking'});
@@ -15,9 +26,8 @@ export function HostedAccess({demo,editor}:Props) {
       try{
         const session=await hostedRequest<{status:'editor'|'gate'}>('session');
         if(session.status!=='editor'){if(live)setState({mode:'gate'});return;}
-        const {workspace}=await hostedRequest<{workspace:HostedWorkspace}>('workspace');
-        if(!checkHostedWorkspace(workspace))throw Error();
-        if(live)setState({mode:'editor',workspace});
+        const owner=await loadHostedOwnerEntry(requestedWorkspace());
+        if(live)setState({mode:'editor',owner:resumeReview(owner)});
       }catch{if(live)setState({mode:'gate',error:'Cloud project is unavailable. You can still access the local Demo.'});}
     };
     void run();return()=>{live=false;};
@@ -28,7 +38,8 @@ export function HostedAccess({demo,editor}:Props) {
     try{
       const {workspace}=await hostedRequest<{workspace:HostedWorkspace}>('unlock',{password});
       if(!checkHostedWorkspace(workspace))throw Error();
-      setState({mode:'editor',workspace});
+      const owner=await loadHostedOwnerEntry(requestedWorkspace(),workspace);
+      setState({mode:'editor',owner:resumeReview(owner)});
     }catch(error){
       if(error instanceof HostedRequestError&&error.code==='bad_password'){
         setState({mode:'demo',error:'Incorrect project password. Opened your local Demo instead.'});
@@ -39,7 +50,7 @@ export function HostedAccess({demo,editor}:Props) {
     }finally{setPassword('');}
   }
   if(state.mode==='demo')return demo(state.error);
-  if(state.mode==='editor'&&state.workspace)return editor(state.workspace);
+  if(state.mode==='editor'&&state.owner)return editor(state.owner);
   return <main className="sb-hosted-gate sb-access-page" data-theme="dark">
     <div className="sb-access-stage">
       <div className="sb-access-backdrop" data-glisse-backdrop="" aria-hidden="true"><div className="sb-access-dots" /></div>

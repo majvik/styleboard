@@ -1,0 +1,68 @@
+import type { ReactNode } from 'react';
+import { Button } from 'glisse';
+import { OpenRouterSettings } from './OpenRouterSettings';
+import type { DesignStatus } from './styleboard-ai';
+import './workspace-settings.css';
+
+export type WorkspaceSettingsRole = 'owner' | 'local' | 'demo' | 'review';
+
+export function workspaceSettingsRole(demo: boolean | undefined, hosted?: { readKey?: string }): WorkspaceSettingsRole {
+  if (hosted?.readKey) return 'review';
+  if (demo) return 'demo';
+  return hosted ? 'owner' : 'local';
+}
+
+export function workspaceSettingsAllowsAi(role: WorkspaceSettingsRole) {
+  return role === 'owner' || role === 'local';
+}
+
+type Design = {
+  status: DesignStatus;
+  checking?: boolean;
+  busy: boolean;
+  onConnect: () => void;
+  onDisconnect: () => void;
+};
+type Backup = {
+  busy: boolean;
+  onPrepare: () => void;
+  onRestore?: () => void;
+  fileInput?: ReactNode;
+  ready?: { href: string; filename: string; onDownload?: () => void } | null;
+};
+type Props = { role: WorkspaceSettingsRole; design?: Design; backup: Backup; legacy?: ReactNode };
+
+const noAction = () => {};
+const unavailableDesign: Design = {
+  status: { state: 'unavailable' }, busy: false,
+  onConnect: noAction, onDisconnect: noAction,
+};
+
+export function WorkspaceSettingsContent({ role, design, backup, legacy }: Props) {
+  // A review credential is not an editor session and must never surface owner controls.
+  if (role === 'review') return null;
+  const restore = role !== 'owner' && !!backup.onRestore;
+  return <div className="sb-workspace-settings">
+    {workspaceSettingsAllowsAi(role)
+      ? <OpenRouterSettings {...(design ?? unavailableDesign)} />
+      : <section className="sb-workspace-settings-section" aria-label="OpenRouter account">
+        <h2>OpenRouter</h2>
+        <p>Design generation isn’t available in Demo. Approved media and links can still be downloaded as a ZIP.</p>
+      </section>}
+    <section className="sb-workspace-settings-section" aria-label="Board storage">
+      <h2>Board storage</h2>
+      <p>{role === 'owner' ? 'Edits stay in this browser’s draft until you click Save.' : 'Edits are stored in this browser.'}</p>
+      <p>A full project backup includes both boards and available local originals. Cloud and external URLs remain references and may expire. Keep the ZIP private.</p>
+      <div className="sb-workspace-settings-actions">
+        <Button type="button" size="sm" disabled={backup.busy} loading={backup.busy} onClick={backup.onPrepare}>
+          {backup.busy ? 'Preparing backup…' : 'Prepare full project backup'}
+        </Button>
+        {restore && <Button type="button" size="sm" disabled={backup.busy} onClick={backup.onRestore}>Restore project backup</Button>}
+        {backup.ready && <a className="sb-workspace-settings-download" href={backup.ready.href} download={backup.ready.filename}
+          onClick={backup.ready.onDownload}>Download prepared ZIP</a>}
+      </div>
+      {restore && backup.fileInput}
+    </section>
+    {role === 'local' && legacy}
+  </div>;
+}

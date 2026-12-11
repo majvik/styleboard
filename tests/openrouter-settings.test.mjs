@@ -15,10 +15,10 @@ vm.runInNewContext(output, { exports: mod.exports, module: mod, require: id => i
 const { OpenRouterSettings } = mod.exports;
 function fixture(state, opts = {}) {
   const calls = [];
-  const tree = OpenRouterSettings({ status: { state, ...opts.status }, busy: opts.busy ?? false, onConnect: () => calls.push('connect'), onDisconnect: () => calls.push('disconnect') });
+  const tree = OpenRouterSettings({ status: { state, ...opts.status }, busy: opts.busy ?? false, checking: opts.checking, onConnect: () => calls.push('connect'), onDisconnect: () => calls.push('disconnect') });
   const button = (function find(node) {
     if (!React.isValidElement(node)) return undefined;
-    if (node.type === 'button') return node.props;
+    if (node.props.className === 'sb-or-account-action') return node.props;
     for (const child of React.Children.toArray(node.props.children)) { const hit = find(child); if (hit) return hit; }
   })(tree);
   return { html: renderToStaticMarkup(tree), button, calls };
@@ -35,6 +35,10 @@ test('Settings exposes explicit OAuth controls, separate from remote limits and 
   connect.button.onClick(); assert.deepEqual(connect.calls, ['connect']);
   assert.match(connect.html, /Connecting does not send media/);
   assert.match(fixture('unavailable').html, /Service unavailable/);
+  const checking = fixture('connect', { checking: true });
+  assert.match(checking.html, /Checking connection/);
+  assert.equal(checking.button.disabled, true);
+  assert.match(connect.html, /class="[^"]*lg-button[^"]*sb-or-account-action/);
   for (const state of ['ready', 'rate', 'daily', 'busy']) {
     const connected = fixture(state, { status: { connected: true } });
     assert.match(connected.html, /Disconnect OpenRouter/);

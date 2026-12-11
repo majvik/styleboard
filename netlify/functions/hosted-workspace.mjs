@@ -36,6 +36,6 @@ function privateR2(env,workspaceId){
 let service;
 export default async function handler(request,context){
   const env=process.env, config=hostedConfiguration(env);
-  service??=createHostedWorkspace({env,db:config?database(env):null,r2:config?privateR2(env,config.workspaceId):null});
+  service??=createHostedWorkspace({env,db:config?database(env):null,r2ForWorkspace:workspaceId=>privateR2(env,workspaceId)});
   return service(request,context);
 }

@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import { Button } from 'glisse';
 import { ArrowUpRight, ChevronDown } from 'lucide-react';
 import type { DesignStatus } from './styleboard-ai';
 import './openrouter-settings.css';
@@ -6,6 +7,7 @@ import './openrouter-settings.css';
 type Props = {
   status: DesignStatus & { connected?: boolean };
   busy: boolean;
+  checking?: boolean;
   onConnect: () => void;
   onDisconnect: () => void;
 };
@@ -58,20 +60,21 @@ function OwnerSetup() {
   </details>;
 }
 
-export function OpenRouterSettings({ status, busy, onConnect, onDisconnect }: Props) {
+export function OpenRouterSettings({ status, busy, checking = false, onConnect, onDisconnect }: Props) {
   const connected = status.connected ?? (status.state === 'ready' || status.state === 'generated');
-  const [label, description] = copy[status.state] ?? copy.unavailable;
+  const [label, description] = checking ? ['Checking connection', 'Checking this site’s OpenRouter configuration.']
+    : (copy[status.state] ?? copy.unavailable);
   const mayConnect = !connected && (status.state === 'connect' || status.state === 'daily' || status.state === 'rate');
   return <section className="sb-or-settings" aria-label="OpenRouter account">
     <div className="sb-or-heading">
       <h2>OpenRouter</h2>
-      <span className="sb-or-status" data-connected={connected} role="status">{label}</span>
+      <span className="sb-or-status" data-connected={connected && !checking} role="status">{label}</span>
     </div>
     <p>{description}</p>
-    {status.provider && (status.state === 'ready' || status.state === 'connect') && <p className="sb-or-provider">Route provider: {status.provider}</p>}
+    {!checking && status.provider && (status.state === 'ready' || status.state === 'connect') && <p className="sb-or-provider">Route provider: {status.provider}</p>}
     <div className="sb-or-actions">
-      <button className="sb-or-account-action" type="button" disabled={busy || (!connected && !mayConnect)}
-        onClick={connected ? onDisconnect : onConnect}>{connected ? 'Disconnect OpenRouter' : 'Connect OpenRouter'}</button>
+      <Button className="sb-or-account-action" size="sm" type="button" disabled={busy || checking || (!connected && !mayConnect)}
+        loading={busy} onClick={connected ? onDisconnect : onConnect}>{connected ? 'Disconnect OpenRouter' : 'Connect OpenRouter'}</Button>
       <Link href={refs.account}>{connected ? 'Manage access' : 'Open my OpenRouter account'}</Link>
     </div>
     <p className="sb-or-note">Connecting does not send media. Only previews of Approved media can be sent, after a separate export confirmation.</p>

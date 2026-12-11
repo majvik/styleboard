@@ -1,17 +1,18 @@
 import { HostedAccess } from './HostedAccess';
 import { HostedReviewGate } from './HostedReviewGate';
-import { HOSTED_BOARDS,buildHostedSave,hostedRequest,hostedUpload,HostedRequestError,loadHostedReviewRecord,localAuthoringHost,makeHostedDraft,makeHostedReviewUrl,readHostedReviewRoute,scopedStorage, type HostedEditorState,type HostedWorkspace,type HostedReviewRecord,type WorkspaceStorage } from './hosted-workspace';
+import { HOSTED_BOARDS,authorizedHostedSelection,buildHostedSave,checkHostedWorkspace,hostedBackupReferences,hostedRequest,hostedUpload,HostedRequestError,localAuthoringHost,makeHostedDraft,makeHostedReviewUrl,readHostedReviewRoute,scopedStorage,type HostedCatalogAction,type HostedCatalogReply,type HostedEditorState,type HostedOwnerState,type HostedReviewRecord,type HostedWorkspace,type WorkspaceStorage } from './hosted-workspace';
+import {blankEditorPanelHit,listenForOutsidePanelTap} from './outside-panel-dismiss';
+import {WorkspaceSettingsContent,workspaceSettingsRole,workspaceSettingsAllowsAi} from './WorkspaceSettingsContent';
 import { placeStyleboardTile, placeTile } from './placement';
 import { PROJECT_CATALOG_KEY, PROJECT_TOMBSTONE_PREFIX, SHARED_PROJECT, WORKSPACE_VIEW_KEY, hasOpenWorkspace, loadProjectCatalog, loadWorkspaceView, newProjectId, newWorkspaceId, projectStorageKey,
   recordProjectAction, saveProjectValue, type ProjectAction, type ProjectCatalog, type WorkspaceView } from './projects';
-import { ProjectPanel, type ProjectCommand } from './ProjectPanel';
+import { ProjectPanel, type ProjectCommand, type WorkspaceSharing } from './ProjectPanel';
 import { ProjectShareDialog } from './ProjectShareDialog';
 import { ProjectShareViewer } from './ProjectShareViewer';
 import { ProjectShareError, type ProjectShareRecord, prepareProjectShare, readProjectShareRoute, publishProjectShare,
   getProjectShareRecord, saveProjectShareRecord, revokeProjectShare, removeProjectShareRecord } from './project-share';
 import { useEditorDialog } from './EditorDialog';
 import { EditorTooltips } from './EditorTooltips';
-import { OpenRouterSettings } from './OpenRouterSettings';
 import { ReactiveDots } from './ReactiveDots';
 import { CANVAS_RATIO, MAX_ARTBOARD_SIDE, canvasFromCloud, canvasToCloud, containingCanvas, fitsCanvas,
   needsModernArtboard, proportionalSize, sameCanvasSize, validCanvasSize, type CanvasSize } from './editor-artboard';
@@ -765,9 +766,14 @@ type WorkspaceProps = {
   onProjectsOpen: (open: boolean) => void; onProjectAction: (action: ProjectAction) => boolean;
   onBackupRestored: (catalog: ProjectCatalog) => void;
   storage:WorkspaceStorage; mediaScope?:string; demo?:boolean; hosted?:HostedEditorState; hostedDraft?:ReturnType<typeof makeHostedDraft>;
+  hostedCatalog?:HostedCatalogReply;
+  onHostedOpen?:(id:string)=>Promise<void>;
+  onHostedAction?:(command:HostedCatalogAction)=>Promise<void>;
+  onHostedRefresh?:()=>Promise<void>;
+  onHostedShareChanged?:(id:string,expiresAt:number|null)=>void;
 };
 function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectAction, onBackupRestored,
-  storage:localStorage,mediaScope,demo,hosted,hostedDraft }: WorkspaceProps) {
+  storage:localStorage,mediaScope,demo,hosted,hostedDraft,hostedCatalog,onHostedOpen,onHostedAction,onHostedRefresh,onHostedShareChanged }: WorkspaceProps) {
   const legacyWorkspace = projectId === SHARED_PROJECT && !demo && !hosted;
   const [cloudPass,setCloudPass] = useState<string|null>(null);
   const cloudPassRef = useRef<string|null>(null);
@@ -777,7 +783,8 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   const [cloudReview,setCloudReview] = useState<(RemoteBoard & { board:BoardKey; backupOffered:boolean }) | null>(null);
   const { ask: askEditor, element: editorDialog } = useEditorDialog();
   const projectsButtonRef = useRef<HTMLButtonElement>(null);
-  const [hostedShare,setHostedShare]=useState<HostedReviewRecord|null>(()=>hosted&&!hosted.readKey?loadHostedReviewRecord(localStorage):null);
+  const [workspaceSharePrompt,setWorkspaceSharePrompt]=useState<{id:string;name:string;revision:number}|null>(null);
+  const [workspaceReviewUrl,setWorkspaceReviewUrl]=useState('');
   const [hostedSharePrivate,setHostedSharePrivate]=useState(false);
   const [hostedBusy,setHostedBusy]=useState(false);
   const hostedOperation=useRef(false);
@@ -1117,41 +1124,46 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
 
   const [savingBoard, setSavingBoard] = useState(false);
   const [exportingBoard, setExportingBoard] = useState(false);
+  const settingsRole=workspaceSettingsRole(demo,hosted);
+  const designAllowed=workspaceSettingsAllowsAi(settingsRole);
+  const [designChecking,setDesignChecking]=useState(false);
   const [designStatus, setDesignStatus] = useState<DesignStatus>({ state: 'unavailable' });
   const exportTaskRef = useRef({ epoch: 0, busy: false });
-  const designMode = items.some(item => item.approved && effectiveMediaKind(item) !== 'site')
+  const designMode = designAllowed && items.some(item => item.approved && effectiveMediaKind(item) !== 'site')
     ? designButtonMode(designStatus) : 'archive';
   useEffect(() => {
     const url = new URL(location.href);
     const returned = url.searchParams.get('styleboardAi');
-    if (!returned) return;
+    if (!returned || !designAllowed) return;
     setSettingsOpen(true);
     url.searchParams.delete('styleboardAi');
     window.history.replaceState(window.history.state, '', url.pathname + url.search + url.hash);
     showToast(returned === 'connected'
       ? 'OpenRouter connected. Click design.md to review sending previews.'
       : 'OpenRouter was not connected. You can still export a ZIP.', returned === 'connected' ? 'ok' : 'err');
-  }, []);
+  }, [designAllowed]);
   useEffect(() => {
-    if (demo || hosted || board !== 'styleboard' && !settingsOpen) return;
+    if (!designAllowed || board !== 'styleboard' && !settingsOpen) return;
     let active = true;
     const refresh = () => {
       if (exportTaskRef.current.busy) return;
+      setDesignChecking(true);
       void designAiRequest('status').then(status => {
         if (active && !exportTaskRef.current.busy) setDesignStatus(status);
-      }).catch(() => { if (active && !exportTaskRef.current.busy) setDesignStatus({ state: 'unavailable' }); });
+      }).catch(() => { if (active && !exportTaskRef.current.busy) setDesignStatus({ state: 'unavailable' }); })
+        .finally(()=>{if(active)setDesignChecking(false);});
     };
     refresh();
     window.addEventListener('focus', refresh);
     return () => { active = false; window.removeEventListener('focus', refresh); };
-  }, [board, settingsOpen,demo,hosted]);
+  }, [board, settingsOpen,designAllowed]);
   useEffect(() => {
-    if (board !== 'styleboard' || !designStatus.retryAt) return;
+    if (!designAllowed || board !== 'styleboard' || !designStatus.retryAt) return;
     const timer = window.setTimeout(() => {
       void designAiRequest('status').then(setDesignStatus).catch(() => setDesignStatus({ state: 'unavailable' }));
     }, Math.max(1000, designStatus.retryAt - Date.now() + 200));
     return () => window.clearTimeout(timer);
-  }, [board, designStatus.retryAt]);
+  }, [board, designStatus.retryAt,designAllowed]);
   const exportFileRef = useRef<{ items: SBItem[]; size: CanvasSize; href: string; missing: number; retry: boolean; expires: number } | null>(null);
   useEffect(() => () => {
     exportTaskRef.current.epoch++;
@@ -1353,12 +1365,15 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   const containerRef = useRef<HTMLDivElement | null>(null);
   const topChromeRef = useRef<HTMLDivElement | null>(null);
   const bottomChromeRef = useRef<HTMLDivElement | null>(null);
+  const mobileChromeRef = useRef<HTMLDivElement | null>(null);
   const compactHudHostRef = useRef<HTMLDivElement | null>(null);
   const [chromeFrame, setChromeFrame] = useState<StageFrame | null>(null);
   const measureChromeFrame = () => {
     const stage = containerRef.current;
+    const mobileDock = mobileChromeRef.current;
+    const bottomPanel = mobileDock?.getClientRects().length ? mobileDock : bottomChromeRef.current;
     return stage ? frameBetweenChrome(stage.getBoundingClientRect(),
-      topChromeRef.current?.getBoundingClientRect(), bottomChromeRef.current?.getBoundingClientRect()) : null;
+      topChromeRef.current?.getBoundingClientRect(), bottomPanel?.getBoundingClientRect()) : null;
   };
   useLayoutEffect(() => {
     const measure = () => {
@@ -1368,7 +1383,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     };
     measure();
     const observer = new ResizeObserver(measure);
-    for (const element of [containerRef.current, topChromeRef.current, bottomChromeRef.current]) {
+    for (const element of [containerRef.current, topChromeRef.current, bottomChromeRef.current, mobileChromeRef.current]) {
       if (element) observer.observe(element);
     }
     window.addEventListener('resize', measure);
@@ -1380,6 +1395,15 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     [board, W, H, canvasW, canvasH]);
   const { visibleTiles, viewport, mediaTileIds, overviewRects, pickTileAt, getTileDisplayExtent } =
     useVisibleTiles(displayItems, cam, GRID, containerRef, selectedId, effectiveMediaKind, activeMediaId, contentBounds, board, displayEdge, true);
+  const panelBlankHit=useTileHandler((event:Pick<MouseEvent,'target'|'clientX'|'clientY'>)=>
+    blankEditorPanelHit(event,containerRef.current,point=>pickTileAt(point)));
+  useEffect(()=>{
+    if(!projectsOpen&&!settingsOpen)return;
+    return listenForOutsidePanelTap(document,panelBlankHit,()=>{
+      if(projectsOpen)onProjectsOpen(false);
+      if(settingsOpen)setSettingsOpen(false);
+    });
+  },[projectsOpen,settingsOpen,onProjectsOpen,panelBlankHit]);
   const touchPointersRef = useRef(new Map<number, StagePoint>());
   const touchGestureRef = useRef<StageTouch | null>(null);
   const touchMovedRef = useRef(false);
@@ -1402,7 +1426,10 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
       && (!initializedCameraRef.current.styleboard || initialStyleboardEmptyRef.current);
     const first = board === 'styleboard' ? items[0] : undefined;
     const leftAligned = board === 'styleboard' && (!first || first.gx === 0);
-    setCam(artboardStartCamera(frame, { width: canvasW, height: canvasH }, scale, leftAligned));
+    const start = artboardStartCamera(frame, { width: canvasW, height: canvasH }, scale, leftAligned);
+    // Left-aligned Styleboard starts flush on phones. Do not change the
+    // framing gutter (used for controls) or a camera the user has placed.
+    setCam(leftAligned && window.matchMedia('(max-width: 600px)').matches ? { ...start, tx: 0 } : start);
     if (board === 'styleboard') initialStyleboardEmptyRef.current = initialStyleboard && !first;
   }
 
@@ -1452,33 +1479,35 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   }
 
   function buildLocalBackup(recovery = false): BackupProjectInput | null {
-    const latest=loadProjectCatalog(localStorage);
-    const active=latest.workspaces.find(w=>w.id===projectId);
+    const latest=hosted?catalog:loadProjectCatalog(localStorage);
+    const active=latest.workspaces.find(w=>w.id===(hosted?.workspace.workspaceId??projectId));
     if (!active) return null;
-    const folder=latest.projects.find(p=>p.id===active.projectId);
+    const folder=hosted?undefined:latest.projects.find(p=>p.id===active.projectId);
     const members=!recovery && folder ? latest.workspaces.filter(w=>w.projectId===folder.id) : [active];
     const name=recovery ? `${active.name.slice(0,100)} recovery` : folder?.name ?? active.name;
     return {name,pinned:recovery ? false : folder?.pinned ?? false,workspaces:members.map(workspace=>{
-      const isCurrent=workspace.id===projectId;
+      const localId=hosted?SHARED_PROJECT:workspace.id;
+      const isCurrent=localId===projectId;
+      const backupItems=(items:SBItem[])=>hosted?hostedBackupReferences(items,location.origin,hosted.workspace.workspaceId):items;
       const boardData=(key:BoardKey)=>{
         const fallback=key==='moodboard'?{w:3840,h:2160}:{w:3840,h:3840};
         const currentBoard=isCurrent && boardRef.current===key;
-        if (recovery) return currentBoard ? {canvas:canvasByBoardRef.current[key],items:itemsRef.current} : {canvas:fallback,items:[]};
+        if (recovery) return currentBoard ? {canvas:canvasByBoardRef.current[key],items:backupItems(itemsRef.current)} : {canvas:fallback,items:[]};
         try {
-          const source=localStorage.getItem(projectStorageKey(workspace.id,'styleboard:'+key));
+          const source=localStorage.getItem(projectStorageKey(localId,'styleboard:'+key));
           const stored=parseSavedBackupBoard(source) as SBItem[];
-          const savedCanvas=localStorage.getItem(projectStorageKey(workspace.id,'sb:canvas:'+key));
+          const savedCanvas=localStorage.getItem(projectStorageKey(localId,'sb:canvas:'+key));
           if (savedCanvas!==null) {
             const size=JSON.parse(savedCanvas);
             if(!size || ![size.w,size.h].every(value=>Number.isSafeInteger(value) && value>0 && value<=MAX_ARTBOARD_SIDE)) throw Error();
           }
-          return {canvas:isCurrent ? canvasByBoardRef.current[key] : loadCanvasSize(key,fallback,workspace.id,undefined,localStorage),
-            items:currentBoard ? itemsRef.current : stored};
+          return {canvas:isCurrent ? canvasByBoardRef.current[key] : loadCanvasSize(key,fallback,localId,undefined,localStorage),
+            items:backupItems(currentBoard ? itemsRef.current : stored)};
         } catch {
           throw new ProjectBackupError('invalid', 'A saved board could not be read. No full backup was created. Open the board and prepare a recovery backup for work you can see.');
         }
       };
-      const view=loadWorkspaceView(localStorage,workspace.id);
+      const view=loadWorkspaceView(localStorage,localId);
       if (isCurrent) {
         view.board=boardRef.current;
         for(const key of BOARD_KEYS) {
@@ -1486,7 +1515,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
             view.cameras[key]=cameraRef.current[key];
         }
       }
-      return {id:workspace.id,name:workspace.name,pinned:workspace.pinned,archived:workspace.archived,
+      return {id:localId,name:workspace.name,pinned:workspace.pinned,archived:workspace.archived,
         editedAt:workspace.editedAt,openedAt:workspace.openedAt,view,
         boards:{moodboard:boardData('moodboard'),styleboard:boardData('styleboard')}};
     })};
@@ -1636,7 +1665,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   }
 
   async function changeOpenRouterConnection(connect: boolean) {
-    if (settingsBusy) return;
+    if (!designAllowed || settingsBusy) return;
     setSettingsBusy(true);
     try {
       if (connect) {
@@ -1646,7 +1675,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
         window.location.assign(auth);
       } else {
         const state = await designAiRequest('disconnect');
-        if (state.state !== 'connect') throw Error();
+        if (state.connected===true) throw Error();
         setDesignStatus(await designAiRequest('status'));
         showToast('OpenRouter disconnected on this browser.', 'ok');
       }
@@ -1706,7 +1735,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
           if (epoch !== task.epoch) return;
           if (result.state === 'generated' && result.markdown) {
             markdown = result.markdown;
-            setDesignStatus({ state: 'daily', retryAt: result.retryAt });
+            setDesignStatus(previous=>({...previous,state:'daily',retryAt:result.retryAt,connected:result.connected??true}));
             if (previews.length < available) notice = `Design used ${previews.length} of ${available} available previews. `;
           } else {
             setDesignStatus({ ...result, retryAt: result.retryAt ?? Date.now() + 60_000 });
@@ -1934,12 +1963,104 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     }
   }
 
+  const canProjectCommand=(command:ProjectCommand)=>{
+    if(!hosted)return !['share-workspace','stop-sharing-workspace'].includes(command.kind)&&(!demo||command.kind!=='share-project');
+    if(!hostedCatalog||hostedBusy||savingBoard||exportTaskRef.current.busy||heavyBusy)return false;
+    if(command.kind==='share-project')return false;
+    if((command.kind==='archive-workspace'||command.kind==='delete-workspace')&&command.id===hostedCatalog.anchorId)return false;
+    return true;
+  };
+  const hostedSharing:Record<string,WorkspaceSharing|undefined>={};
+  for(const w of hostedCatalog?.catalog.workspaces??[])hostedSharing[w.id]=w.shareActive&&typeof w.shareExpiresAt==='number'&&w.shareExpiresAt>Date.now()
+    ?{state:'active',expiresAt:w.shareExpiresAt}:{state:'inactive'};
+
+  async function hostedProjectCommand(command:ProjectCommand) {
+    if(!hostedCatalog||!onHostedAction||!onHostedOpen||!canProjectCommand(command)||hostedOperation.current)return;
+    const id='id' in command?command.id:'';
+    const info=hostedCatalog.catalog.workspaces.find(w=>w.id===id);
+    const folder=hostedCatalog.catalog.projects.find(p=>p.id===id);
+    const current=hosted?.workspace.workspaceId;
+    const needsSnapshot=command.kind==='open'||command.kind==='new-workspace'||command.kind==='archive-project-workspaces'
+      ||((command.kind==='archive-workspace'||command.kind==='delete-workspace')&&id===current);
+    function snapshotLocal(){
+      const target=boardRef.current;
+      return saveBoard(target,itemsRef.current,projectId)&&saveWorkspaceData('sb:canvas:'+target,
+        JSON.stringify({version:2,...canvasByBoardRef.current[target]}));
+    }
+    try{
+      if(command.kind==='share-workspace'){
+        if(!info||hostedSharing[info.id]?.state==='active')return;
+        setHostedSharePrivate(false);
+        setWorkspaceSharePrompt({id:info.id,name:info.name,revision:info.revision});
+        return;
+      }
+      if(command.kind==='stop-sharing-workspace'){
+        if(!info||hostedSharing[info.id]?.state!=='active')return;
+        hostedOperation.current=true;setHostedBusy(true);
+        try {
+          await hostedRequest('owner-revoke-review',typeof info.shareExpiresAt==='number'?{shareExpiresAt:info.shareExpiresAt}:{},undefined,info.id);
+          onHostedShareChanged?.(info.id,null);
+          void onHostedRefresh?.().catch(()=>undefined);
+          showToast('Review link stopped.', 'ok');
+        }finally{hostedOperation.current=false;setHostedBusy(false);}
+        return;
+      }
+      let resolved:HostedCatalogAction|null=null;
+      if(command.kind==='open'){
+        if(!info||info.archived||id===current)return;
+        if(!snapshotLocal()){showToast('Could not save the local draft. The current workspace remains open.', 'err');return;}
+        await onHostedOpen(id);return;
+      }else if(command.kind==='new-project'||command.kind==='new-workspace'){
+        const label=command.kind==='new-project'?'project':'workspace';
+        const name=await askEditor({title:'New '+label,accept:'Create',field:{name:label+' name'}});
+        if(!name?.trim()||!workspaceLive.current)return;
+        resolved=command.kind==='new-project'?{kind:command.kind,name:name.trim()}:
+          {kind:command.kind,name:name.trim(),projectId:command.projectId};
+      }else if(command.kind==='rename-project'||command.kind==='rename-workspace'){
+        const currentName=(command.kind==='rename-project'?folder:info)?.name;
+        if(!currentName)return;
+        const name=await askEditor({title:'Rename',accept:'Save name',field:{name:'Name',initial:currentName}});
+        if(!name?.trim()||!workspaceLive.current)return;
+        resolved={kind:command.kind,id,name:name.trim()};
+      }else if(command.kind==='delete-workspace'){
+        if(!info||id===hostedCatalog.anchorId)return;
+        const confirmation=await askEditor({title:'Permanently delete workspace?',danger:true,accept:'Delete workspace',
+          detail:'This removes both saved boards and stops its Review link. It does not delete other workspaces. Type '+info.name+' to confirm.',
+          field:{name:'Workspace name'}});
+        if(confirmation?.trim()!==info.name||!workspaceLive.current)return;
+        resolved={kind:command.kind,id,name:info.name,revision:info.revision};
+      }else if(command.kind==='remove-project'||command.kind==='archive-project-workspaces'){
+        if(!folder)return;
+        const removing=command.kind==='remove-project';
+        const confirmed=await askEditor({title:removing?'Remove project?':'Archive project workspaces?',
+          detail:removing?'The project folder will be removed; its workspaces stay under Workspaces.':'The active workspaces in this project move to Archive.',
+          accept:removing?'Remove project':'Archive workspaces'});
+        if(!confirmed||!workspaceLive.current)return;
+        resolved={kind:command.kind,id};
+      }else if(command.kind==='move-workspace'){
+        resolved={kind:command.kind,id,projectId:command.projectId};
+      }else if(command.kind==='pin-project'||command.kind==='pin-workspace'||command.kind==='archive-workspace'||command.kind==='restore-workspace'){
+        resolved={kind:command.kind,id};
+      }
+      if(!resolved||!workspaceLive.current)return;
+      if(needsSnapshot&&!snapshotLocal()){showToast('Could not save the local draft. No workspace action was taken.', 'err');return;}
+      hostedOperation.current=true;setHostedBusy(true);
+      try {await onHostedAction(resolved);}finally{hostedOperation.current=false;setHostedBusy(false);}
+    }catch(error){
+      const code=error instanceof HostedRequestError?error.code:'unavailable';
+      showToast(code==='protected_workspace'?'This workspace is protected.'
+        :code==='stale_revision'||code==='catalog_changed'?'The cloud workspace changed. Reopen Projects and try again.'
+        :'The cloud workspace action did not complete. Your local draft is kept.', 'err');
+    }
+  }
+
   async function projectCommand(command: ProjectCommand) {
     const current = loadProjectCatalog(localStorage);
     const id = 'id' in command ? command.id : '';
     const workspace = current.workspaces.find(w => w.id === id);
     const project = current.projects.find(p => p.id === id);
-    if (hosted) { if(command.kind==='share-project'&&!hosted.readKey)setSettingsOpen(true); return; }
+    if (hosted) {await hostedProjectCommand(command);return;}
+    if (command.kind==='share-workspace'||command.kind==='stop-sharing-workspace')return;
     if (command.kind === 'share-project') {
       if (demo) { showToast('Demo stays on this device and cannot create cloud links.', 'err');return; }
       if (project) prepareShareDialog(project.id);
@@ -2088,12 +2209,13 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
         const original=boards[key].items[i], saved=output[key].items[i];
         if(original.url.startsWith('idb://')&&saved.mediaKey)uploadCache.current.set(original.url,saved.mediaKey);
       }
-      const {workspace}=await hostedRequest<{workspace:HostedWorkspace}>(hosted.readKey?'review-edit-save':'save',
-        {baseRevision:hostedDraft.revision(),boards:output},hosted.readKey);
+      const {workspace}=await hostedRequest<{workspace:HostedWorkspace}>('save',
+        {baseRevision:hostedDraft.revision(),boards:output},undefined,hosted.workspace.workspaceId);
       if(!workspaceLive.current)return;
       if(!workspace||!Number.isSafeInteger(workspace.revision))throw new HostedRequestError('unavailable',503);
       const unchanged=boardRef.current===target&&itemsRef.current===sampling;
       const revisionSaved=hostedDraft.setRevision(workspace.revision,unchanged);
+      void onHostedRefresh?.().catch(()=>undefined);
       showToast(revisionSaved?'Saved to the cloud workspace.':'Saved to cloud. This browser could not save the new draft revision.',
         revisionSaved?'ok':'err');
     }catch(error){
@@ -2105,30 +2227,19 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   }
 
   async function publishHostedReview() {
-    if(!hosted||hosted.readKey||hostedOperation.current||!hostedDraft||hostedShare)return;
-    setSettingsOpen(false);
-    if(!await askEditor({title:'Create a public review link?',accept:'Create link',
-      detail:'Anyone with the key can view the current saved cards in both boards and add approvals. '
-        +(hostedSharePrivate?'Private originals in this saved revision will be accessible through expiring links.':'Private originals will not be shared.')
-        +' Unsaved draft changes stay private.'}))return;
+    const prompt=workspaceSharePrompt;
+    if(!hosted||!prompt||hostedOperation.current)return;
     hostedOperation.current=true;setHostedBusy(true);
     try{
-      const result=await hostedRequest<HostedReviewRecord>('publish-review',{revision:hostedDraft.revision(),includePrivateMedia:hostedSharePrivate});
-      setHostedShare(result);
-      try{localStorage.setItem('hosted-review-record',JSON.stringify(result));}catch{showToast('Link created, but this browser could not remember its revoke key.', 'err');}
-      setSettingsOpen(true);
-    }catch{showToast('Could not create a review link. Check the current cloud revision and try again.', 'err');}
-    finally{hostedOperation.current=false;setHostedBusy(false);}
-  }
-  async function revokeHostedReview(){
-    if(!hostedShare||hostedOperation.current)return;
-    hostedOperation.current=true;setHostedBusy(true);
-    try{
-      await hostedRequest('revoke-review',{},hostedShare.revokeKey);
-      setHostedShare(null);
-      try{localStorage.removeItem('hosted-review-record');}catch{}
-      showToast('Review link revoked.', 'ok');
-    }catch{showToast('Could not revoke this review link.', 'err');}
+      const result=await hostedRequest<HostedReviewRecord>('publish-review',
+        {revision:prompt.revision,includePrivateMedia:hostedSharePrivate},undefined,prompt.id);
+      const url=makeHostedReviewUrl(location.href,result.readKey);
+      setWorkspaceSharePrompt(null);
+      setWorkspaceReviewUrl(url);
+      const expires=Date.parse(result.expiresAt);
+      if(Number.isFinite(expires))onHostedShareChanged?.(prompt.id,expires);
+      void onHostedRefresh?.().catch(()=>undefined);
+    }catch{showToast('Could not create a review link. The saved workspace may have changed. Try again from Projects.', 'err');}
     finally{hostedOperation.current=false;setHostedBusy(false);}
   }
   const saveLabel = hosted?'Save workspace to cloud':'Save board on this device';
@@ -2433,12 +2544,13 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     <div className="sb-app bg-black text-neutral-200 select-none" data-theme="dark"
       style={chromeFrame ? { '--sb-frame-top': `${chromeFrame.y}px` } as React.CSSProperties : undefined}>
       <div className="sb-editor-chrome">
-        <Glass variant="clear" className="sb-toolbar-material sb-mobile-board-controls" role="toolbar" aria-label="Board controls">
+        <Glass ref={mobileChromeRef} variant="clear" className="sb-toolbar-material sb-mobile-board-controls" role="toolbar" aria-label="Board controls">
           <SegmentedControl className="sb-tabs" aria-label="Boards"
             items={[{value:'moodboard',label:'Moodboard'},{value:'styleboard',label:'Styleboard'}]}
             value={board} onValueChange={value=>switchBoard(value as BoardKey)} size="sm" />
           <Button size="sm" icon={<StyleboardIcon name="reset"/>} aria-label="Reset artboard view" onClick={resetView} />
-          <Button size="sm" disabled={hostedBusy} aria-label={saveLabel} onClick={saveExplicit} tint="#30d158">Save</Button>
+          <Button className="sb-mobile-board-save" size="sm" disabled={hostedBusy} aria-label={saveLabel}
+            onClick={saveExplicit} tint="#30d158">Save</Button>
         </Glass>
         <Glass className="sb-toolbar-material sb-shell-corner sb-shell-corner-left" variant="clear">
           <Button ref={projectsButtonRef} icon={<Folder size={17} strokeWidth={1.5} aria-hidden="true" />}
@@ -2446,6 +2558,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
             data-tooltip="Projects" onClick={() => onProjectsOpen(!projectsOpen)} />
         </Glass>
         {projectsOpen && <ProjectPanel catalog={catalog} onCommand={command => void projectCommand(command)}
+          canCommand={canProjectCommand} workspaceSharing={hosted?hostedSharing:undefined}
           onClose={() => { onProjectsOpen(false); projectsButtonRef.current?.focus(); }} />}
         <Glass className="sb-toolbar-material sb-shell-corner sb-shell-corner-right" variant="clear">
           <Button icon={<StyleboardIcon name="settings" />} aria-label="Settings" aria-haspopup="dialog" aria-expanded={settingsOpen}
@@ -2611,9 +2724,10 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
 
         {/* Keep empty-state help centered in the visible viewport, independent of board zoom. */}
         {items.length === 0 && (
-          <div className="pointer-events-none absolute inset-0 grid place-items-center">
+          <div className="sb-board-empty-overlay pointer-events-none absolute inset-0 grid place-items-center">
             <div className="sb-empty">
-              <strong className="sb-empty-title">Paste an image or link to add your first item</strong>
+              <strong className="sb-empty-title sb-empty-keyboard">Paste an image or link to add your first item</strong>
+              <strong className="sb-empty-title sb-empty-touch">This board is empty.</strong>
               <span><kbd className="sb-kbd">Ctrl/Cmd + V</kbd> Paste an image, image link, or video link</span>
               <span><kbd className="sb-kbd">Ctrl/Cmd + Z</kbd> Undo</span>
               <span><kbd className="sb-kbd">Ctrl/Cmd + Shift + Z</kbd> or <kbd className="sb-kbd">Ctrl + Y</kbd> Redo</span>
@@ -2693,33 +2807,16 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
       {settingsOpen && <Modal open onOpenChange={visible => { if (!visible) setSettingsOpen(false); }}
         title="Settings" size="md" className="sb-site-dialog sb-settings-window" data-glisse-refraction="off"
         footer={<Button onClick={() => setSettingsOpen(false)}>Done</Button>}>
-        {!demo&&!hosted&&<OpenRouterSettings status={designStatus} busy={settingsBusy}
-          onConnect={() => void changeOpenRouterConnection(true)} onDisconnect={() => void changeOpenRouterConnection(false)} />}
-        <section className="sb-settings-storage" aria-label="Board storage">
-          <h3>Board storage</h3>
-          <p>{hosted?'Edits stay in the local draft until you click Save. The cloud workspace is assigned by the server.':
-            'Saved on this device. A full project backup includes both boards, archived workspaces and available local originals. External URLs remain references; treat the ZIP as private.'}</p>
-          <div className="sb-backup-settings-actions">
-            <Button disabled={backupBusy} onClick={() => void prepareLocalBackup()}>Prepare full project backup</Button>
-            {!hosted&&<Button disabled={backupBusy} onClick={() => backupPicker.current?.click()}>Restore project backup</Button>}
-            {readyBackup && <a className="sb-backup-ready" href={readyBackup.href} download={readyBackup.filename} onClick={readyBackup.onDownload}>Download prepared ZIP</a>}
-          </div>
-          <input ref={backupPicker} type="file" accept=".styleboard.zip,.zip,application/zip" hidden onChange={event=>{
-            const input=event.currentTarget,file=input.files?.[0];input.value='';
-            if(file)void importLocalBackup(file);
-          }} />
-          {hosted&&!hosted.readKey&&<section className="sb-legacy-settings" aria-label="Review link">
-            <h4>Review link</h4>
-            {hostedShare ? <>
-              <Button disabled={hostedBusy} onClick={()=>{void navigator.clipboard.writeText(makeHostedReviewUrl(location.href,hostedShare.readKey))
-                .then(()=>showToast('Review link copied.', 'ok'),()=>showToast('Could not copy the review link.', 'err'));}}>Copy review link</Button>
-              <Button disabled={hostedBusy} onClick={()=>void revokeHostedReview()}>Revoke review link</Button>
-            </> : <>
-              <label><input type="checkbox" checked={hostedSharePrivate} onChange={event=>setHostedSharePrivate(event.currentTarget.checked)} /> Include private originals in this review</label>
-              <Button disabled={hostedBusy} onClick={()=>void publishHostedReview()}>Create review link</Button>
-            </>}
-          </section>}
-          {legacyWorkspace && <section className="sb-legacy-settings">
+        <WorkspaceSettingsContent role={settingsRole}
+          design={{status:designStatus,checking:designChecking,busy:settingsBusy,
+            onConnect:()=>void changeOpenRouterConnection(true),onDisconnect:()=>void changeOpenRouterConnection(false)}}
+          backup={{busy:backupBusy,onPrepare:()=>void prepareLocalBackup(),
+            onRestore:!hosted?()=>backupPicker.current?.click():undefined,ready:readyBackup,
+            fileInput:!hosted?<input ref={backupPicker} type="file" accept=".styleboard.zip,.zip,application/zip" hidden onChange={event=>{
+              const input=event.currentTarget,file=input.files?.[0];input.value='';
+              if(file)void importLocalBackup(file);
+            }} />:undefined}}
+          legacy={legacyWorkspace?<section className="sb-legacy-settings">
             <h4>Legacy demo cloud</h4>
             <p>Opt-in administrator access to one shared demo pair, not separate private cloud projects.</p>
             {cloudEnabled ? <>
@@ -2727,8 +2824,23 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
               <Button disabled={cloudBusy || savingBoard} onClick={disconnectLegacyCloud}>Disconnect</Button>
               <Button disabled={cloudBusy || savingBoard} onClick={() => { setSettingsOpen(false); setSetupGuideOpen(true); }}>Connection details</Button>
             </> : <Button disabled={cloudBusy} onClick={() => void connectLegacyCloud()}>Connect legacy cloud</Button>}
-          </section>}
-        </section>
+          </section>:undefined}/>
+      </Modal>}
+      {workspaceSharePrompt&&<Modal open title={'Share '+workspaceSharePrompt.name} size="md"
+        className="sb-site-dialog" data-glisse-refraction="off"
+        onOpenChange={visible=>{if(!visible&&!hostedBusy)setWorkspaceSharePrompt(null);}}
+        footer={<><Button disabled={hostedBusy} onClick={()=>setWorkspaceSharePrompt(null)}>Cancel</Button>
+          <Button variant="filled" disabled={hostedBusy} onClick={()=>void publishHostedReview()}>Create Review link</Button></>}>
+        <p className="sb-dialog-detail">Anyone with the key can review the saved Moodboard and Styleboard in this workspace and add approvals. Unsaved changes and other workspaces stay private.</p>
+        <label className="sb-share-review-option"><input type="checkbox" checked={hostedSharePrivate}
+          disabled={hostedBusy} onChange={e=>setHostedSharePrivate(e.currentTarget.checked)}/> Include private originals</label>
+      </Modal>}
+      {workspaceReviewUrl&&<Modal open title="Workspace Review link" size="md" className="sb-site-dialog" data-glisse-refraction="off"
+        onOpenChange={visible=>{if(!visible)setWorkspaceReviewUrl('');}}
+        footer={<><Button onClick={()=>setWorkspaceReviewUrl('')}>Done</Button>
+          <Button variant="filled" onClick={()=>{void navigator.clipboard.writeText(workspaceReviewUrl).then(
+            ()=>showToast('Review link copied.', 'ok'),()=>showToast('Select the link to copy it manually.', 'err'));}}>Copy link</Button></>}>
+        <Input value={workspaceReviewUrl} readOnly aria-label="Workspace Review link"/>
       </Modal>}
       {setupGuideOpen && cloudPass && <BoardStorageDialog open password={cloudPass} onClose={() => setSetupGuideOpen(false)} />}
 
@@ -3175,15 +3287,13 @@ function Skeleton() {
   );
 }
 
-function AuthoringApp({demo,notice,hosted}:{demo?:boolean;notice?:string;hosted?:HostedEditorState}={}) {
-  const [hostedDraft]=useState(()=>hosted?makeHostedDraft(window.localStorage,hosted):undefined);
-  const [localStorage]=useState<WorkspaceStorage>(()=>hostedDraft?.storage??(demo?scopedStorage(window.localStorage,'demo'):window.localStorage));
-  const mediaScope=hostedDraft?.scope??(demo?'demo':undefined);
+function AuthoringApp({demo,notice}:{demo?:boolean;notice?:string}={}) {
+  const [localStorage]=useState<WorkspaceStorage>(()=>demo?scopedStorage(window.localStorage,'demo'):window.localStorage);
+  const mediaScope=demo?'demo':undefined;
   const [catalog, setCatalog] = useState(() => loadProjectCatalog(localStorage));
   const [projectsOpen, setProjectsOpen] = useState(false);
   const [showNotice,setShowNotice]=useState(Boolean(notice));
   useEffect(() => {
-    if(hosted)return;
     const refresh = (event: StorageEvent) => {
       const prefix=demo?'sb:hosted-v1:demo:':'';
       if(event.key!==null&&!event.key.startsWith(prefix))return;
@@ -3195,10 +3305,9 @@ function AuthoringApp({demo,notice,hosted}:{demo?:boolean;notice?:string;hosted?
     };
     window.addEventListener('storage', refresh);
     return () => window.removeEventListener('storage', refresh);
-  }, [demo,hosted,localStorage]);
+  }, [demo,localStorage]);
 
   const onProjectAction = (action: ProjectAction) => {
-    if(hosted)return action.kind==='edit';
     try {
       const { catalog: latest } = recordProjectAction(localStorage, action);
       setCatalog(current => {
@@ -3216,33 +3325,82 @@ function AuthoringApp({demo,notice,hosted}:{demo?:boolean;notice?:string;hosted?
     {/* Prefix both sibling keys: workspace changes still reset each child,
         but a tooltip can never replace its editor in React's keyed child map. */}
     <AppInner key={'workspace:'+catalog.active} projectId={catalog.active} catalog={catalog} storage={localStorage}
-      mediaScope={mediaScope} demo={demo} hosted={hosted} hostedDraft={hostedDraft}
+      mediaScope={mediaScope} demo={demo}
       projectsOpen={projectsOpen} onProjectsOpen={setProjectsOpen} onProjectAction={onProjectAction}
       onBackupRestored={latest=>setCatalog(current=>({...latest,active:hasOpenWorkspace(latest,current.active)?current.active:latest.active}))} />
     <EditorTooltips key={'workspace-tooltips:'+catalog.active} />
   </>;
 }
 
+type HostedShellProps={entry:HostedEditorState;reply:HostedCatalogReply;projectsOpen:boolean;setProjectsOpen:(open:boolean)=>void;
+  open:(id:string)=>Promise<void>;act:(command:HostedCatalogAction)=>Promise<void>;refresh:()=>Promise<void>;
+  shareChanged:(id:string,expiresAt:number|null)=>void};
+function HostedWorkspaceShell({entry,reply,projectsOpen,setProjectsOpen,open,act,refresh,shareChanged}:HostedShellProps){
+  const [draft]=useState(()=>makeHostedDraft(window.localStorage,entry));
+  return <AppInner projectId={SHARED_PROJECT} catalog={reply.catalog} storage={draft.storage} mediaScope={draft.scope}
+    hosted={entry} hostedDraft={draft} hostedCatalog={reply} onHostedOpen={open} onHostedAction={act} onHostedRefresh={refresh} onHostedShareChanged={shareChanged}
+    projectsOpen={projectsOpen} onProjectsOpen={setProjectsOpen} onProjectAction={action=>action.kind==='edit'} onBackupRestored={()=>undefined}/>;
+}
+function HostedOwnerApp({owner}:{owner:HostedOwnerState}){
+  const [entry,setEntry]=useState(owner.initial);
+  const [reply,setReply]=useState<HostedCatalogReply>(owner);
+  const [projectsOpen,setProjectsOpen]=useState(false);
+  const epoch=useRef(0);
+  useEffect(()=>()=>{epoch.current++;},[]);
+  const active=entry.workspace.workspaceId;
+  const refresh=async()=>{
+    const before=epoch.current;
+    const current=await hostedRequest<HostedCatalogReply>('owner-catalog');
+    if(before===epoch.current)setReply({...current,catalog:{...current.catalog,active}});
+  };
+  const open=async(id:string,current=reply)=>{
+    const target=authorizedHostedSelection(current,id);
+    if(!target||target!==id)throw new HostedRequestError('workspace_unavailable',404);
+    const ticket=++epoch.current;
+    const {workspace}=await hostedRequest<{workspace:HostedWorkspace}>('workspace',undefined,undefined,id);
+    if(!checkHostedWorkspace(workspace)||workspace.workspaceId!==target)throw new HostedRequestError('workspace_unavailable',404);
+    if(ticket!==epoch.current)return;
+    setEntry({workspace});
+    setReply({...current,catalog:{...current.catalog,active:workspace.workspaceId}});
+  };
+  const act=async(command:HostedCatalogAction)=>{
+    const ticket=++epoch.current;
+    const changed=await hostedRequest<HostedCatalogReply>('project-action',command);
+    if(ticket!==epoch.current)return;
+    const desired=command.kind==='new-workspace'?changed.workspaceId??active:active;
+    const next=authorizedHostedSelection(changed,desired);
+    if(!next)throw new HostedRequestError('workspace_unavailable',503);
+    if(next!==active)await open(next,changed);
+    else setReply({...changed,catalog:{...changed.catalog,active}});
+  };
+  const shareChanged=(id:string,expiresAt:number|null)=>setReply(current=>({...current,catalog:{...current.catalog,
+    workspaces:current.catalog.workspaces.map(w=>w.id===id?{...w,shareActive:expiresAt!==null,shareExpiresAt:expiresAt}:w)}}));
+  const toggleProjects=useTileHandler((openPanel:boolean)=>{
+    setProjectsOpen(openPanel);
+    if(openPanel)void refresh().catch(()=>undefined);
+  });
+  return <>
+    <HostedWorkspaceShell key={'hosted-workspace:'+active} entry={entry} reply={reply} projectsOpen={projectsOpen}
+      setProjectsOpen={toggleProjects} open={open} act={act} refresh={refresh} shareChanged={shareChanged}/>
+    <EditorTooltips key={'hosted-tooltips:'+active}/>
+  </>;
+}
+
 export default function App() {
   const [hash,setHash]=useState(()=>location.hash);
-  const [linkedEditor,setLinkedEditor]=useState<{key:string;state:HostedEditorState}|null>(null);
   useEffect(()=>{
-    const change=()=>{setHash(location.hash);setLinkedEditor(null);};
+    const change=()=>setHash(location.hash);
     window.addEventListener('hashchange',change);
     return()=>window.removeEventListener('hashchange',change);
   },[]);
   const shareKey = readProjectShareRoute(hash);
   const reviewKey=readHostedReviewRoute(hash);
   if(reviewKey!==undefined){
-    if(!reviewKey)return <main className="sb-hosted-gate" data-theme="dark"><p role="alert">This review link is unavailable.</p></main>;
-    if(linkedEditor?.key===reviewKey)return <AuthoringApp key={'linked-editor:'+linkedEditor.state.workspace.workspaceId} hosted={linkedEditor.state}/>;
-    return <HostedReviewGate<HostedWorkspace> key={reviewKey} readKey={reviewKey} request={hostedRequest}
-      onEditor={(result,pending,board)=>setLinkedEditor({key:reviewKey,state:{workspace:result.workspace,readKey:reviewKey,pending,board}})}/>;
+    if(!reviewKey)return <main className="sb-hosted-gate sb-access-page" data-theme="dark"><p role="alert">This review link is unavailable.</p></main>;
+    return <HostedReviewGate key={reviewKey} readKey={reviewKey} request={hostedRequest}/>;
   }
-  // Old fragment links keep the read-only viewer. They can never issue a Review
-  // credential or implicitly mount/learn about another editor's workspace.
   if(shareKey!==undefined)return <ProjectShareViewer readKey={shareKey} />;
   if(localAuthoringHost(location.hostname))return <AuthoringApp />;
   return <HostedAccess demo={notice=><AuthoringApp key="hosted-demo" demo notice={notice}/>}
-    editor={workspace=><AuthoringApp key={'hosted-owner:'+workspace.workspaceId} hosted={{workspace}}/>} />;
+    editor={owner=><HostedOwnerApp key={'hosted-owner:'+owner.anchorId} owner={owner}/>} />;
 }

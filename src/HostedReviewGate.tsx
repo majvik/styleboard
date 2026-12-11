@@ -2,11 +2,11 @@ import { useCallback, useEffect, useRef, useState, type CSSProperties, type Form
 import { Button, Glass, Input, Modal } from 'glisse';
 import { Check, ExternalLink, Image, LockKeyhole, RotateCcw, Undo2 } from 'lucide-react';
 import { EditorTooltips } from './EditorTooltips';
+import { HostedReviewHandoffError, navigateReviewToEditor, type ReviewBoard as Board, type ReviewCardRef } from './hosted-review-handoff';
 import { publicShareMediaUrl } from './project-share';
 import './hosted-review.css';
 
-type Board = 'moodboard' | 'styleboard';
-export type ReviewCardRef = { board: Board; id: string; version: string };
+export type { ReviewCardRef } from './hosted-review-handoff';
 type Card = Omit<ReviewCardRef, 'board'> & {
   kind: 'image' | 'video' | 'site'; approved?: boolean; url?: string | null; privateMedia?: boolean;
   gx: number; gy: number; gw: number; gh: number;
@@ -18,11 +18,10 @@ type Review = {
   expiresAt?: string; includePrivateMedia?: boolean;
 };
 type SaveResult = { revision: number; approved: ReviewCardRef[]; alreadyApproved: ReviewCardRef[]; skipped: ReviewCardRef[] };
-type Editor<T> = { scope: 'editor'; workspace: T };
-type Props<T> = {
+type Editor = { scope: 'editor'; workspaceId: string };
+type Props = {
   readKey: string | null;
   request: (action: 'review-status' | 'review-read' | 'review-save' | 'review-unlock', payload?: unknown, readKey?: string) => Promise<unknown>;
-  onEditor: (result: Editor<T>, pending: ReviewCardRef[], board: Board) => void | Promise<void>;
 };
 
 const boards = ['moodboard', 'styleboard'] as const;
@@ -109,12 +108,12 @@ function expired(error: unknown, unlocking: boolean) {
 }
 
 // Separate identity boundary for every capability, even on a fragment-only change.
-export function HostedReviewGate<T>(props: Props<T>) {
+export function HostedReviewGate(props: Props) {
   return <ScopedReview key={props.readKey ?? 'invalid'} {...props}/>;
 }
 
-function ScopedReview<T>({ readKey, request, onEditor }: Props<T>) {
-  const [gate, setGate] = useState<'checking' | 'ready' | 'retry' | 'closed'>('checking');
+function ScopedReview({ readKey, request }: Props) {
+  const [gate, setGate] = useState<'checking' | 'ready' | 'retry' | 'closed' | 'redirecting'>('checking');
   const [review, setReview] = useState<Review>();
   const [readEpoch, setReadEpoch] = useState(0);
   const [board, setBoard] = useState<Board>('moodboard');
@@ -131,8 +130,6 @@ function ScopedReview<T>({ readKey, request, onEditor }: Props<T>) {
   const [attempt, setAttempt] = useState(0);
   const check = useRef(request);
   check.current = request;
-  const editorCallback = useRef(onEditor);
-  editorCallback.current = onEditor;
   const close = useCallback(() => {
     session.current++;
     setGate('closed'); setReview(undefined); setPending([]); setPassword(''); setPrompt(false); setError('');
@@ -152,12 +149,14 @@ function ScopedReview<T>({ readKey, request, onEditor }: Props<T>) {
           expiry.current = deadline;
         }
         if (initial && status.editor === true) {
-          // Resume only this link's editor session, not an ordinary owner cookie.
+          // A valid link and an existing instance editor session can open
+          // the normal editor without asking for the password again.
           try {
-            const editor = await check.current('review-unlock', { password:'' }, readKey) as Editor<T>;
+            const editor = await check.current('review-unlock', { password:'' }, readKey) as Editor;
             if (id !== session.current) return;
-            if (editor?.scope !== 'editor' || !editor.workspace) throw Error('unavailable');
-            await editorCallback.current(editor, [], 'moodboard');
+            if (editor?.scope !== 'editor') throw Error('unavailable');
+            navigateReviewToEditor(editor.workspaceId, 'moodboard', []);
+            setGate('redirecting');
             return;
           } catch (reason) {
             if (id !== session.current) return;
@@ -196,9 +195,10 @@ function ScopedReview<T>({ readKey, request, onEditor }: Props<T>) {
       const reply = await request(action, payload, readKey);
       if (id !== session.current) return;
       if (unlocking) {
-        const editor = reply as Editor<T>;
-        if (editor?.scope !== 'editor' || !editor.workspace) throw Error('unavailable');
-        await onEditor(editor, pending, board);
+        const editor = reply as Editor;
+        if (editor?.scope !== 'editor' || (review && review.workspaceId !== editor.workspaceId)) throw Error('unavailable');
+        navigateReviewToEditor(editor.workspaceId, board, pending);
+        setGate('redirecting');
       } else if (action === 'review-read') {
         const wire = reply as Review & { boards?: Review['snapshot'] };
         const current = { ...wire, snapshot:wire?.boards ?? wire?.snapshot };
@@ -230,7 +230,8 @@ function ScopedReview<T>({ readKey, request, onEditor }: Props<T>) {
       if (expired(reason, unlocking)) close();
       else {
         const status = (reason as { status?: number } | null)?.status;
-        setError(unlocking && (status === 401 || status === 403) ? 'Incorrect password. Try again or continue in Review.'
+        setError(reason instanceof HostedReviewHandoffError ? 'Could not carry over your pending approvals. Save them in Review first, then open the editor.'
+          : unlocking && (status === 401 || status === 403) ? 'Incorrect password. Try again or continue in Review.'
           : status === 429 ? 'Too many requests. Try again later.'
             : action === 'review-save' ? 'Save was not confirmed. Your approvals are still pending. Try again.'
               : 'Could not open this workspace. Please try again.');
@@ -280,7 +281,7 @@ function ScopedReview<T>({ readKey, request, onEditor }: Props<T>) {
   const submit = (e: FormEvent) => { e.preventDefault(); void perform('review-unlock'); };
   const form = <form className="sb-dialog-form sb-review-form" onSubmit={submit}>
     <label>Editor password
-      <Input type="password" autoComplete="off" aria-label="Editor password" maxLength={512} autoFocus={prompt}
+      <Input type="password" autoComplete="off" aria-label="Editor password" maxLength={1024} autoFocus={prompt}
         value={password} onValueChange={setPassword} disabled={busy} />
     </label>
     {error && <p className="sb-review-error" role="alert">{error}</p>}
@@ -299,12 +300,13 @@ function ScopedReview<T>({ readKey, request, onEditor }: Props<T>) {
         <Glass role="region" aria-labelledby="hosted-review-title" variant="regular" className="sb-access-surface sb-review-box">
           <LockKeyhole size={21} strokeWidth={1.6} aria-hidden="true"/>
           <h1 id="hosted-review-title">{gate === 'closed' ? 'Review link unavailable' : 'Shared workspace'}</h1>
-          {gate === 'checking' ? <p className="sb-access-detail" role="status">Checking link…</p>
+          {gate === 'redirecting' ? <p className="sb-access-detail" role="status">Opening editor…</p>
+            : gate === 'checking' ? <p className="sb-access-detail" role="status">Checking link…</p>
             : gate === 'closed' ? <p className="sb-access-detail">This link is invalid, expired or revoked.</p>
             : gate === 'retry' ? <><p className="sb-access-error" role="alert">Could not verify this link.</p><Button variant="filled" onClick={() => {
               setGate('checking'); setAttempt(previous => previous + 1);
             }}>Try again</Button></>
-            : <><p className="sb-access-detail">Use the password to edit, or choose Review to approve shared references.</p>{form}</>}
+            : <><p className="sb-access-detail">Use the site’s password to open the editor, or choose Review to approve references in this shared workspace.</p>{form}</>}
         </Glass>
       </div>
     </main>;

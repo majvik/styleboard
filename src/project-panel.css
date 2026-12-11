@@ -61,18 +61,28 @@
 .sb-project-pick > span:last-child, .sb-project-action-popup :is(button span, strong) {
   min-inline-size: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
 }
-.sb-project-thread time { grid-column: 2; grid-row: 1; justify-self: end; margin-inline: 4px 9px;
-  font-size: 10px; color: #a1a1a1; font-variant-numeric: tabular-nums; white-space: nowrap; }
-.sb-project-thread { grid-template-columns: minmax(0, 1fr) minmax(56px, auto); }
-.sb-project-row-action { opacity: 0; pointer-events: none; }
-.sb-project-thread-actions, .sb-project-folder-actions { display: flex; grid-column: 2; grid-row: 1; justify-self: end; margin-inline-end: 5px; }
-.sb-project-thread-actions { position: relative; }
-.sb-project-thread-actions .sb-project-workspace-more { position: absolute; inset-inline-end: 100%; opacity: 0; pointer-events: none; }
-.sb-project-thread-actions .sb-project-workspace-more:focus-visible { opacity: 1; pointer-events: auto; background: #313131; }
-.sb-project-row:is(:hover, :focus-within, [data-menu-open]) .sb-project-row-action { opacity: 1; pointer-events: auto; }
-.sb-project-thread:is(:hover, :focus-within, [data-menu-open]) time { opacity: 0; }
+.sb-project-thread { grid-template-columns: minmax(0, 1fr) auto auto; }
+.sb-project-thread time {
+  grid-column: 2; grid-row: 1; justify-self: end; margin-inline: 3px 5px;
+  font-size: 10px; color: #a1a1a1; font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.sb-project-thread-actions, .sb-project-folder-actions {
+  display: flex; grid-column: 2; grid-row: 1; justify-self: end; margin-inline-end: 4px;
+  pointer-events: auto; position: relative;
+}
+.sb-project-thread-actions { grid-column: 3; }
+.sb-project-row-action .sb-project-icon { color: #a1a1a1; }
+.sb-project-row-action .sb-project-icon svg { color: currentColor; }
+.sb-project-row-action .sb-project-icon:is(:hover, :focus-visible) { color: #efefef; }
 .sb-project-children:not([hidden]) { display: grid; }
-.sb-project-children .sb-project-pick { padding-inline-start: 32px; }
+.sb-project-workspace-pick { position: relative; padding-inline-start: 25px; }
+.sb-project-children .sb-project-workspace-pick { padding-inline-start: 32px; }
+.sb-project-share-mark {
+  position: absolute; inset-inline-start: 7px; inset-block-start: 50%;
+  transform: translateY(-50%); display: grid; place-items: center; color: #a6b8c8;
+}
+.sb-project-children .sb-project-share-mark { inset-inline-start: 10px; }
+.sb-project-share-mark svg { color: inherit; }
 .sb-project-empty { color: #a5a5a5; font-size: 12px; margin: 3px 7px; }
 .sb-project-archive {
   display: flex; align-items: center; inline-size: 100%; gap: 5px; padding-inline: 7px; min-block-size: 31px;
@@ -106,11 +116,8 @@
 .sb-project-card-thread { inline-size: 13px; block-size: 12px; border: 1px solid #aaa; border-radius: 6px; }
 .sb-project-card-divider { block-size: 1px; background: #444; margin-block: 4px 2px; }
 .sb-project-back { transform: rotate(180deg); }
-@media (hover: none) {
-  .sb-project-row-action { opacity: 1; pointer-events: auto; }
-  .sb-project-thread { grid-template-columns: minmax(0, 1fr) auto minmax(75px, auto); }
-  .sb-project-thread-actions { grid-column: 3; }
-  .sb-project-thread-actions .sb-project-workspace-more { position: static; opacity: 1; pointer-events: auto; }
-  .sb-project-thread:is(:hover, :focus-within, [data-menu-open]) time { opacity: 1; }
+@media (any-pointer: coarse) {
   .sb-project-primary > button, .sb-project-pick { min-block-size: 36px; }
+  .sb-project-panel .sb-project-icon { inline-size: 31px; block-size: 31px; }
+  .sb-project-action-popup button { min-block-size: 38px; }
 }

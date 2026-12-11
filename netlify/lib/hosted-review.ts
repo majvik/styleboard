@@ -38,23 +38,23 @@ const hosted = 'sb_hosted_workspaces_v1';
 // Recheck against the database clock inside SQL, not just when a request
 // started. The bound value also covers a server clock ahead of the database.
 const cutoff = "MAX(?, CAST(ROUND((julianday('now') - 2440587.5)*86400000) AS INTEGER))";
-const issue = `INSERT INTO ${table}
+const issue = (guard:string) => `INSERT INTO ${table}
   (workspace_id,read_hash,revoke_hash,scope,include_private,created_at,expires_at)
   SELECT ?,?,?,?,?,?,? FROM ${hosted} AS w WHERE w.id=? AND w.revision=?
     AND NOT EXISTS (SELECT 1 FROM ${table} WHERE workspace_id=w.id AND revoked_at IS NULL AND expires_at>${cutoff})
     AND (SELECT COUNT(*) FROM ${table} WHERE workspace_id=w.id AND created_at>?)<8
     AND (SELECT COUNT(*) FROM ${table} WHERE created_at>?)<48
     AND (SELECT COUNT(*) FROM ${table} WHERE revoked_at IS NULL AND expires_at>${cutoff})<128
-  RETURNING id`;
-const load = `SELECT w.id AS workspace_id,w.revision,w.snapshot,l.scope,l.include_private,l.expires_at
+  ${guard} RETURNING id`;
+const load = (guard:string) => `SELECT w.id AS workspace_id,w.revision,w.snapshot,l.scope,l.include_private,l.expires_at
   FROM ${table} AS l JOIN ${hosted} AS w ON w.id=l.workspace_id
-  WHERE l.read_hash=? AND (? IS NULL OR w.id=?) AND l.revoked_at IS NULL AND l.expires_at>${cutoff}`;
-const check = `SELECT w.id AS workspace_id,w.revision,l.include_private,l.expires_at
+  WHERE l.read_hash=? AND (? IS NULL OR w.id=?) AND l.revoked_at IS NULL AND l.expires_at>${cutoff} ${guard}`;
+const check = (guard:string) => `SELECT w.id AS workspace_id,w.revision,l.include_private,l.expires_at
   FROM ${table} AS l JOIN ${hosted} AS w ON w.id=l.workspace_id
-  WHERE l.read_hash=? AND (? IS NULL OR w.id=?) AND l.revoked_at IS NULL AND l.expires_at>${cutoff}`;
-const revokeSql = `UPDATE ${table} SET read_hash=NULL,revoke_hash=NULL,scope='[]',revoked_at=?
+  WHERE l.read_hash=? AND (? IS NULL OR w.id=?) AND l.revoked_at IS NULL AND l.expires_at>${cutoff} ${guard}`;
+const revokeSql = (guard:string) => `UPDATE ${table} SET read_hash=NULL,revoke_hash=NULL,scope='[]',revoked_at=?
   WHERE revoke_hash=? AND (? IS NULL OR workspace_id=?) AND revoked_at IS NULL AND expires_at>${cutoff}
-  RETURNING id`;
+  ${guard} RETURNING id`;
 export const REVIEW_CLEANUP_SQL = `DELETE FROM ${table} WHERE expires_at<=? OR (revoked_at IS NOT NULL AND created_at<=?)`;
 function writeItems(board: ReviewBoard) {
   return `json((SELECT json_group_array(json(changed)) FROM (
@@ -65,14 +65,14 @@ function writeItems(board: ReviewBoard) {
       FROM json_each(${hosted}.snapshot,'$.${board}.items') AS card ORDER BY CAST(card.key AS INTEGER)
     )))`;
 }
-const persist = `WITH selected(board,card_id,version) AS (
+const persist = (guard:string) => `WITH selected(board,card_id,version) AS (
   SELECT json_extract(value,'$.board'),json_extract(value,'$.id'),json_extract(value,'$.version') FROM json_each(?)
 ) UPDATE ${hosted} SET snapshot=json_set(snapshot,
     '$.moodboard.items',${writeItems('moodboard')},'$.styleboard.items',${writeItems('styleboard')}),
-  revision=revision+1,updated_at=?
+  revision=revision+1
 WHERE id=? AND revision=? AND EXISTS (SELECT 1 FROM ${table} WHERE workspace_id=${hosted}.id AND read_hash=?
   AND revoked_at IS NULL AND expires_at>${cutoff})
-RETURNING revision`;
+${guard} RETURNING revision`;
 
 export class ReviewError extends Error {
   constructor(publicStatus: number, publicCode: string) {
@@ -197,12 +197,22 @@ function viewerBoard(state: Loaded, board: ReviewBoard) {
  * publish, enforce method/origin/body bounds, and not expose raw D1 errors.
  * Review calls use only the independent read/revocation capabilities.
  */
-export function createHostedReview({ query, now = Date.now }: { query: Query; now?: () => number }) {
+export function createHostedReview({ query, now = Date.now, anchorId }: { query: Query; now?: () => number; anchorId?:string }) {
+  // Review tokens are global random capabilities. In hosted mode each read,
+  // publication and mutation additionally checks deployment membership in SQL.
+  if (anchorId!==undefined && !validID(anchorId, WORKSPACE_ID)) throw unavailable();
+  const guard = (column:string) => anchorId
+    ? ` AND EXISTS (SELECT 1 FROM sb_hosted_members_v1 m WHERE m.workspace_id=${column} AND m.anchor_id=? AND m.archived=0)` : '';
+  const bound = (args:unknown[]) => anchorId ? [...args,anchorId] : args;
+  const checkLink=check(guard('w.id')), loadLink=load(guard('w.id'));
+  const saveLink=persist(guard(hosted+'.id')), publishLink=issue(guard('w.id')), closeLink=revokeSql(guard(table+'.workspace_id'));
   let ready: Promise<unknown> | undefined;
   const run: Query = async (sql, args) => {
     try {
-      ready ??= query(REVIEW_SCHEMA, []).catch(error => { ready = undefined; throw error; });
-      await ready;
+      if (!anchorId) {
+        ready ??= query(REVIEW_SCHEMA, []).catch(error => { ready = undefined; throw error; });
+        await ready;
+      }
       return await query(sql,args);
     } catch { throw unavailable(); }
   };
@@ -218,14 +228,14 @@ export function createHostedReview({ query, now = Date.now }: { query: Query; no
   };
   const stateFor = async (key: string, workspaceId?: string): Promise<Loaded> => {
     const scope = safeScope(workspaceId);
-    const [row] = await run(load,[hashedRead(key),scope,scope,now()]);
+    const [row] = await run(loadLink,bound([hashedRead(key),scope,scope,now()]));
     return { info:infoFrom(row), snapshot:snapshotFrom(row.snapshot), scope:scopeFrom(row.scope) };
   };
   return {
     async publish(workspaceId: string, options: { revision: number; includePrivateMedia: boolean }) {
       if (!validID(workspaceId, WORKSPACE_ID) || !Number.isSafeInteger(options?.revision) || options.revision < 0 ||
           typeof options.includePrivateMedia !== 'boolean') throw invalid();
-      const [workspace] = await run(`SELECT revision,snapshot FROM ${hosted} WHERE id=?`,[workspaceId]);
+      const [workspace] = await run(`SELECT revision,snapshot FROM ${hosted} WHERE id=?`+guard(hosted+'.id'),bound([workspaceId]));
       if (!workspace) throw missing();
       if (readRevision(workspace.revision) !== options.revision) throw stale();
       const snapshot = snapshotFrom(workspace.snapshot);
@@ -233,11 +243,13 @@ export function createHostedReview({ query, now = Date.now }: { query: Query; no
       if (scope.length > MAX_PUBLISHED_CARDS) throw new ReviewError(413, 'review_too_large');
       const at = now(), expiry = at + 7*DAY;
       const readKey = 'r2_' + randomBytes(32).toString('base64url'), revokeKey = 'a2_' + randomBytes(32).toString('base64url');
-      await run(REVIEW_CLEANUP_SQL,[at, at-DAY]);
-      const [created] = await run(issue,[workspaceId,keyHash(readKey),keyHash(revokeKey),JSON.stringify(scope),
-        options.includePrivateMedia ? 1 : 0,at,expiry,workspaceId,options.revision,at,at-DAY,at-DAY,at]);
+      await run(`DELETE FROM ${table} WHERE (expires_at<=? OR (revoked_at IS NOT NULL AND created_at<=?))`
+        + (anchorId ? ` AND workspace_id IN (SELECT workspace_id FROM sb_hosted_members_v1 WHERE anchor_id=?)` : ''),
+        bound([at,at-DAY]));
+      const [created] = await run(publishLink,bound([workspaceId,keyHash(readKey),keyHash(revokeKey),JSON.stringify(scope),
+        options.includePrivateMedia ? 1 : 0,at,expiry,workspaceId,options.revision,at,at-DAY,at-DAY,at]));
       if (!created) {
-        const [current] = await run(`SELECT revision FROM ${hosted} WHERE id=?`,[workspaceId]);
+        const [current] = await run(`SELECT revision FROM ${hosted} WHERE id=?`+guard(hosted+'.id'),bound([workspaceId]));
         if (!current) throw missing();
         if (readRevision(current.revision) !== options.revision) throw stale();
         throw new ReviewError(429, 'review_limit');
@@ -246,7 +258,7 @@ export function createHostedReview({ query, now = Date.now }: { query: Query; no
     },
     async resolve(readKey: string, workspaceId?: string) {
       const scope = safeScope(workspaceId);
-      const [row] = await run(check,[hashedRead(readKey),scope,scope,now()]);
+      const [row] = await run(checkLink,bound([hashedRead(readKey),scope,scope,now()]));
       return infoFrom(row);
     },
     // Use ONLY after a password-authenticated editor grant AND restrict the
@@ -294,7 +306,7 @@ export function createHostedReview({ query, now = Date.now }: { query: Query; no
         }
         if (!approved.length) return { revision:state.info.revision, approved, alreadyApproved, skipped };
         const at = now();
-        const [saved] = await run(persist,[JSON.stringify(approved),at,state.info.workspaceId,state.info.revision,hash,at]);
+        const [saved] = await run(saveLink,bound([JSON.stringify(approved),state.info.workspaceId,state.info.revision,hash,at]));
         if (saved) return { revision:readRevision(saved.revision), approved, alreadyApproved, skipped };
       }
       // Prefer the missing-link response if revocation/expiry won the race.
@@ -304,7 +316,7 @@ export function createHostedReview({ query, now = Date.now }: { query: Query; no
     async revoke(revokeKey: string, workspaceId?: string) {
       if (!validID(revokeKey, REVOKE_KEY)) throw missing();
       const scope = safeScope(workspaceId), at = now();
-      const [revoked] = await run(revokeSql,[at,keyHash(revokeKey),scope,scope,at]);
+      const [revoked] = await run(closeLink,bound([at,keyHash(revokeKey),scope,scope,at]));
       if (!revoked) throw missing();
     },
     async resolveMedia(readKey: string, value: ReviewCardRef, workspaceId?: string) {

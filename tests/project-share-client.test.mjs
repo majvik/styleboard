@@ -68,7 +68,7 @@ test('the actual App drafts only the selected folder and dispatches any share ro
     });
     assert.equal(root().type,expected);
   }
-  const planSource=app.slice(app.indexOf('  function prepareShareDialog'),app.indexOf('  async function projectCommand'));
+  const planSource=app.slice(app.indexOf('  function prepareShareDialog'),app.indexOf('  const canProjectCommand'));
   let ui;
   const reads=[];
   const apply=runInNewContext(compile(planSource+'\nprepareShareDialog;'),{

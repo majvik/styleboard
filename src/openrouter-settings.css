@@ -15,13 +15,14 @@
 .sb-or-settings a { color: #abcfff; text-decoration: underline; text-underline-offset: .15em; }
 .sb-or-settings a svg { display: inline-block; vertical-align: middle; margin-inline-start: .1em; }
 .sb-or-settings a:hover { color: #d3e6ff; }
-.sb-or-settings .sb-or-account-action {
-  border-radius: 9999px; border: 1px solid hsl(var(--foreground) / .2); padding: .38rem .75rem;
-  color: inherit; background: hsl(var(--foreground) / .07); font: inherit; font-weight: 550; cursor: pointer;
+.sb-or-settings :is(a, summary):focus-visible {
+  outline: 2px solid var(--lg-ring, currentColor);
+  outline-offset: 2px;
+  border-radius: .25rem;
 }
-.sb-or-settings .sb-or-account-action:hover:not(:disabled) { background: hsl(var(--foreground) / .14); }
-.sb-or-settings .sb-or-account-action:disabled { opacity: .48; cursor: not-allowed; }
-.sb-or-settings :is(a, summary, button):focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
+@media (forced-colors: active) {
+  .sb-or-settings :is(a, summary):focus-visible { outline-color: Highlight; }
+}
 .sb-or-settings .sb-or-owner { margin-top: .2rem; }
 .sb-or-settings .sb-storage-guide code { overflow-wrap: anywhere; }
 .sb-or-settings .sb-or-command { display: block; user-select: all; margin-block: .35rem; padding: .35rem .5rem; border-radius: .4rem; background: hsl(var(--foreground) / .06); font-size: .72rem; }

@@ -1,0 +1,60 @@
+/* Keep the Settings card on Glisse's native grid, focus lifecycle and scrim. */
+.sb-settings-window .lg-modal-card:has(> .lg-modal-bar) .lg-modal-body {
+  /* The stock bar is 48px; keep that reservation without a second section inset. */
+  padding-block-start: 56px;
+  scroll-padding-block-start: 56px;
+}
+.sb-workspace-settings {
+  display: grid;
+  gap: .85rem;
+  min-inline-size: 0;
+  font-size: .8125rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.sb-workspace-settings > section + section {
+  border-block-start: 1px solid rgb(255 255 255 / .14);
+  padding-block-start: .85rem;
+}
+.sb-workspace-settings-section {
+  display: grid;
+  gap: .4rem;
+  min-inline-size: 0;
+}
+.sb-workspace-settings-section :is(h2, p) { margin: 0; }
+.sb-workspace-settings-section h2 { font-size: 1rem; font-weight: 600; }
+.sb-workspace-settings-section p { color: var(--lg-muted, #b8b7c1); }
+.sb-workspace-settings-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .45rem .55rem;
+  margin-block-start: .25rem;
+}
+.sb-workspace-settings :is(.sb-workspace-settings-actions, .sb-or-actions) > .lg-button {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  height: auto;
+  min-block-size: var(--lg-control-size, 32px);
+  padding-block: .25rem;
+  white-space: normal;
+}
+.sb-workspace-settings-download {
+  color: var(--lg-focus, #abcfff);
+  text-decoration: underline;
+  text-underline-offset: .15em;
+}
+/* Native dialog may land on a real action. Keep its keyboard indicator visible
+   but inset, rounded with the Glisse button, rather than a thick detached ring. */
+.sb-settings-window .sb-workspace-settings .lg-button:focus-visible {
+  outline: 2px solid var(--lg-ring);
+  outline-offset: -1px;
+}
+@media (forced-colors: active) {
+  .sb-settings-window .sb-workspace-settings .lg-button:focus-visible { outline-color: Highlight; }
+}
+@media (max-width: 420px), (pointer: coarse) {
+  .sb-workspace-settings :is(.sb-workspace-settings-actions, .sb-or-actions) > .lg-button {
+    min-block-size: 44px;
+  }
+}

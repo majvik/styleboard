@@ -1,3 +1,4 @@
+import type { ProjectCatalog,Workspace } from './projects';
 export type HostedBoardKey = 'moodboard' | 'styleboard';
 export type HostedCard = { id:string; kind:'image'|'video'|'site'; url:string; gx:number; gy:number; gw:number; gh:number;
   version?:string; mediaKey?:string; approved?:boolean; natW?:number; natH?:number; natR?:number;
@@ -6,6 +7,17 @@ export type HostedBoard = {width:number;height:number;items:HostedCard[]};
 export type HostedWorkspace = {workspaceId:string;revision:number;boards:Record<HostedBoardKey,HostedBoard>};
 export type HostedApproval = {board:HostedBoardKey;id:string;version:string};
 export type HostedEditorState = {workspace:HostedWorkspace; readKey?:string; pending?:HostedApproval[]; board?:HostedBoardKey;};
+export type HostedCatalogWorkspace = Workspace & {revision:number; shareActive?:boolean;shareExpiresAt?:number|null};
+export type HostedCatalog = Omit<ProjectCatalog,'workspaces'> & {workspaces:HostedCatalogWorkspace[]};
+export type HostedCatalogReply = {catalog:HostedCatalog;anchorId:string;workspaceId?:string;};
+export type HostedOwnerState = HostedCatalogReply & {initial:HostedEditorState};
+export type HostedCatalogAction =
+  | {kind:'new-project';name:string}
+  | {kind:'new-workspace';name:string;projectId:string|null}
+  | {kind:'rename-project'|'rename-workspace'|'delete-workspace';id:string;name:string;revision?:number}
+  | {kind:'move-workspace';id:string;projectId:string|null}
+  | {kind:'pin-project'|'pin-workspace'|'remove-project'|'archive-project-workspaces'|'archive-workspace'|'restore-workspace';id:string};
+
 export type WorkspaceStorage = Pick<Storage,'getItem'|'setItem'|'removeItem'>;
 export const HOSTED_BOARDS:HostedBoardKey[]=['moodboard','styleboard'];
 const API='/.netlify/functions/hosted-workspace';
@@ -16,8 +28,10 @@ export class HostedRequestError extends Error {
   readonly code:string; readonly status:number;
   constructor(code:string,status:number) { super(code); this.code=code;this.status=status; }
 }
-export async function hostedRequest<T=unknown>(action:string,payload?:unknown,readKey?:string):Promise<T> {
-  const response=await fetch(API+'?op='+encodeURIComponent(action),{
+export async function hostedRequest<T=unknown>(action:string,payload?:unknown,readKey?:string,workspaceId?:string):Promise<T> {
+  const scoped=workspaceId!==undefined?encodeURIComponent(workspaceId):'';
+  if(workspaceId!==undefined&&!ownerID.test(workspaceId))throw new HostedRequestError('invalid_scope',400);
+  const response=await fetch(API+'?op='+encodeURIComponent(action)+(scoped?'&workspace='+scoped:''),{
     method:payload===undefined?'GET':'POST',credentials:'same-origin',cache:'no-store',redirect:'error',referrerPolicy:'no-referrer',
     ...(payload===undefined?{}:{body:JSON.stringify(payload)}),
     headers:{...(payload===undefined?{}:{'Content-Type':'application/json'}),...(readKey?{Authorization:'Bearer '+readKey}:{})},
@@ -27,6 +41,24 @@ export async function hostedRequest<T=unknown>(action:string,payload?:unknown,re
   const result=type.includes('application/json')?await response.json():null;
   if(!response.ok||!result || typeof result!=='object')throw new HostedRequestError(result?.code||'unavailable',response.status);
   return result as T;
+}
+export function authorizedHostedSelection(state:HostedCatalogReply,requested?:string|null) {
+  if(!state?.catalog||!Array.isArray(state.catalog.workspaces)||!Array.isArray(state.catalog.projects)||!ownerID.test(state.anchorId||''))
+    return null;
+  const usable=state.catalog.workspaces.filter(item=>item&&!item.archived&&ownerID.test(item.id||''));
+  return usable.find(item=>item.id===requested)?.id ?? usable.find(item=>item.id===state.anchorId)?.id ?? usable[0]?.id ?? null;
+}
+export function hostedWorkspaceFor(state:HostedCatalogReply,id:string) {
+  return state.catalog.workspaces.find(w=>w.id===id)??null;
+}
+export async function loadHostedOwnerEntry(requested?:string|null,alreadyOpened?:HostedWorkspace):Promise<HostedOwnerState>{
+  const reply=await hostedRequest<HostedCatalogReply>('owner-catalog');
+  const target=authorizedHostedSelection(reply,requested);
+  if(!target)throw new HostedRequestError('workspace_unavailable',503);
+  const workspace=alreadyOpened?.workspaceId===target?alreadyOpened:
+    (await hostedRequest<{workspace:HostedWorkspace}>('workspace',undefined,undefined,target)).workspace;
+  if(!checkHostedWorkspace(workspace)||workspace.workspaceId!==target)throw new HostedRequestError('workspace_unavailable',503);
+  return {...reply,catalog:{...reply.catalog,active:workspace.workspaceId},initial:{workspace}};
 }
 export function localAuthoringHost(hostname:string) {
   return ['localhost','127.0.0.1','[::1]'].includes(hostname);
@@ -54,6 +86,18 @@ export function scopedStorage(raw:WorkspaceStorage,scope:string):WorkspaceStorag
   if(!/^(?:demo|editor:[a-zA-Z0-9_-]{1,96}|review-editor:[a-zA-Z0-9_-]{1,96})$/.test(scope))throw new HostedRequestError('invalid_scope',400);
   const prefix='sb:hosted-v1:'+scope+':';
   return {getItem:key=>raw.getItem(prefix+key),setItem:(key,val)=>raw.setItem(prefix+key,val),removeItem:key=>raw.removeItem(prefix+key)};
+}
+export function hostedBackupReferences<T extends HostedCard>(items:T[],origin:string,workspaceId:string):T[] {
+  if(!ownerID.test(workspaceId))return items;
+  return items.map(item=>{
+    // An owner-only preview can be a portable reference, but never embed
+    // a presigned capability or fetch an asset while preparing the manifest.
+    if(!item.mediaKey||!item.url.startsWith(API+'?'))return item;
+    const parsed=new URL(item.url,origin);
+    if(parsed.origin!==origin||parsed.pathname!==API||parsed.searchParams.get('op')!=='media'||
+       parsed.searchParams.get('workspace')!==workspaceId||parsed.searchParams.get('id')!==item.id)return item;
+    return {...item,url:parsed.href};
+  });
 }
 export function checkHostedWorkspace(value:unknown):value is HostedWorkspace {
   const x=value as HostedWorkspace;
@@ -150,8 +194,8 @@ export async function buildHostedSave(boards:Record<HostedBoardKey,HostedBoard>,
   return output;
 }
 export async function hostedUpload(workspace:HostedEditorState,blob:Blob) {
-  const {mediaKey,uploadUrl}=await hostedRequest<{mediaKey:string;uploadUrl:string}>(workspace.readKey?'review-upload':'upload',
-    {type:blob.type,bytes:blob.size},workspace.readKey);
+  const {mediaKey,uploadUrl}=await hostedRequest<{mediaKey:string;uploadUrl:string}>('upload',
+    {type:blob.type,bytes:blob.size},undefined,workspace.workspace.workspaceId);
   const url=new URL(uploadUrl);
   if(url.protocol!=='https:'||!/^[a-f0-9]{32}\.r2\.cloudflarestorage\.com$/i.test(url.hostname)||url.username||url.password||
     !mediaKey?.startsWith('hosted/'+workspace.workspace.workspaceId+'/'))throw new HostedRequestError('unavailable',503);

@@ -82,9 +82,10 @@ test('review link gate, distinct auth and monotonic safe merge via the real API'
   assert.equal((await s.ask('workspace',{key:readKey})).status,401);
   const linked=await s.ask('review-unlock',{key:readKey,payload:{password}});
   assert.equal(linked.status,200);
-  assert.match(cookie(linked),/__Host-sb-hosted-review=/);
+  assert.match(cookie(linked),/__Host-sb-hosted-editor=/);
+  assert.deepEqual(await linked.json(),{scope:'editor',workspaceId:'expected'});
   assert.equal((await s.ask('review-workspace',{cookie:cookie(linked),key:readKey})).status,200);
-  assert.equal((await s.ask('workspace',{cookie:cookie(linked)})).status,401);
+  assert.equal((await s.ask('workspace',{cookie:cookie(linked)})).status,200);
   assert.equal((await s.ask('revoke-review',{key:revokeKey,payload:{}})).status,204);
   assert.equal((await s.ask('review-save',{key:readKey,payload:approving})).status,404);
   assert.equal((await s.ask('review-edit-save',{cookie:cookie(linked),key:readKey,payload:{baseRevision:1,boards:workspace()}})).status,404);
@@ -111,4 +112,189 @@ test('private R2 previews only through owner auth or review opt-in, reviewed sco
   assert.match(shown.boards.moodboard.items[0].url,/\.r2\.cloudflarestorage\.com/);
   assert.equal(JSON.stringify(shown).includes(mediaKey),false);
   assert.deepEqual(reads,[[mediaKey,120]]);
+});
+
+const catalog = async (s,owner) => {
+  const response=await s.ask('owner-catalog',{cookie:owner});
+  assert.equal(response.status,200);
+  return response.json();
+};
+const command = async (s,owner,payload) => {
+  const result=await s.ask('project-action',{cookie:owner,payload});
+  assert.equal(result.status,200,JSON.stringify(payload));
+  return result.json();
+};
+const child = async (s,owner,projectId=null,name='Design') =>
+  (await command(s,owner,{kind:'new-workspace',name,projectId})).workspaceId;
+const project = async (s,owner) =>
+  (await command(s,owner,{kind:'new-project',name:'Folder'})).catalog.projects.at(-1).id;
+const query = id => '&workspace='+encodeURIComponent(id);
+const issue = async (s,owner,id,revision=0,includePrivateMedia=false) => {
+  const response=await s.ask('publish-review',{cookie:owner,more:query(id),payload:{revision,includePrivateMedia}});
+  assert.equal(response.status,201);
+  return response.json();
+};
+const get = async (s,owner,id) => {
+  const response=await s.ask('workspace',{cookie:owner,more:query(id)});
+  assert.equal(response.status,200);
+  return (await response.json()).workspace;
+};
+
+test('catalog migration is additive and idempotent for preexisting D1 rows, including a non-default anchor id',async t=>{
+  const sql=new DatabaseSync(':memory:');t.after(()=>sql.close());
+  const migration=readFileSync(new URL('../docs/sql/hosted-catalog.sql',import.meta.url),'utf8');
+  assert.ok(schema.endsWith(migration));
+  sql.exec(schema.slice(0,-migration.length));
+  for (const id of ['expected','elsewhere']) sql.prepare('INSERT INTO sb_hosted_workspaces_v1 VALUES (?,3,?,?)')
+    .run(id,JSON.stringify(workspace([card(id)])),1700000000);
+  const old=sql.prepare('SELECT * FROM sb_hosted_workspaces_v1 ORDER BY id').all();
+  sql.exec(migration);sql.exec(migration);
+  assert.deepEqual(sql.prepare('SELECT * FROM sb_hosted_workspaces_v1 ORDER BY id').all(),old);
+  const handler=createHostedWorkspace({env,db:{query:async (q,p)=>sql.prepare(q).all(...p)}});
+  const auth=await handler(new Request(origin+path+'?op=unlock',{method:'POST',headers:{origin,'content-type':'application/json'},
+    body:JSON.stringify({password})}),{ip:'198.51.100.22'});
+  const data=await (await handler(new Request(origin+path+'?op=owner-catalog',{headers:{cookie:cookie(auth)}}))).json();
+  assert.equal(data.anchorId,'expected');
+  assert.deepEqual(data.catalog.workspaces.map(x=>[x.id,x.editedAt]),[['expected',1700000000000]]);
+  assert.equal(data.catalog.projects.length,1);
+});
+
+test('owner project actions persist and remain instance-bound; removing a folder never deletes its workspaces',async t=>{
+  const s=synthetic();t.after(()=>s.sql.close());
+  assert.equal((await s.ask('owner-catalog')).status,401);
+  assert.equal((await s.ask('project-action',{payload:{kind:'new-project',name:'Demo'}})).status,401);
+  assert.equal(s.all.length,0);
+  const owner=await login(s);
+  const root=await catalog(s,owner);
+  assert.deepEqual(root.catalog.workspaces.map(w=>w.id),['expected']);
+  assert.equal(root.catalog.workspaces[0].editedAt,null);
+  const folder=await project(s,owner);
+  assert.match(folder,/^f-[a-f0-9]{24}$/);
+  const id=await child(s,owner,folder);
+  assert.match(id,/^p-[a-f0-9]{24}$/);
+  assert.deepEqual((await get(s,owner,id)).boards,workspace());
+  await command(s,owner,{kind:'rename-project',name:'New name',id:folder});
+  await command(s,owner,{kind:'pin-project',id:folder});
+  await command(s,owner,{kind:'rename-workspace',name:'New workspace name',id});
+  await command(s,owner,{kind:'pin-workspace',id});
+  const current=(await catalog(s,owner)).catalog;
+  assert.deepEqual(current.projects.at(-1),{id:folder,pinned:true,name:'New name'});
+  const record=current.workspaces.find(w=>w.id===id);
+  assert.equal(record.pinned,true);assert.equal(record.name,'New workspace name');
+  assert.equal(record.editedAt,null);assert.equal(record.projectId,folder);
+  await command(s,owner,{kind:'move-workspace',id,projectId:null});
+  await command(s,owner,{kind:'move-workspace',id,projectId:folder});
+  await command(s,owner,{kind:'archive-project-workspaces',id:folder});
+  assert.equal((await s.ask('workspace',{cookie:owner,more:query(id)})).status,404);
+  await command(s,owner,{kind:'restore-workspace',id});
+  await command(s,owner,{kind:'remove-project',id:folder});
+  await command(s,owner,{kind:'remove-project',id:'f-shared'});
+  s.sql.exec(schema);
+  const after=(await catalog(s,owner)).catalog;
+  assert.equal(after.projects.length,0);
+  assert.equal(after.workspaces.length,2);
+  assert.ok(after.workspaces.every(w=>w.projectId===null));
+  for(const payload of [{kind:'archive-workspace',id:'expected'},{kind:'delete-workspace',id:'expected'},
+    {kind:'rename-workspace',id:'elsewhere',name:'unavailable'},{kind:'new-workspace',projectId:folder,name:'unavailable'}])
+    assert.equal((await s.ask('project-action',{cookie:owner,payload})).status,409);
+  for (const payload of [{kind:'new-workspace',id:'elsewhere',name:'x'},{kind:'new-project',name:' '},{kind:'edit',id}])
+    assert.equal((await s.ask('project-action',{cookie:owner,payload})).status,400);
+  assert.equal((await s.ask('workspace',{cookie:owner,more:query('elsewhere')})).status,404);
+  assert.equal((await s.ask('save',{cookie:owner,more:query('elsewhere'),payload:{baseRevision:0,boards:workspace()}})).status,404);
+  assert.equal((await s.ask('publish-review',{cookie:owner,more:query('elsewhere'),payload:{revision:0,includePrivateMedia:false}})).status,404);
+  assert.equal((await s.ask('project-action',{cookie:owner,payload:{kind:'delete-workspace',id,revision:99}})).status,409);
+  await command(s,owner,{kind:'delete-workspace',id,revision:0});
+  assert.equal(s.sql.prepare('SELECT 1 FROM sb_hosted_workspaces_v1 WHERE id=?').get(id),undefined);
+  assert.equal((await catalog(s,owner)).catalog.workspaces.length,1);
+});
+
+test('workspace review omits siblings, upgrade authenticates the instance, owner Stop share revokes only the target',async t=>{
+  const s=synthetic();t.after(()=>s.sql.close());
+  const owner=await login(s), id=await child(s,owner), other=await child(s,owner);
+  const saved=await s.ask('save',{cookie:owner,more:query(id),payload:{baseRevision:0,boards:workspace([card('shared-card')])}});
+  assert.equal(saved.status,200);
+  const before=(await catalog(s,owner)).catalog.workspaces.find(w=>w.id===id).editedAt;
+  assert.ok(before>1_600_000_000_000);
+  const link=await issue(s,owner,id,1), sibling=await issue(s,owner,other);
+  const list=await catalog(s,owner);
+  const shown=list.catalog.workspaces.find(w=>w.id===id);
+  assert.equal(shown.shareActive,true);assert.equal(shown.shareExpiresAt,Date.parse(link.expiresAt));
+  assert.equal(list.catalog.workspaces.find(w=>w.id==='expected').shareActive,false);
+  assert.ok(!JSON.stringify(list).includes(link.readKey));
+  assert.ok(!JSON.stringify(list).includes(link.revokeKey));
+  const key=link.readKey;
+  const no=await s.ask('review-unlock',{key,payload:{password:'wrong'}});
+  assert.equal(no.status,401);assert.equal(cookie(no),undefined);
+  assert.equal((await s.ask('owner-catalog',{key})).status,401);
+  const view=await (await s.ask('review-read',{key,more:query(other)})).json();
+  assert.equal(view.workspaceId,id);
+  assert.ok(!JSON.stringify(view).includes(other));
+  assert.deepEqual(view.boards.moodboard.items.map(x=>x.id),['shared-card']);
+  const c=view.boards.moodboard.items[0];
+  const payload={approvals:[{board:'moodboard',id:c.id,version:c.version}]};
+  const approve=await s.ask('review-save',{key,payload,more:query(other)});
+  assert.equal((await approve.json()).applied,1);
+  assert.equal((await get(s,owner,id)).revision,2);
+  assert.equal((await get(s,owner,other)).revision,0);
+  assert.equal((await catalog(s,owner)).catalog.workspaces.find(w=>w.id===id).editedAt,before);
+  const grant=await s.ask('review-unlock',{key,payload:{password}});
+  assert.equal(grant.status,200);assert.deepEqual(await grant.json(),{scope:'editor',workspaceId:id});
+  const global=cookie(grant);
+  assert.deepEqual((await catalog(s,global)).catalog.workspaces.map(w=>w.id),['expected',id,other]);
+  assert.equal((await get(s,global,other)).workspaceId,other);
+  assert.equal((await (await s.ask('review-status',{key,cookie:global})).json()).workspaceId,id);
+  const mismatched=await s.ask('owner-revoke-review',{cookie:global,more:query(id),payload:{shareExpiresAt:123}});
+  assert.equal(mismatched.status,409);
+  assert.equal((await s.ask('owner-revoke-review',{key,more:query(id),payload:{}})).status,401);
+  const stopped=await s.ask('owner-revoke-review',{cookie:global,more:query(id),payload:{shareExpiresAt:shown.shareExpiresAt}});
+  assert.equal(stopped.status,204);
+  assert.equal((await s.ask('review-read',{key})).status,404);
+  assert.equal((await s.ask('review-save',{key,payload})).status,404);
+  const retry=await s.ask('review-unlock',{key,payload:{password}});
+  assert.equal(retry.status,404);assert.equal(cookie(retry),undefined);
+  assert.equal((await s.ask('review-read',{key:sibling.readKey})).status,200);
+  assert.equal((await catalog(s,global)).catalog.workspaces.find(w=>w.id===id).shareActive,false);
+  await command(s,owner,{kind:'archive-workspace',id:other});
+  await command(s,owner,{kind:'restore-workspace',id:other});
+  assert.equal((await s.ask('review-read',{key:sibling.readKey})).status,404);
+});
+
+test('one D1 database may contain distinct instance anchors; correct credentials and links cannot cross them',async t=>{
+  const s=synthetic();t.after(()=>s.sql.close());
+  const owner=await login(s), id=await child(s,owner);
+  const link=await issue(s,owner,id);
+  const otherEnv={...env,STYLEBOARD_HOSTED_WORKSPACE_ID:'elsewhere',STYLEBOARD_HOSTED_ORIGIN:'https://other.example'};
+  const handle=createHostedWorkspace({env:otherEnv,db:{query:async(q,p)=>s.sql.prepare(q).all(...p)}});
+  const request=(op,headers={},data)=>handle(new Request(otherEnv.STYLEBOARD_HOSTED_ORIGIN+path+'?op='+op,{
+    method:data?'POST':'GET',headers:{origin:otherEnv.STYLEBOARD_HOSTED_ORIGIN,'content-type':'application/json',...headers},
+    ...(data?{body:JSON.stringify(data)}:{})}),{ip:'198.51.100.31'});
+  assert.equal((await request('owner-catalog',{cookie:owner})).status,401);
+  const bearer={authorization:'Bearer '+link.readKey};
+  for(const op of ['review-status','review-read'])assert.equal((await request(op,bearer)).status,404);
+  const cross=await request('review-unlock',bearer,{password});
+  assert.equal(cross.status,404);assert.equal(cookie(cross),undefined);
+  assert.equal((await request('revoke-review',{authorization:'Bearer '+link.revokeKey},{})).status,404);
+  assert.equal((await s.ask('review-read',{key:link.readKey})).status,200);
+});
+
+test('hosted media uses targeted owner workspace and cannot carry a different workspace key into a save',async t=>{
+  const calls=[];
+  const media={
+    write:async key=>{calls.push(['write',key]);return 'https://storage.example/upload';},
+    head:async key=>{calls.push(['head',key]);return {bytes:10,type:'image/png'};},
+    read:async key=>{calls.push(['read',key]);return 'https://storage.example/media';},
+  };
+  const s=synthetic({r2:media});t.after(()=>s.sql.close());
+  const owner=await login(s),id=await child(s,owner),other=await child(s,owner);
+  const upload=await s.ask('upload',{cookie:owner,more:query(id),payload:{bytes:10,type:'image/png'}});
+  const {mediaKey}=await upload.json();
+  assert.ok(mediaKey.startsWith('hosted/'+id+'/'));
+  const payload={baseRevision:0,boards:workspace([card('photo','',{mediaKey})])};
+  assert.equal((await s.ask('save',{cookie:owner,more:query(other),payload})).status,400);
+  assert.equal((await s.ask('save',{cookie:owner,more:query(id),payload})).status,200);
+  const current=await get(s,owner,id);
+  assert.equal(new URL(current.boards.moodboard.items[0].url,origin).searchParams.get('workspace'),id);
+  assert.equal((await s.ask('media',{cookie:owner,more:query(id)+'&board=moodboard&id=photo'})).status,302);
+  assert.deepEqual(calls.map(x=>x[0]),['write','head','read']);
+  assert.ok(calls.every(x=>x[1]===mediaKey));
 });
