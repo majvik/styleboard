@@ -1359,7 +1359,7 @@ function AppInner() {
     ? { gridWidth: W, gridHeight: H, pixelWidth: canvasW, pixelHeight: canvasH } : undefined,
     [board, W, H, canvasW, canvasH]);
   const { visibleTiles, viewport, mediaTileIds, overviewRects, pickTileAt, getTileDisplayExtent } =
-    useVisibleTiles(displayItems, cam, GRID, containerRef, selectedId, effectiveMediaKind, activeMediaId, contentBounds, board, displayEdge, board === "moodboard");
+    useVisibleTiles(displayItems, cam, GRID, containerRef, selectedId, effectiveMediaKind, activeMediaId, contentBounds, board, displayEdge, true);
   const touchPointersRef = useRef(new Map<number, StagePoint>());
   const touchGestureRef = useRef<StageTouch | null>(null);
   const touchMovedRef = useRef(false);
@@ -2774,7 +2774,7 @@ const Tile = React.memo(function Tile({
       onPointerLeave={() => setHovered(false)}
       data-selected={selected}
       data-tile-id={item.id}
-      data-approved={isMoodboard && item.approved ? "true" : undefined}
+      data-approved={item.approved ? "true" : undefined}
       data-swap-target={swapTarget ? '' : undefined}
       data-compact-hud={compactHud ? 'true' : undefined}
       tabIndex={0}
@@ -2797,8 +2797,7 @@ const Tile = React.memo(function Tile({
         "group absolute overflow-hidden " +
         (isMoodboard
           ? "sb-tile sb-tile-moodboard bg-black"
-          : "sb-tile rounded-xl border border-neutral-800 bg-neutral-900 shadow-lg " +
-            (item.approved ? "ring-4 ring-emerald-500" : ""))
+          : "sb-tile rounded-xl border border-neutral-800 bg-neutral-900 shadow-lg")
       }
     >
       {compactHud
@@ -2824,10 +2823,6 @@ const Tile = React.memo(function Tile({
             {hudControls}
           </div>, compactHudHostRef.current, item.id)
         : (selected || hovered) && hudControls }
-
-      {!isMoodboard && item.approved && (
-        <div className="pointer-events-none absolute -right-8 top-4 rotate-45 bg-emerald-500 text-emerald-950 text-[10px] font-bold px-8 py-1 shadow z-20">APPROVED</div>
-      )}
 
       <div className="w-full h-full relative">
         {!mediaAllowed ? (

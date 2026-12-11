@@ -40,3 +40,12 @@ test('the green perimeter is distinct from selection and swap feedback, and is n
   assert.match(app, /data-approved=\{(?:isMoodboard && )?item\.approved \? "true" : undefined\}/);
   assert.match(app, /aria-pressed=\{item\.approved\}[^\n]*onClick=\{\(\) => onApprove\(item\.id\)\}/);
 });
+
+test('Styleboard and Moodboard use the same approval styling, not an extra outline or a corner badge', () => {
+  const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
+  assert.match(app, /data-approved=\{item\.approved \? "true" : undefined\}/);
+  assert.match(app, /useVisibleTiles\(displayItems,[^)]*displayEdge, true\)/);
+  assert.doesNotMatch(app, /ring-emerald-500|>APPROVED</);
+  assert.match(app, /disabled=\{item\.approved\} aria-label="Delete item"/);
+  assert.match(app, /label: 'Export approved Styleboard references'/);
+});
