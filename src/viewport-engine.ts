@@ -5,6 +5,53 @@ export type Point = { x: number; y: number };
 export type WorldRect = Point & { width: number; height: number };
 export type Camera = { scale: number; tx: number; ty: number };
 export type ViewportSize = { width: number; height: number };
+export type ArtboardEdgeProjection = {
+  gridWidth: number; gridHeight: number;
+  pixelWidth: number; pixelHeight: number;
+};
+
+/** The fractional fringe belongs to display only; never extend a legacy scene. */
+export function resolveArtboardDisplayEdge(
+  items: readonly TileMediaBounds[], cell: number, edge?: ArtboardEdgeProjection,
+): ArtboardEdgeProjection | undefined {
+  if (!edge || !Number.isSafeInteger(cell) || cell < 1) return;
+  const { gridWidth, gridHeight, pixelWidth, pixelHeight } = edge;
+  if (![gridWidth, gridHeight, pixelWidth, pixelHeight].every(Number.isSafeInteger)
+    || gridWidth < 1 || gridHeight < 1
+    || Math.floor(pixelWidth / cell) !== gridWidth || Math.floor(pixelHeight / cell) !== gridHeight
+    || (pixelWidth === gridWidth * cell && pixelHeight === gridHeight * cell)) return;
+  if (items.some(({ gx, gy, gw, gh }) => ![gx, gy, gw, gh].every(Number.isSafeInteger)
+    || gx < 0 || gy < 0 || gw < 1 || gh < 1 || gx > gridWidth - gw || gy > gridHeight - gh)) return;
+  return edge;
+}
+
+function displayEnd(end: number, gridEnd: number, pixelEnd: number, cell: number) {
+  return end === gridEnd && cell > 0 && Math.floor(pixelEnd / cell) === gridEnd ? pixelEnd / cell : end;
+}
+
+/** Pass a resolved edge from resolveArtboardDisplayEdge. The original tile never changes. */
+export function extendedTileWorldRect(
+  item: TileMediaBounds, cell: number, edge?: ArtboardEdgeProjection,
+): WorldRect {
+  const x = item.gx * cell, y = item.gy * cell;
+  const right = item.gx + item.gw, bottom = item.gy + item.gh;
+  return {
+    x, y,
+    width: (edge ? displayEnd(right, edge.gridWidth, edge.pixelWidth, cell) * cell - x : item.gw * cell),
+    height: (edge ? displayEnd(bottom, edge.gridHeight, edge.pixelHeight, cell) * cell - y : item.gh * cell),
+  };
+}
+
+/** A temporary projection for the preview budget only, not for layout, hits, or save. */
+export function tileForDisplayMedia<T extends TileMediaBounds>(
+  item: T, cell: number, edge?: ArtboardEdgeProjection,
+): T {
+  if (!edge) return item;
+  const right = item.gx + item.gw, bottom = item.gy + item.gh;
+  const maxX = displayEnd(right, edge.gridWidth, edge.pixelWidth, cell);
+  const maxY = displayEnd(bottom, edge.gridHeight, edge.pixelHeight, cell);
+  return maxX === right && maxY === bottom ? item : { ...item, gw: maxX - item.gx, gh: maxY - item.gy };
+}
 
 export const DETAIL_TILE_LIMIT = 128;
 export const OVERVIEW_RECT_LIMIT = 2048;
@@ -79,6 +126,7 @@ type ViewportSnapshotKey = {
   cell: number;
   contentBounds?: WorldRect;
   sceneKey?: string;
+  displayEdgeKey?: string;
 };
 
 /** A transitional frame may reuse its render plan and media eligibility only as one snapshot. */
@@ -86,6 +134,7 @@ export function mayReuseViewportSnapshot(previous: ViewportSnapshotKey, next: Vi
   const a = previous.contentBounds;
   const b = next.contentBounds;
   return previous.sceneKey === next.sceneKey && previous.cell === next.cell
+    && previous.displayEdgeKey === next.displayEdgeKey
     && previous.camera.scale === next.camera.scale && previous.camera.tx === next.camera.tx
     && previous.camera.ty === next.camera.ty && previous.viewport.width === next.viewport.width
     && previous.viewport.height === next.viewport.height
@@ -140,7 +189,7 @@ export class ViewportTileIndex<T extends TileMediaBounds> {
   private readonly tree = new RBush<Entry<T>>();
   private entries = new Map<string, Entry<T>>();
 
-  sync(items: readonly T[]): number {
+  sync(items: readonly T[], cell = 1, edge?: ArtboardEdgeProjection): number {
     const previous = this.entries;
     const next = new Map<string, Entry<T>>();
     const removals: Entry<T>[] = [];
@@ -149,8 +198,9 @@ export class ViewportTileIndex<T extends TileMediaBounds> {
       const item = items[order];
       const minX = item.gx;
       const minY = item.gy;
-      const maxX = minX + item.gw;
-      const maxY = minY + item.gh;
+      const right = minX + item.gw, bottom = minY + item.gh;
+      const maxX = edge ? displayEnd(right, edge.gridWidth, edge.pixelWidth, cell) : right;
+      const maxY = edge ? displayEnd(bottom, edge.gridHeight, edge.pixelHeight, cell) : bottom;
       if (!(maxX > minX && maxY > minY) || !Number.isFinite(minX) || !Number.isFinite(minY)
         || !Number.isFinite(maxX) || !Number.isFinite(maxY) || next.has(item.id)) continue;
       const old = previous.get(item.id);

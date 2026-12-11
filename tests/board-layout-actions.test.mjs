@@ -4,9 +4,9 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { createSourceFile, forEachChild, isFunctionDeclaration, ScriptTarget, transpileModule } from 'typescript';
 import { CANVAS_RATIO, MAX_ARTBOARD_SIDE, containingCanvas, proportionalSize, validCanvasSize } from '../src/editor-artboard.ts';
-import { layoutLargeMoodboard, reseedDenseMoodboard } from '../src/mood-layout.ts';
+import { partitionMoodboardShuffleSlots } from '../src/mood-layout.ts';
 import { placeTile } from '../src/placement.ts';
-import { hasTileGaps, sameTileGeometry, shuffleTilesByStrength } from '../src/shuffle.ts';
+import { shuffleMoodboardToFill } from '../src/shuffle.ts';
 
 const source = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
 const parsed = createSourceFile('App.tsx', source, ScriptTarget.Latest, true);
@@ -29,7 +29,7 @@ const js = transpileModule(definitions.join('\n') + '\n({' + exported + '});', {
 function load(state = {}) {
   return runInNewContext(js, {
     GRID: 16, GUTTER: 1, CANVAS_RATIO, MAX_ARTBOARD_SIDE, containingCanvas, proportionalSize,
-    validCanvasSize, layoutLargeMoodboard, reseedDenseMoodboard, placeTile, hasTileGaps, sameTileGeometry, shuffleTilesByStrength, getAspect: tile => tile.natR ?? 4 / 3,
+    validCanvasSize, partitionMoodboardShuffleSlots, placeTile, shuffleMoodboardToFill,
     ...state,
   });
 }
@@ -70,8 +70,7 @@ test('actual Shuffle action uses default 40 and a typed zero is a true no-op', (
   const call = (action, state) => {
     const src = js.replace('async function runHeavy(', 'async function sharedRunHeavy(');
     return runInNewContext(src, {
-      GRID: 16, CANVAS_RATIO, MAX_ARTBOARD_SIDE, proportionalSize, validCanvasSize, shuffleTilesByStrength,
-      layoutLargeMoodboard, reseedDenseMoodboard, hasTileGaps, sameTileGeometry, getAspect: tile => tile.natR, ...state,
+      GRID: 16, validCanvasSize, shuffleMoodboardToFill, partitionMoodboardShuffleSlots, ...state,
     })[action]();
   };
   call('shuffleFill', state);
@@ -84,152 +83,104 @@ test('actual Shuffle action uses default 40 and a typed zero is a true no-op', (
   assert.match(source, /disabled: heavyBusy \|\| heavyCooldown, onSelect: shuffleFill/);
 });
 
-test('Shuffle reshapes legacy nonoverlapping slots near their positions outside the local preference', () => {
-  const before = [tile('a', 210, 0), tile('b', 229, 0), tile('legacy', 249, 0)];
-  assert.equal(shuffleTilesByStrength(before, 240, 135, 40), null);
-  const { shuffleMoodboard } = load();
-  const after = shuffleMoodboard(before, mood, 40);
-  assertSafe(before, after, 261, 135);
-  assert.notDeepEqual(slots(after), slots(before));
-  assert.ok(after.every(item => item.gx >= 208 && item.gy >= 0 && item.gy + item.gh <= 14));
-  assert.ok(after.some(item => item.gx + item.gw > 240));
-  assert.equal(mood.w, 3840);
-});
+function assertFilled(before, after, canvas) {
+  const cols = Math.floor(canvas.w / 16), rows = Math.floor(canvas.h / 16);
+  assertSafe(before, after, cols, rows);
+  assert.equal(after.reduce((sum, item) => sum + item.gw * item.gh, 0), cols * rows);
+}
 
-test('explicit positive Shuffle safely repairs overlap, negative or fractional legacy geometry', () => {
-  const before = [
-    tile('a', -2, 0), tile('b', 2, 1), tile('c', 34.5, 0),
-    tile('d', 43, 40), tile('e', 60, 55), tile('f', 65, 75),
-  ];
-  const { shuffleMoodboard } = load();
-  assert.equal(shuffleMoodboard(before, mood, 0), before);
-  const low = shuffleMoodboard(before, mood, 20), high = shuffleMoodboard(before, mood, 100);
-  assertSafe(before, low, 240, 135);
-  assertSafe(before, high, 240, 135);
-  assert.notDeepEqual(slots(low), slots(high));
-  assert.notDeepEqual(Array.from(low, item => item.gx + ',' + item.gy), Array.from(high, item => item.gx + ',' + item.gy));
-  assert.deepEqual(Array.from(low), Array.from(shuffleMoodboard(before, mood, 20)));
-  assert.equal(shuffleMoodboard([before[0], tile('far', 4096, 0)], mood, 40), null);
-  assert.equal(shuffleMoodboard([before[0], before[0]], mood, 40), null);
-});
+function fixture(cols, rows) {
+  return Array.from({ length: cols * rows }, (_, i) => {
+    const col = i % cols, row = Math.floor(i / cols);
+    const left = Math.floor(col * 240 / cols), top = Math.floor(row * 135 / rows);
+    return tile('m' + i, left, top, Math.floor((col + 1) * 240 / cols) - left, Math.floor((row + 1) * 135 / rows) - top);
+  });
+}
 
+function meanTravel(before, after, canvas) {
+  return after.reduce((sum, next, i) => {
+    const old = before[i];
+    return sum + Math.hypot(next.gx + next.gw / 2 - old.gx - old.gw / 2, next.gy + next.gh / 2 - old.gy - old.gh / 2);
+  }, 0) / (before.length * Math.hypot(Math.floor(canvas.w / 16), Math.floor(canvas.h / 16)));
+}
 
-test('65k Moodboard reshapes a sparse near-origin pinwheel without moving its cluster', () => {
-  const size = Object.freeze({ w: 65536, h: 36864 });
-  const a = 100, b = 105, unit = 8;
-  const from = [
-    [0, 0, 2, 1], [2, 0, 1, 2], [1, 2, 2, 1], [0, 1, 1, 2], [1, 1, 1, 1],
-  ].map(([x, y, w, h], i) => tile(String(i), a + x * unit, b + y * unit, w * unit, h * unit));
-  assert.equal(shuffleTilesByStrength(from, 4096, 2304, 40), from);
+test('actual Moodboard Shuffle fills the board and grades measured center travel from the same input', () => {
   const { shuffleMoodboard } = load();
-  const first = shuffleMoodboard(from, size, 40);
-  assertSafe(from, first, a + 3 * unit, b + 3 * unit);
-  assert.ok(first.every(item => item.gx >= a && item.gy >= b));
-  assert.equal(first.reduce((sum, item) => sum + item.gw * item.gh, 0), 9 * unit * unit);
-  assert.notDeepEqual(slots(first), slots(from));
-  assert.ok(first.some((item, index) => item.gw !== from[index].gw || item.gh !== from[index].gh));
-  const second = shuffleMoodboard(first, size, 40);
-  assert.notDeepEqual(slots(second), slots(first));
-  assert.equal(size.w, 65536);
-});
-
-test('the actual Moodboard action scales geometry strength above the 128-card threshold', () => {
-  const before = Array.from({ length: 17 * 9 }, (_, i) =>
-    tile(String(i), 80 + (i % 17) * 8, 70 + Math.floor(i / 17) * 6, 8, 6));
-  const { shuffleMoodboard } = load();
-  const low = shuffleMoodboard(before, mood, 10), high = shuffleMoodboard(before, mood, 100);
-  const delta = after => after.reduce((sum, item, i) => sum + Math.abs(item.gw - before[i].gw)
-    + Math.abs(item.gh - before[i].gh), 0);
-  assertSafe(before, high, 216, 124);
-  assert.ok(high.every(item => item.gx >= 80 && item.gy >= 70));
-  assert.notDeepEqual(slots(low), slots(before));
-  assert.notDeepEqual(slots(high), slots(low));
-  assert.ok(delta(high) > delta(low) && delta(low) > 0);
-});
-
-test('only a packed board with no neighboring room is a saturated no-op', () => {
-  const small = { w: 1792, h: 1008 };
-  const make = (width, height) => Array.from({ length: width * height }, (_, i) =>
-    tile(String(i), i % width, Math.floor(i / width), 1, 1));
-  const { shuffleMoodboard } = load();
-  const full = make(112, 63);
-  assert.equal(shuffleMoodboard(full, small, 100), full);
-  const compact = make(3, 2);
-  const moved = shuffleMoodboard(compact, small, 100);
-  assertSafe(compact, moved, 4, 3);
-  assert.notDeepEqual(slots(moved), slots(compact));
-  assert.ok(moved.some(item => item.gw > 1 || item.gh > 1));
-});
-
-test('dense Shuffle progresses toward historical broad movement without distorting large cards', () => {
-  // Seeded local measurements of main@66a10deb at strength 100:
-  // 8 cards: median travel 0.305 (0.207–0.439), 24: 0.349 (0.292–0.390),
-  // 128: 0.361 (0.348–0.362), with a much more even large-board area fallback.
-  const { shuffleMoodboard } = load();
-  const diag = Math.hypot(240, 135);
+  const levels = [[10, 0.0725], [25, 0.18125], [40, 0.29], [50, 0.31333], [70, 0.36], [75, 0.37167], [100, 0.43]];
   for (const [cols, rows] of [[4, 2], [6, 4], [16, 8]]) {
-    const before = Array.from({ length: cols * rows }, (_, i) => {
-      const col = i % cols, row = Math.floor(i / cols);
-      const left = Math.floor(col * 240 / cols), top = Math.floor(row * 135 / rows);
-      return { ...tile('m' + i, left, top, Math.floor((col + 1) * 240 / cols) - left,
-        Math.floor((row + 1) * 135 / rows) - top), natR: [0.58, 0.78, 1, 1.25, 1.5, 1.75][i % 6] };
-    });
-    const length = before.length;
-    const footprint = new Set(slots(before));
-    let previous = 0;
-    for (const power of [10, 40, 70, 100]) {
-      const after = shuffleMoodboard(before, mood, power);
-      assertSafe(before, after, 240, 135);
-      assert.equal(after.reduce((sum, item) => sum + item.gw * item.gh, 0), 240 * 135);
-      assert.notDeepEqual(slots(after), slots(before));
-      const travel = after.reduce((sum, tile, i) => {
-        const old = before[i];
-        return sum + Math.hypot(tile.gx + tile.gw / 2 - old.gx - old.gw / 2, tile.gy + tile.gh / 2 - old.gy - old.gh / 2);
-      }, 0) / (diag * length);
-      assert.ok(travel > previous, JSON.stringify({ length, power, travel, previous }));
-      previous = travel;
-      if (power !== 100) continue;
-      assert.ok(travel >= 0.28 && travel <= 0.44, JSON.stringify({ length, travel }));
-      assert.ok(slots(after).filter(box => !footprint.has(box)).length >= length * 0.85);
-      const meanAreaDelta = after.reduce((sum, tile, i) =>
-        sum + Math.abs(Math.log(tile.gw * tile.gh / (before[i].gw * before[i].gh))), 0) / length;
-      assert.ok(length < 96 ? meanAreaDelta > 0.22 && meanAreaDelta < 1.08 : meanAreaDelta < 0.32,
-        JSON.stringify({ length, meanAreaDelta }));
+    const before = fixture(cols, rows);
+    const geometry = slots(before);
+    assert.equal(shuffleMoodboard(before, mood, 0), before);
+    let previous = -1;
+    for (const [strength, target] of levels) {
+      const after = shuffleMoodboard(before, mood, strength);
+      assertFilled(before, after, mood);
+      assert.notDeepEqual(slots(after), geometry); // not just an exchange of existing slots
+      assert.ok(after.some((item, index) => item.gw !== before[index].gw || item.gh !== before[index].gh));
+      const actual = meanTravel(before, after, mood);
+      assert.ok(actual >= previous - 1e-8, JSON.stringify({ n: before.length, strength, actual, previous }));
+      assert.ok(Math.abs(actual - target) < (before.length === 8 ? 0.045 : 0.024),
+        JSON.stringify({ n: before.length, strength, actual, target }));
+      previous = actual;
     }
   }
 });
 
-test('high Shuffle in a gapped group also reshapes unpaired cards while preserving the long divide', () => {
-  const size = { w: 65536, h: 36864 };
-  const before = [
-    tile('left', 28, 12, 8, 8), tile('right', 36, 12, 8, 8),
-    ...Array.from({ length: 10 }, (_, i) => tile('isolated' + i, 1000 + i * 18, 30, 8, 8)),
-  ];
-  const { shuffleMoodboard } = load();
-  const low = shuffleMoodboard(before, size, 40), high = shuffleMoodboard(before, size, 100);
-  assertSafe(before, high, 1180, 50);
-  const resized = result => result.filter((item, index) => item.gw !== before[index].gw || item.gh !== before[index].gh).length;
-  assert.ok(resized(high) > resized(low));
-  assert.ok(resized(high) >= 10);
-  assert.ok(high.slice(0, 2).every(item => item.gx + item.gw <= 44));
-  assert.ok(high.slice(2).every(item => item.gx >= 997 && item.gw <= 11 && item.gh <= 11));
-});
-
-test('Shuffle changes sizes locally without filling a 1,000-cell intentional gap', () => {
-  const size = { w: 65536, h: 36864 };
+test('each positive Shuffle fills a previously sparse maximum artboard without changing its size', () => {
+  const size = Object.freeze({ w: 65536, h: 36864 });
   const before = [tile('near', 0, 100, 2, 2), tile('far', 1000, 100, 2, 2)];
   const { shuffleMoodboard } = load();
-  const low = shuffleMoodboard(before, size, 10), high = shuffleMoodboard(before, size, 100);
-  const delta = after => after.reduce((sum, item, i) => sum + Math.abs(item.gw - before[i].gw)
-    + Math.abs(item.gh - before[i].gh), 0);
-  assertSafe(before, low, 1003, 104);
-  assertSafe(before, high, 1003, 104);
-  assert.ok(high[0].gx < 3 && high[1].gx >= 999);
-  assert.ok(high.every(item => item.gw <= 3 && item.gh <= 3));
-  assert.notDeepEqual(slots(low), slots(before));
-  assert.notDeepEqual(slots(high), slots(low));
-  assert.equal(delta(low), 1);
-  assert.equal(delta(high), 2);
+  assert.equal(shuffleMoodboard(before, size, 0), before);
+  let previous = -1;
+  for (const strength of [10, 40, 100]) {
+    const after = shuffleMoodboard(before, size, strength);
+    assertFilled(before, after, size);
+    const travel = meanTravel(before, after, size);
+    assert.ok(travel >= previous - 1e-8);
+    previous = travel;
+    assert.equal(Math.max(...after.map(tile => (tile.gx + tile.gw) * 16)), 65536);
+    assert.equal(Math.max(...after.map(tile => (tile.gy + tile.gh) * 16)), 36864);
+  }
+  assert.deepEqual(size, { w: 65536, h: 36864 });
+});
+
+test('Shuffle repairs legacy, overlapping and out-of-artboard positions into the actual saved artboard', () => {
+  const before = [
+    tile('negative', -2, 0), tile('overlapping', 2, 1),
+    tile('fractional', 34.5, 0), tile('past-edge', 249, 122),
+  ];
+  const { shuffleMoodboard } = load();
+  assert.equal(shuffleMoodboard(before, mood, 0), before);
+  const after = shuffleMoodboard(before, mood, 40);
+  assertFilled(before, after, mood);
+  assert.deepEqual(Array.from(after), Array.from(shuffleMoodboard(before, mood, 40)));
+  assert.equal(shuffleMoodboard([before[0], before[0]], mood, 40), null);
+});
+
+test('one card fills all available integer grid cells; a non-aligned pixel fringe is not stored as fake geometry', () => {
+  const size = Object.freeze({ w: 1920, h: 1080 });
+  const before = [tile('a', 10, 10, 10, 10)];
+  const { shuffleMoodboard } = load();
+  const after = shuffleMoodboard(before, size, 1);
+  assertFilled(before, after, size);
+  assert.deepEqual(Array.from(after, x => [x.gx, x.gy, x.gw, x.gh]), [[0, 0, 120, 67]]);
+  assert.equal(after[0].gh * 16, 1072);
+  assert.equal(size.h - after[0].gh * 16, 8);
+  assert.equal(shuffleMoodboard(after, size, 100), after);
+  const empty = [];
+  assert.equal(shuffleMoodboard(empty, size, 40), empty);
+});
+
+test('repeated positive Shuffle makes another real geometry change without opening holes', () => {
+  const before = fixture(6, 4);
+  const { shuffleMoodboard } = load();
+  const first = shuffleMoodboard(before, mood, 40);
+  const second = shuffleMoodboard(first, mood, 40);
+  assertFilled(before, first, mood);
+  assertFilled(first, second, mood);
+  assert.notDeepEqual(slots(first), slots(before));
+  assert.notDeepEqual(slots(second), slots(first));
+  assert.ok(second.some((item, index) => item.gw !== first[index].gw || item.gh !== first[index].gh));
 });
 
 test('Collect keeps a near-origin cluster on a 65,536 px board and is idempotent on this cluster', () => {
@@ -342,4 +293,11 @@ test('stale layout is cancelled even after switching away and back; a timer fail
   await restored;
   h.flush(500);
   assert.equal(executions, 1);
+});
+
+test('editor wires one resolved visual tile extent to the body and HUD without moving the stored origin', () => {
+  assert.match(source, /board === 'moodboard'\s*\? \{ gridWidth: W, gridHeight: H, pixelWidth: canvasW, pixelHeight: canvasH \}/);
+  assert.match(source, /const \{ width, height \} = getTileDisplayExtent\(it\);[\s\S]*?item=\{it\}\s*displayWidth=\{width\}\s*displayHeight=\{height\}/);
+  assert.match(source, /tileHudFits\(width \* scale, height \* scale,/);
+  assert.match(source, /const left = item\.gx \* GRID;\s*const top = item\.gy \* GRID;\s*const width = displayWidth;\s*const height = displayHeight;/);
 });

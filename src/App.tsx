@@ -4,8 +4,8 @@ import { CANVAS_RATIO, MAX_ARTBOARD_SIDE, canvasFromCloud, canvasToCloud, contai
 import { createPortal } from 'react-dom';
 import { frameBetweenChrome, placeCompactTileControls, type StageFrame } from './editor-overlays';
 import { copyTileLink, copyTileMedia } from './media-clipboard';
-import { hasTileGaps, sameTileGeometry, shuffleTilesByStrength } from './shuffle';
-import { LARGE_MOODBOARD_THRESHOLD, layoutLargeMoodboard, reseedDenseMoodboard } from './mood-layout';
+import { shuffleMoodboardToFill } from './shuffle';
+import { LARGE_MOODBOARD_THRESHOLD, layoutLargeMoodboard, partitionMoodboardShuffleSlots } from './mood-layout';
 import { useVisibleTiles } from './useVisibleTiles';
 import { ViewportOverview } from './ViewportOverview';
 import { screenToWorld, worldToScreen, zoomAtScreenPoint } from './viewport-engine';
@@ -1426,77 +1426,11 @@ function reflowMoodboard(prev: SBItem[], W:number, H:number, intensity100:number
 }
 
 function shuffleMoodboard(prev: SBItem[], canvas: CanvasSize, intensity: number): SBItem[] | null {
-  if (!Number.isFinite(intensity) || intensity <= 0 || prev.length < 2) return prev;
+  if (!Number.isFinite(intensity) || intensity <= 0 || !prev.length) return prev;
   if (!validCanvasSize('moodboard', canvas)) return null;
-
-  // Older saves can have tiles beyond this device's stored dimensions. Preserve
-  // those slots without changing the saved size; use only supported grid extents.
-  const maximum = proportionalSize('moodboard', Math.floor(MAX_ARTBOARD_SIDE / CANVAS_RATIO.moodboard.w));
-  const maxColumns = Math.floor(maximum.w / GRID);
-  const maxRows = Math.floor(maximum.h / GRID);
-  let columns = Math.floor(canvas.w / GRID);
-  let rows = Math.floor(canvas.h / GRID);
-  for (const { gx, gy, gw, gh } of prev) {
-    if (![gx, gy, gw, gh].every(Number.isFinite) || gw <= 0 || gh <= 0
-      || gx < -maxColumns || gy < -maxRows || gw > maxColumns || gh > maxRows
-      || gx + gw > maxColumns || gy + gh > maxRows) return null;
-    columns = Math.max(columns, Math.ceil(gx + gw));
-    rows = Math.max(rows, Math.ceil(gy + gh));
-  }
-
-  // The normal path moves disjoint seams in place, keeping the occupied
-  // area exact. Irregular old mosaics can have no movable full-width edge.
-  const reshaped = shuffleTilesByStrength(prev, columns, rows, intensity);
-  if (reshaped && intensity > 40) {
-    const reseeded = reseedDenseMoodboard(prev, reshaped, intensity, getAspect);
-    if (reseeded) return reseeded;
-  }
-  if (reshaped && (reshaped !== prev || hasTileGaps(prev))) return reshaped;
-
-  // Repartition only the occupied cluster in the exceptional case. Expanding
-  // just enough for overlapping old cards avoids moving a cluster to the
-  // center/edges of a much larger artboard. Do not edit saved dimensions.
-  let left = columns, top = rows, right = 0, bottom = 0;
-  for (const { gx, gy, gw, gh } of prev) {
-    left = Math.min(left, Math.floor(gx)); top = Math.min(top, Math.floor(gy));
-    right = Math.max(right, Math.ceil(gx + gw)); bottom = Math.max(bottom, Math.ceil(gy + gh));
-  }
-  left = Math.max(0, Math.min(columns - 1, left));
-  top = Math.max(0, Math.min(rows - 1, top));
-  let width = Math.max(1, right - left), height = Math.max(1, bottom - top);
-  if (width * height < prev.length) {
-    if (columns * rows < prev.length) return null;
-    const growth = Math.sqrt(prev.length / (width * height));
-    width = Math.min(columns, Math.ceil(width * growth));
-    height = Math.min(rows, Math.max(height, Math.ceil(prev.length / width)));
-    width = Math.min(columns, Math.max(width, Math.ceil(prev.length / height)));
-    left = Math.min(left, columns - width);
-    top = Math.min(top, rows - height);
-  }
-  if (reshaped && width * height === prev.length) {
-    // All occupied cells are 1×1. Only extend the immediate cluster, and
-    // report a real no-op when the entire available board is saturated.
-    if (width === columns && height === rows) return prev;
-    const extra = Math.max(1, Math.floor(Math.min(width, height) * 0.08 * Math.min(1, intensity / 100)));
-    if (width < columns && (height === rows || width <= height)) width = Math.min(columns, width + extra);
-    else height = Math.min(rows, height + extra);
-    left = Math.min(left, columns - width);
-    top = Math.min(top, rows - height);
-  }
-
-  const partition = (seed?: number, alternate = false) => layoutLargeMoodboard(prev, width, height, getAspect,
-    seed === undefined ? undefined : { strength: intensity, seed, alternate })
-    ?.map(tile => ({ ...tile, gx: tile.gx + left, gy: tile.gy + top }));
-  for (const seed of [0x9e3779b9, 0x85ebca6b, 0xc2b2ae35]) {
-    const next = partition(seed, seed === 0xc2b2ae35);
-    if (!next) return null;
-    if (!sameTileGeometry(prev, next) && next.some((tile, index) => tile.gw !== prev[index].gw || tile.gh !== prev[index].gh)) {
-      return next;
-    }
-  }
-  // Old malformed geometry still gets repaired even if no alternate sizes
-  // are possible. A valid saturated or immovable layout stays an exact no-op.
-  return reshaped === null ? partition() ?? null : prev;
+  const columns = Math.floor(canvas.w / GRID);
+  const rows = Math.floor(canvas.h / GRID);
+  return shuffleMoodboardToFill(prev, columns, rows, intensity, partitionMoodboardShuffleSlots);
 }
 
 function growTileEdge(items: SBItem[], tile: SBItem, direction: Dir, bounds: { minX: number; minY: number; maxX: number; maxY: number }) {
@@ -1783,7 +1717,7 @@ function AppInner() {
         return prev;
       }
       if (shuffled !== prev) showToast('Shuffled', 'ok');
-      else showToast(prev.length < 2 ? 'Add at least two cards to shuffle.' : 'No safe layout change was found.', 'ok');
+      else showToast(prev.length ? 'No safe layout change was found.' : 'Add a card to shuffle.', 'ok');
       return shuffled;
     }));
   }
@@ -2118,8 +2052,11 @@ function AppInner() {
     return () => { observer.disconnect(); window.removeEventListener('resize', measure); };
   }, []);
   const contentBounds = React.useMemo(() => getBoardViewportBounds(items, canvas), [items, canvas]);
-  const { visibleTiles, viewport, mediaTileIds, overviewRects, pickTileAt } =
-    useVisibleTiles(displayItems, cam, GRID, containerRef, selectedId, effectiveMediaKind, activeMediaId, contentBounds, board);
+  const displayEdge = React.useMemo(() => board === 'moodboard'
+    ? { gridWidth: W, gridHeight: H, pixelWidth: canvasW, pixelHeight: canvasH } : undefined,
+    [board, W, H, canvasW, canvasH]);
+  const { visibleTiles, viewport, mediaTileIds, overviewRects, pickTileAt, getTileDisplayExtent } =
+    useVisibleTiles(displayItems, cam, GRID, containerRef, selectedId, effectiveMediaKind, activeMediaId, contentBounds, board, displayEdge);
   const touchPointersRef = useRef(new Map<number, StagePoint>());
   const touchGestureRef = useRef<StageTouch | null>(null);
   const touchMovedRef = useRef(false);
@@ -3172,10 +3109,13 @@ function AppInner() {
             '--sb-hud-gap': `${TILE_HUD_GAP}px`,
             '--sb-hud-button-size': `${TILE_HUD_BUTTON}px`,
           } as React.CSSProperties}>
-            {visibleTiles.map(it => (
-              <Tile
+            {visibleTiles.map(it => {
+              const { width, height } = getTileDisplayExtent(it);
+              return <Tile
                 key={it.id}
                 item={it}
+                displayWidth={width}
+                displayHeight={height}
                 spaceHeld={spaceHeld}
                 ctrlHeld={ctrlHeld}
                 isMoodboard={board === 'moodboard'}
@@ -3184,10 +3124,10 @@ function AppInner() {
                 onMediaView={updateMediaView}
                 selected={selectedId === it.id}
                 swapTarget={swapTargetId === it.id}
-                compactHud={!tileHudFits(it.gw * GRID * scale, it.gh * GRID * scale, board === 'styleboard' ? scale : 0)}
-                canResize={Math.min(it.gw, it.gh) * GRID * scale >= TILE_RESIZE_MIN_SIDE}
+                compactHud={!tileHudFits(width * scale, height * scale, board === 'styleboard' ? scale : 0)}
+                canResize={Math.min(width, height) * scale >= TILE_RESIZE_MIN_SIDE}
                 compactHudAnchor={selectedId === it.id && chromeFrame ? placeCompactTileControls({
-                  ...worldToScreen(itemWorldRect(it), cam), width: it.gw * GRID * scale, height: it.gh * GRID * scale,
+                  ...worldToScreen(itemWorldRect(it), cam), width: width * scale, height: height * scale,
                 }, chromeFrame) : undefined}
                 compactHudHostRef={compactHudHostRef}
                 notify={notifyTileAction}
@@ -3197,8 +3137,8 @@ function AppInner() {
                 onSelect={setSelectedId}
                 onStartSwap={beginTileSwap}
                 onStartResize={beginTileResize}
-              />
-            ))}
+              />;
+            })}
           </div>
         </div>
 
@@ -3260,11 +3200,13 @@ function AppInner() {
 
 
 const Tile = React.memo(function Tile({
-  item, onDelete, onApprove, onMediaView, spaceHeld, ctrlHeld, isMoodboard,
+  item, displayWidth, displayHeight, onDelete, onApprove, onMediaView, spaceHeld, ctrlHeld, isMoodboard,
   selected, swapTarget, compactHud, canResize, compactHudAnchor, compactHudHostRef, notify,
   mediaAllowed, mediaActive, onActiveMediaChange, onSelect, onStartResize, onStartSwap
 }: {
   item: SBItem;
+  displayWidth: number;
+  displayHeight: number;
   onDelete: (id:string)=>void;
   onApprove: (id:string)=>void;
   onMediaView: (id: string, view: NonNullable<SBItem['mediaView']>) => void;
@@ -3435,8 +3377,8 @@ const Tile = React.memo(function Tile({
 
   const left = item.gx * GRID;
   const top = item.gy * GRID;
-  const width  = item.gw * GRID;
-  const height = item.gh * GRID;
+  const width = displayWidth;
+  const height = displayHeight;
 
   useEffect(() => {
     if (!LOG.tileRender) return;
