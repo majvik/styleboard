@@ -3,7 +3,7 @@ export const LEGACY_PROJECT_CATALOG_KEY = 'sb:projects:v1';
 export const PROJECT_CATALOG_KEY = 'sb:projects:v2';
 export const PROJECT_TOMBSTONE_PREFIX = 'sb:project-deleted:';
 export type Project = { id: string; name: string; pinned: boolean };
-export type Workspace = { id: string; projectId: string | null; name: string; pinned: boolean; archived: boolean; editedAt: number | null };
+export type Workspace = { id: string; projectId: string | null; name: string; pinned: boolean; archived: boolean; editedAt: number | null; openedAt?: number };
 export type ProjectCatalog = { version: 2; active: string; projects: Project[]; workspaces: Workspace[] };
 type StorageIO = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 export type ProjectAction =
@@ -13,7 +13,8 @@ export type ProjectAction =
   | { kind: 'move-workspace'; id: string; projectId: string | null }
   | { kind: 'rename-workspace'; id: string; name: string }
   | { kind: 'edit'; id: string; at: number }
-  | { kind: 'select' | 'pin-workspace' | 'archive-workspace' | 'restore-workspace' | 'delete-workspace'; id: string };
+  | { kind: 'select'; id: string; at?: number }
+  | { kind: 'pin-workspace' | 'archive-workspace' | 'restore-workspace' | 'delete-workspace'; id: string };
 
 const validId = (id: unknown): id is string => typeof id === 'string' && (id === SHARED_PROJECT || /^p-[0-9a-f]{24}$/.test(id));
 const validFolderId = (id: unknown): id is string => typeof id === 'string' && /^f-(?:shared|(?:p-)?[0-9a-f]{24})$/.test(id);
@@ -21,6 +22,17 @@ const validTime = (at: unknown): at is number => typeof at === 'number' && Numbe
 const cleanName = (name: unknown) => typeof name === 'string' ? name.trim().replace(/\s+/g, ' ').slice(0, 80) : '';
 const sharedFolder = (): Project => ({ id: 'f-shared', name: 'Styleboard', pinned: false });
 const shared = (projectId: string | null = 'f-shared'): Workspace => ({ id: SHARED_PROJECT, projectId, name: 'Shared workspace', pinned: false, archived: false, editedAt: null });
+
+export const RECENT_WORKSPACE_LIMIT = 6;
+export const workspaceActivity = (w: Workspace) => Math.max(w.openedAt ?? 0, w.editedAt ?? 0);
+
+export function recentWorkspaces(workspaces: readonly Workspace[], matches: (workspace: Workspace) => boolean = () => true) {
+  const seen = new Set<string>();
+  return workspaces.filter(w => !w.archived && workspaceActivity(w) > 0 && matches(w))
+    .sort((a, b) => workspaceActivity(b) - workspaceActivity(a) || a.id.localeCompare(b.id))
+    .filter(w => { if (seen.has(w.id)) return false; seen.add(w.id); return true; })
+    .slice(0, RECENT_WORKSPACE_LIMIT);
+}
 
 export function hasOpenWorkspace(catalog: ProjectCatalog, id: string) {
   return catalog.workspaces.some(w => w.id === id && !w.archived);
@@ -51,7 +63,8 @@ export function loadProjectCatalog(storage: Pick<Storage, 'getItem'>): ProjectCa
         if (!validId(w?.id) || !name || deleted(w.id) || workspaces.has(w.id)) continue;
         workspaces.set(w.id, { id: w.id, projectId: projects.has(w.projectId) ? w.projectId : null, name,
           pinned: w.pinned === true, archived: w.id !== SHARED_PROJECT && w.archived === true,
-          editedAt: validTime(w.editedAt) ? w.editedAt : null });
+          editedAt: validTime(w.editedAt) ? w.editedAt : null,
+          ...(validTime(w.openedAt) ? { openedAt: w.openedAt } : {}) });
       }
       return finish(raw.active, projects, workspaces);
     }
@@ -107,7 +120,14 @@ export function changeProjects(catalog: ProjectCatalog, action: ProjectAction): 
       { id: action.id, projectId: action.projectId, name, pinned: false, archived: false, editedAt: action.at }] };
   }
   if (!match) return catalog;
-  if (action.kind === 'select') return match.archived || catalog.active === match.id ? catalog : { ...catalog, active: match.id };
+  if (action.kind === 'select') {
+    if (match.archived) return catalog;
+    const at = action.at;
+    if (validTime(at) && at > (match.openedAt ?? 0)) {
+      return { ...catalog, active: match.id, workspaces: catalog.workspaces.map(w => w === match ? { ...w, openedAt: at } : w) };
+    }
+    return catalog.active === match.id ? catalog : { ...catalog, active: match.id };
+  }
   if (action.kind === 'delete-workspace' || action.kind === 'archive-workspace') {
     if (match.id === SHARED_PROJECT || (action.kind === 'archive-workspace' && match.archived)) return catalog;
     return { ...catalog, active: catalog.active === match.id ? SHARED_PROJECT : catalog.active,

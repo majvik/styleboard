@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { Archive, ArrowRight, ChevronDown, ChevronRight, Folder, FolderOpen, FolderPlus,
-  MoreHorizontal, Pencil, Pin, RotateCcw, Search, Settings, SquarePen, Trash2, X } from 'lucide-react';
-import { SHARED_PROJECT, type Project, type ProjectCatalog, type Workspace } from './projects';
+  Link, MoreHorizontal, Pencil, Pin, RotateCcw, Search, Settings, SquarePen, Trash2, X } from 'lucide-react';
+import { SHARED_PROJECT, recentWorkspaces, workspaceActivity, type Project, type ProjectCatalog, type Workspace } from './projects';
 import './project-panel.css';
 
 type WorkspaceAction = 'open' | 'rename-workspace' | 'pin-workspace' | 'archive-workspace' | 'restore-workspace' | 'delete-workspace';
-type FolderAction = 'rename-project' | 'pin-project' | 'archive-project-workspaces' | 'remove-project';
+type FolderAction = 'share-project' | 'rename-project' | 'pin-project' | 'archive-project-workspaces' | 'remove-project';
 export type ProjectCommand = { kind: 'new-project' }
   | { kind: 'new-workspace'; projectId: string | null }
   | { kind: WorkspaceAction; id: string }
@@ -14,6 +14,7 @@ export type ProjectCommand = { kind: 'new-project' }
   | { kind: FolderAction; id: string };
 type OpenMenu = { row: string; id: string; kind: 'project' | 'workspace'; anchor: HTMLButtonElement; moving?: boolean };
 
+const recentKey = 'sb:projects:recent-collapsed';
 let rememberedFolders: Record<string, boolean> = {};
 const olderTime = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
 const fullTime = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
@@ -38,6 +39,9 @@ export function ProjectPanel({ catalog, onCommand, onClose }: {
   const [menu, setMenu] = useState<OpenMenu | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchText, setSearchText] = useState('');
+  const [recentCollapsed, setRecentCollapsed] = useState(() => {
+    try { return localStorage.getItem(recentKey) === '1'; } catch { return false; }
+  });
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [folders, setFolders] = useState<Record<string, boolean>>(() => rememberedFolders);
   const [projectsExpanded, setProjectsExpanded] = useState(true);
@@ -49,6 +53,7 @@ export function ProjectPanel({ catalog, onCommand, onClose }: {
   const live = all.filter(w => !w.archived);
   const anywhere = live.filter(w => w.projectId === null && matchesWorkspace(w));
   const archived = all.filter(w => w.archived && matchesWorkspace(w));
+  const recent = recentWorkspaces(live, matchesWorkspace);
   const pinned = live.filter(w => w.pinned && matchesWorkspace(w));
   const projects = [...catalog.projects].sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
   const pinnedProjects = projects.filter(p => p.pinned && (matches(p.name) || live.some(w => w.projectId === p.id && matches(w.name))));
@@ -105,8 +110,10 @@ export function ProjectPanel({ catalog, onCommand, onClose }: {
 
   function row(w: Workspace, group: string) {
     const key = group + ':' + w.id;
-    const stamp = w.editedAt ? new Date(w.editedAt) : null;
-    const selected = catalog.active === w.id && group !== 'pinned';
+    const time = group === 'recent' ? workspaceActivity(w) : w.editedAt;
+    const stamp = time ? new Date(time) : null;
+    const stampLabel = stamp ? (group === 'recent' && (w.openedAt ?? 0) > (w.editedAt ?? 0) ? 'Opened ' : 'Edited ') + fullTime.format(stamp) : undefined;
+    const selected = catalog.active === w.id && group !== 'pinned' && group !== 'recent';
     const workspaceLabel = w.archived ? 'Restore ' + w.name : w.name;
     const showActions = (anchor: HTMLButtonElement) => setMenu({ row: key, id: w.id, kind: 'workspace', anchor });
     return <li className="sb-project-row sb-project-thread" key={key} data-group={group} data-active={selected || undefined}
@@ -116,7 +123,7 @@ export function ProjectPanel({ catalog, onCommand, onClose }: {
         if (anchor) { e.preventDefault(); showActions(anchor); }
       }}>
       <button type="button" className="sb-project-pick" aria-label={workspaceLabel} data-workspace-id={w.id}
-        aria-current={selected ? 'true' : undefined} data-tooltip={stamp ? 'Edited ' + fullTime.format(stamp) : undefined}
+        aria-current={selected ? 'true' : undefined} data-tooltip={stampLabel}
         onKeyDown={e => {
           if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
             e.preventDefault(); e.stopPropagation(); showActions(e.currentTarget);
@@ -125,7 +132,7 @@ export function ProjectPanel({ catalog, onCommand, onClose }: {
         onClick={() => act({ kind: w.archived ? 'restore-workspace' : 'open', id: w.id })}>
         <span>{w.name}</span>
       </button>
-      {stamp && <time dateTime={stamp.toISOString()} data-tooltip={'Edited ' + fullTime.format(stamp)}>{shortTime(stamp.valueOf())}</time>}
+      {stamp && <time dateTime={stamp.toISOString()} data-tooltip={stampLabel}>{shortTime(stamp.valueOf())}</time>}
       <div className="sb-project-thread-actions sb-project-row-action">
         <button className="sb-project-icon sb-project-workspace-more" type="button" aria-label={'Actions for ' + w.name}
           data-tooltip="Workspace actions" aria-expanded={menu?.row === key}
@@ -159,6 +166,9 @@ export function ProjectPanel({ catalog, onCommand, onClose }: {
           {expanded || shortcut ? <FolderOpen size={15} /> : <Folder size={15} />}
           <span>{p.name}</span>
         </button>
+        {shortcut && <div className="sb-project-folder-actions sb-project-row-action">
+          {iconButton('Unpin project', <Pin size={14} />, () => act({ kind: 'pin-project', id: p.id }))}
+        </div>}
         {!shortcut && <div className="sb-project-folder-actions sb-project-row-action">
           <button type="button" className="sb-project-icon" aria-label={'Actions for project ' + p.name}
             data-tooltip="Project actions" aria-expanded={menu?.row === key}
@@ -232,6 +242,7 @@ export function ProjectPanel({ catalog, onCommand, onClose }: {
         <div className="sb-project-card-count"><span className="sb-project-card-thread" aria-hidden="true" />
           {workspaceCount} {workspaceCount === 1 ? 'workspace' : 'workspaces'}</div>
         <div className="sb-project-card-divider" />
+        {menuItem('Copy project link', <Link size={15} />, () => act({ kind: 'share-project', id: menuProject.id }))}
         {menuItem('Edit project', <Settings size={15} />, () => act({ kind: 'rename-project', id: menuProject.id }))}
       </>}
     </div>, document.body);
@@ -260,6 +271,19 @@ export function ProjectPanel({ catalog, onCommand, onClose }: {
         {!!searchText && iconButton('Clear search', <X size={14} />, () => { setSearchText(''); searchInput.current?.focus(); })}
       </div>
     </div>
+    <section aria-label="Recent">
+      <div className="sb-project-heading"><h2>
+        <button type="button" className="sb-project-heading-toggle" aria-expanded={!recentCollapsed || !!query}
+          aria-controls="sb-project-recent-list" onClick={() => {
+            const next = !recentCollapsed;
+            setRecentCollapsed(next);
+            try { localStorage.setItem(recentKey, next ? '1' : '0'); } catch { /* Optional display preference. */ }
+          }}>
+          Recent {!recentCollapsed || query ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+        </button>
+      </h2></div>
+      <ul id="sb-project-recent-list" hidden={recentCollapsed && !query}>{recent.map(w => row(w, 'recent'))}</ul>
+    </section>
     {(pinned.length > 0 || pinnedProjects.length > 0) && <section aria-label="Pinned"><h2>Pinned</h2>
       <ul>{pinnedProjects.map(p => folder(p, true))}{pinned.map(w => row(w, 'pinned'))}</ul>
     </section>}

@@ -835,6 +835,14 @@ button:focus-visible, input:focus-visible, label:has(input[type="file"]:focus-vi
 :is(.sb-site-dialog, .sb-setup-modal) .lg-input input:is(:focus, :focus-visible) {
   outline: none; outline-offset: 0; box-shadow: none;
 }
+.sb-share-status, .sb-share-error { margin-block-start: .65rem; font-size: .82rem; }
+.sb-share-status { color: #c8d6dc; }
+.sb-share-error { color: #ffaaa7; }
+.sb-share-copy-field { margin-block-start: .8rem; }
+.sb-share-review { max-block-size: min(13rem, 27dvh); overflow: auto; margin-block-start: .65rem; padding: .55rem;
+  background: rgb(255 255 255 / .05); border-radius: .55rem; overflow-wrap: anywhere; font-size: .75rem; }
+.sb-share-review p { font-weight: 580; }
+.sb-share-review ul { list-style: disc; margin: .25rem 0 .45rem 1rem; }
 .sb-project-editor-actions {
   display: flex; flex-wrap: wrap; gap: .5rem; margin-block-start: 1.2rem;
   padding-block-start: .8rem; border-block-start: 1px solid rgb(255 255 255 / .12);

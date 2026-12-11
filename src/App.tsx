@@ -2,6 +2,10 @@ import { placeStyleboardTile, placeTile } from './placement';
 import { PROJECT_CATALOG_KEY, PROJECT_TOMBSTONE_PREFIX, SHARED_PROJECT, WORKSPACE_VIEW_KEY, hasOpenWorkspace, loadProjectCatalog, loadWorkspaceView, newProjectId, newWorkspaceId, projectStorageKey,
   recordProjectAction, saveProjectValue, type ProjectAction, type ProjectCatalog, type WorkspaceView } from './projects';
 import { ProjectPanel, type ProjectCommand } from './ProjectPanel';
+import { ProjectShareDialog } from './ProjectShareDialog';
+import { ProjectShareViewer } from './ProjectShareViewer';
+import { ProjectShareError, type ProjectShareRecord, prepareProjectShare, readProjectShareRoute, publishProjectShare,
+  getProjectShareRecord, saveProjectShareRecord, revokeProjectShare, removeProjectShareRecord } from './project-share';
 import { useEditorDialog } from './EditorDialog';
 import { EditorTooltips } from './EditorTooltips';
 import { OpenRouterSettings } from './OpenRouterSettings';
@@ -803,6 +807,8 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [projectEditor, setProjectEditor] = useState<{ id: string; name: string } | null>(null);
   const editingProject = projectEditor && catalog.projects.find(project => project.id === projectEditor.id);
+  const [sharing, setSharing] = useState<{ projectId: string; name: string; current: ProjectShareRecord | null;
+    draft: (ReturnType<typeof prepareProjectShare> & { ids: string[]; includesShared: boolean }) | null } | null>(null);
   const [settingsBusy, setSettingsBusy] = useState(false);
   const workspaceLive = useRef(true);
   useEffect(() => { workspaceLive.current = true; return () => { workspaceLive.current = false; }; }, []);
@@ -2174,11 +2180,44 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   }
 
 
+  function prepareShareDialog(id: string) {
+    const latest = loadProjectCatalog(localStorage);
+    const folder = latest.projects.find(project => project.id === id);
+    if (!folder) return;
+    const current = getProjectShareRecord(localStorage, id);
+    if (current) { setSharing({ projectId: id, name: folder.name, current, draft: null }); return; }
+    const members = latest.workspaces.filter(w => w.projectId === id && !w.archived);
+    if (!members.length) { showToast('Add a workspace before sharing this project.', 'err'); return; }
+    const workspaces = members.map(workspace => {
+      const boardData = (key: BoardKey) => {
+        const fallback = key === 'moodboard' ? { w: 3840, h: 2160 } : { w: 3840, h: 3840 };
+        const dimensions = workspace.id === projectId ? canvasByBoardRef.current[key] : loadCanvasSize(key, fallback, workspace.id);
+        const source = workspace.id === projectId && boardRef.current === key ? itemsRef.current : loadBoard(key, workspace.id);
+        return { width: dimensions.w, height: dimensions.h, items: source.map(item => ({
+          ...item, kind: effectiveMediaKind(item),
+        })) };
+      };
+      return { name: workspace.name, boards: { moodboard: boardData('moodboard'), styleboard: boardData('styleboard') } };
+    });
+    try {
+      const prepared = prepareProjectShare(folder.name, workspaces, GRID);
+      setSharing({ projectId: id, name: folder.name, current: null,
+        draft: { ...prepared, ids: members.map(w => w.id).sort(), includesShared: members.some(w => w.id === SHARED_PROJECT) } });
+    } catch (error) {
+      showToast(error instanceof ProjectShareError && error.code === 'limit'
+        ? 'This project is too large to share as one snapshot.' : 'The project’s board data cannot be shared.', 'err');
+    }
+  }
+
   async function projectCommand(command: ProjectCommand) {
     const current = loadProjectCatalog(localStorage);
     const id = 'id' in command ? command.id : '';
     const workspace = current.workspaces.find(w => w.id === id);
     const project = current.projects.find(p => p.id === id);
+    if (command.kind === 'share-project') {
+      if (project) prepareShareDialog(project.id);
+      return;
+    }
     const affectedByArchive = command.kind === 'archive-project-workspaces' && project
       && current.workspaces.some(w => w.id === projectId && w.projectId === project.id && w.id !== SHARED_PROJECT);
     const activeChange = command.kind === 'open' || command.kind === 'new-workspace' || affectedByArchive
@@ -2224,6 +2263,9 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     if (command.kind === 'remove-project' || command.kind === 'archive-project-workspaces') {
       if (!project) return;
       const remove = command.kind === 'remove-project';
+      if (remove && getProjectShareRecord(localStorage, id)) {
+        showToast('Revoke the project link before removing this folder.', 'err'); return;
+      }
       const accepted = await askEditor({ title: remove ? 'Remove project?' : 'Archive workspaces?',
         detail: remove ? 'The folder will be removed. Its workspaces stay under Workspaces.' : 'Workspaces in this project move to Archive and can be restored.',
         accept: remove ? 'Remove project' : 'Archive workspaces' });
@@ -2240,7 +2282,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     }
     if (!workspace) return;
     if (command.kind === 'open') {
-      if (!workspace.archived && id !== projectId && switchSnapshot()) update({ kind: 'select', id });
+      if (!workspace.archived && id !== projectId && switchSnapshot()) update({ kind: 'select', id, at: Date.now() });
     } else if (command.kind === 'delete-workspace') {
       if (id === SHARED_PROJECT) return;
       const answer = await askEditor({ title: 'Permanently delete workspace?', danger: true, accept: 'Delete workspace',
@@ -2820,6 +2862,35 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
           </Button>
         </div>
       </Modal>}
+      {sharing && <ProjectShareDialog key={sharing.projectId} projectName={sharing.name}
+        draft={sharing.draft && { snapshot: sharing.draft.snapshot, workspaces: sharing.draft.ids.length, total: sharing.draft.total,
+          unavailable: sharing.draft.unavailable, includesShared: sharing.draft.includesShared }}
+        current={sharing.current} onClose={() => setSharing(null)}
+        onPublish={async () => {
+          const { projectId: folderId, draft } = sharing;
+          if (!draft) throw new ProjectShareError('invalid');
+          const publish = async () => {
+            const latest = loadProjectCatalog(localStorage);
+            const ids = latest.workspaces.filter(w => w.projectId === folderId && !w.archived).map(w => w.id).sort();
+            if (!latest.projects.some(project => project.id === folderId) || JSON.stringify(ids) !== JSON.stringify(draft.ids)
+              || getProjectShareRecord(localStorage, folderId)) throw new ProjectShareError('invalid');
+            const record = await publishProjectShare(draft.snapshot);
+            if (getProjectShareRecord(localStorage, folderId)) {
+              await revokeProjectShare(record.revokeKey);
+              throw new ProjectShareError('invalid');
+            }
+            const remembered = saveProjectShareRecord(localStorage, folderId, record);
+            setSharing(previous => previous?.projectId === folderId ? { ...previous, current: record, draft: null } : previous);
+            return { record, remembered };
+          };
+          return typeof navigator.locks?.request === 'function'
+            ? navigator.locks.request('styleboard-project-share:' + folderId, publish) : publish();
+        }} onRevoke={async record => {
+          const folderId = sharing.projectId;
+          await revokeProjectShare(record.revokeKey);
+          if (getProjectShareRecord(localStorage, folderId, 0)?.revokeKey === record.revokeKey) removeProjectShareRecord(localStorage, folderId);
+          setSharing(previous => previous?.current?.revokeKey === record.revokeKey ? { ...previous, current: null } : previous);
+        }} />}
       {editorDialog}
       {settingsOpen && <Modal open onOpenChange={visible => { if (!visible) setSettingsOpen(false); }}
         title="Settings" size="md" className="sb-site-dialog sb-settings-window" data-glisse-refraction="off"
@@ -3266,7 +3337,7 @@ function detectChrome(): boolean {
   return /Chrome/.test(ua) && !/Edg|OPR|Opera/.test(ua);
 }
 
-export default function App() {
+function AuthoringApp() {
   const [catalog, setCatalog] = useState(() => loadProjectCatalog(localStorage));
   const [projectsOpen, setProjectsOpen] = useState(false);
   useEffect(() => {
@@ -3298,4 +3369,16 @@ export default function App() {
       projectsOpen={projectsOpen} onProjectsOpen={setProjectsOpen} onProjectAction={onProjectAction} />
     <EditorTooltips key={catalog.active} />
   </>;
+}
+
+export default function App() {
+  const [shareKey, setShareKey] = useState(() => readProjectShareRoute(location.hash));
+  useEffect(() => {
+    const handleHash = () => setShareKey(readProjectShareRoute(location.hash));
+    window.addEventListener('hashchange', handleHash);
+    return () => window.removeEventListener('hashchange', handleHash);
+  }, []);
+  // The fragment stays reloadable; it is not part of HTTP URLs or referrers.
+  // Never mount editing, storage hydration or cloud requests on a share route.
+  return shareKey !== undefined ? <ProjectShareViewer readKey={shareKey} /> : <AuthoringApp />;
 }
