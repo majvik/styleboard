@@ -15,7 +15,8 @@ import { remoteLoad, remotePoll, remoteSave, remoteSaveNow, remoteSetupStatus, u
   type ArtboardDimensions, type RemoteSaveError, type RemoteSavedResult, type RemoteSaveOptions } from './remote';
 import { BoardStorageDialog } from './BoardStorageDialog';
 import { mergeBoardItems } from './collaboration';
-import { approvedStyleboardMarkdown } from './design-export';
+import { collectStyleboardExport, hasApprovedStyleboardReferences, requestStyleboardZipDownload } from './design-export';
+import { makeExportZip } from './export-zip';
 import { Check, ChevronDown, ClipboardPaste, Combine, Copy, Download, Hand, ImagePlus, Link2, Minus, Move, Plus, RotateCcw, Settings2, Shuffle, Trash2, X, ZoomIn, ZoomOut } from 'lucide-react';
 import { Button, Glass, Input, Progress, SegmentedControl, Spinner, Toolbar } from 'glisse';
 /**
@@ -1124,6 +1125,18 @@ function AppInner() {
   const warnedLegacyRef = useRef<Partial<Record<BoardKey, number>>>({});
   const boardLoadRevisionRef = useRef(0);
   const [savingBoard, setSavingBoard] = useState(false);
+  const [exportingBoard, setExportingBoard] = useState(false);
+  const exportTaskRef = useRef({ epoch: 0, busy: false });
+  const exportFileRef = useRef<{ items: SBItem[]; size: CanvasSize; href: string; missing: number; retry: boolean; expires: number } | null>(null);
+  useEffect(() => () => {
+    exportTaskRef.current.epoch++;
+    if (exportFileRef.current) {
+      window.clearTimeout(exportFileRef.current.expires);
+      URL.revokeObjectURL(exportFileRef.current.href);
+    }
+    exportFileRef.current = null;
+  }, []);
+
 
   // The transient resize model is never exposed to save, export, or history.
   const [resizeDraft, setResizeDraft] = useState<{ board: BoardKey; base: SBItem[]; items: SBItem[] } | null>(null);
@@ -1579,16 +1592,60 @@ function AppInner() {
     await explicitCloudSave(conflict.board, conflict);
   }
 
-  function exportApprovedDesign() {
-    if (board !== 'styleboard') return;
-    const markdown = approvedStyleboardMarkdown(board, itemsRef.current);
-    const url = URL.createObjectURL(new Blob([markdown], { type: 'text/markdown;charset=utf-8' }));
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = 'design.md';
-    link.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-    showToast('Downloaded design.md', 'ok');
+  async function exportApprovedDesign() {
+    const target = boardRef.current;
+    const task = exportTaskRef.current;
+    const items = itemsRef.current;
+    if (task.busy || !hasApprovedStyleboardReferences(target, items)) return;
+    const size = canvasByBoardRef.current.styleboard;
+    const previous = exportFileRef.current;
+    const request = (href: string, missing: number, retry: boolean) => {
+      try {
+        requestStyleboardZipDownload(href);
+        const summary = missing
+          ? `ZIP ready. ${missing} ${missing === 1 ? 'reference' : 'references'} unavailable; see design.md.`
+          : 'Styleboard ZIP ready.';
+        showToast(summary + (retry ? '' : ' If saving does not start, choose Export again.'), missing ? 'err' : 'ok');
+      } catch {
+        showToast('ZIP ready. Choose Export again to save it.', 'err');
+      }
+    };
+    if (previous?.items === items && previous.size === size && !previous.retry) {
+      // A second direct click also works where browsers block an asynchronous download.
+      previous.retry = true;
+      request(previous.href, previous.missing, true);
+      return;
+    }
+
+    task.busy = true;
+    const epoch = ++task.epoch;
+    setExportingBoard(true);
+    showToast('Preparing Styleboard ZIP…', 'ok');
+    try {
+      const prepared = await collectStyleboardExport(target, items, { width: size.w, height: size.h, cell: GRID }, {
+        getKind: effectiveMediaKind,
+        resolveLocalBlob: url => idbGetBlob(idFromIdbUrl(url)),
+      });
+      if (!prepared) return;
+      const zip = await makeExportZip(prepared.entries);
+      if (epoch !== task.epoch) return;
+      const href = URL.createObjectURL(zip);
+      if (previous) {
+        window.clearTimeout(previous.expires);
+        URL.revokeObjectURL(previous.href);
+      }
+      const expires = window.setTimeout(() => {
+        if (exportFileRef.current?.href !== href) return;
+        URL.revokeObjectURL(href);
+        exportFileRef.current = null;
+      }, 60_000);
+      exportFileRef.current = { items, size, href, missing: prepared.missing, retry: false, expires };
+      request(href, prepared.missing, false);
+    } catch {
+      if (epoch === task.epoch) showToast('Could not prepare the Styleboard ZIP.', 'err');
+    } finally {
+      if (epoch === task.epoch) { task.busy = false; setExportingBoard(false); }
+    }
   }
 
   useEffect(() => {
@@ -2368,7 +2425,7 @@ function AppInner() {
             <input type="text" inputMode="numeric" aria-label="Shuffle intensity value" value={intensityDraft ?? String(moodShuffleIntensity)} onChange={event => setIntensityDraft(event.currentTarget.value)} onBlur={event => { if (intensityDraft !== null) commitIntensityDraft(event.currentTarget.value); }} onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); event.currentTarget.blur(); } }} />
             <button type="button" aria-label="Increase shuffle intensity by 10" disabled={moodShuffleIntensity === 100} onClick={() => { setIntensityDraft(null); setMoodShuffleIntensity(value => Math.min(100, value + 10)); }}><StyleboardIcon name="plus" /></button>
           </Glass>,
-          ...(board === 'styleboard' ? [[{ label: 'Export approved Styleboard references', icon: <StyleboardIcon name="download" />, disabled: !items.some(item => item.approved && /^https?:\/\//i.test(item.url)), onSelect: exportApprovedDesign }]] : []),
+          ...(board === 'styleboard' ? [[{ label: 'Export approved Styleboard references', icon: <StyleboardIcon name="download" />, disabled: exportingBoard || !hasApprovedStyleboardReferences(board, items), onSelect: exportApprovedDesign }]] : []),
           <Button size="sm" className="sb-reset-button" onClick={resetView}>Reset view</Button>,
           <Button className="sb-glisse-save" aria-label={savingBoard ? 'Saving board to database' : 'Save board to database'} title={savingBoard ? 'Saving board' : 'Save board to database'} disabled={savingBoard} aria-busy={savingBoard} onClick={saveBoardToCloud} tint="#30d158" loading={savingBoard}>Save</Button>,
         ]}

@@ -26,9 +26,15 @@ Vite проксирует запросы `/api` к локальным Netlify Fu
 
 Перед релизом запусти `npm test`, `npm run typecheck` и `npm run build`.
 
-## Известные проблемы
+## Экспорт Styleboard
 
-- **Styleboard → Export:** по сообщению пользователя, экспорт не работает. Ожидается скачивание `design.md` с одобренными HTTP(S)-референсами из Styleboard. Фактическое скачивание не проверено; причина пока не установлена.
+Отметь карточки **Approve** и выбери **Export approved Styleboard references**. ZIP охватывает все одобренные карточки, включая те, что за пределами экрана:
+
+- `design.md`: раскладка, состав доски, относительные ссылки и статус каждого референса. Структура опирается на [спецификацию Google Labs DESIGN.md](https://github.com/google-labs-code/design.md/blob/main/docs/spec.md). Референсы не выдаются за утверждённые цвета, шрифты или токены.
+- `media/`: доступные оригиналы поддерживаемых растровых изображений и видео без перекодирования. Локальные файлы берутся из хранилища браузера.
+- `links.md`: публичные сайты и источники, если есть. Пароли, параметры доступа и фрагменты не переносятся.
+
+Если файл недоступен или хост запрещает CORS, экспорт всё равно создаёт архив и указывает причину в `design.md`. Сайты и SVG не включаются как исполняемые документы. Медиа: не более 96 МиБ на файл, 384 МиБ в сумме. Если скачивание не началось, выбери Export ещё раз: готовый ZIP доступен минуту.
 
 ## Cloudflare storage setup
 
@@ -43,6 +49,6 @@ The API uses Cloudflare R2 for image/video objects and D1 for board records. It 
 - `R2_PUBLIC_URL` (the bucket's public custom domain or enabled `r2.dev` URL)
 - `WRITE_PASSWORD`
 
-The R2 region defaults to `auto`. `netlify/schema.sql` defines the D1 table; the API also creates it idempotently. Configure bucket CORS for the app origins with `PUT` and `content-type`. R2 public URLs require public bucket access; Cloudflare recommends a custom domain for production and limits `r2.dev` to development. Keep all credentials out of client-side variables.
+The R2 region defaults to `auto`. `netlify/schema.sql` defines the D1 table; the API also creates it idempotently. Configure [R2 bucket CORS](https://developers.cloudflare.com/r2/buckets/cors/) for the app origins with `GET` (ZIP export), `PUT` (uploads) and `content-type`. R2 public URLs require public bucket access; Cloudflare recommends a custom domain for production and limits `r2.dev` to development. Keep all credentials out of client-side variables.
 
 The prior PostgreSQL/Supabase database and objects are untouched. Before switching the deployment, export the old `sb_items` rows and retain a backup. Import them into the new D1 table using a one-time, non-destructive `INSERT OR IGNORE` migration after configuring Cloudflare credentials; existing object URLs remain in the records and continue to reference their current storage until separately copied to R2. No migration runs automatically and no old remote data is deleted.
