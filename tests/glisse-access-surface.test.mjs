@@ -40,7 +40,8 @@ test('Review shares the gate surface without adding a backdrop or closed Modal t
   const source=read('HostedReviewGate.tsx');
   const marker='if (gate !== \'ready\' || !review)';
   const gate=source.slice(source.indexOf(marker),source.indexOf('return <main className="sb-review-page"',source.indexOf(marker)));
-  assert.match(gate,/data-glisse-backdrop=\{tablet \? undefined : ''\} aria-hidden="true"/);
+  assert.match(gate,/data-glisse-backdrop="" aria-hidden="true"/);
+  assert.doesNotMatch(gate,/tablet|data-glisse-refraction/);
   assert.match(gate,/variant="regular" className="sb-access-surface sb-review-box"/);
   const active=source.slice(source.indexOf('return <main className="sb-review-page"',source.indexOf(marker)));
   assert.match(active,/\{prompt && <Modal open\b/);

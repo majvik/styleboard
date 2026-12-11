@@ -1,6 +1,5 @@
-import { useEffect,useState,useSyncExternalStore,type FormEvent, type ReactNode } from 'react';
+import { useEffect,useState,type FormEvent, type ReactNode } from 'react';
 import { Button,Glass,Input } from 'glisse';
-import { subscribeTabletEditor, tabletEditorMatches } from './compact-editor';
 import { checkHostedWorkspace, hostedRequest, HostedRequestError,loadHostedOwnerEntry, type HostedWorkspace,type HostedOwnerState } from './hosted-workspace';
 import {consumeHostedReviewHandoff} from './hosted-review-handoff';
 import './hosted-access.css';
@@ -19,7 +18,6 @@ function resumeReview(owner:HostedOwnerState):HostedOwnerState{
 }
 
 export function HostedAccess({demo,editor}:Props) {
-  const tablet=useSyncExternalStore(subscribeTabletEditor,tabletEditorMatches,()=>false);
   const [state,setState]=useState<State>({mode:'checking'});
   const [password,setPassword]=useState('');
   useEffect(()=>{
@@ -53,10 +51,9 @@ export function HostedAccess({demo,editor}:Props) {
   }
   if(state.mode==='demo')return demo(state.error);
   if(state.mode==='editor'&&state.owner)return editor(state.owner);
-  return <main className="sb-hosted-gate sb-access-page" data-theme="dark" data-sb-tablet={tablet || undefined}
-    data-glisse-refraction={tablet ? 'off' : undefined}>
+  return <main className="sb-hosted-gate sb-access-page" data-theme="dark">
     <div className="sb-access-stage">
-      <div className="sb-access-backdrop" data-glisse-backdrop={tablet ? undefined : ''} aria-hidden="true"><div className="sb-access-dots" /></div>
+      <div className="sb-access-backdrop" data-glisse-backdrop="" aria-hidden="true"><div className="sb-access-dots" /></div>
       <Glass role="region" aria-labelledby="hosted-access-title" variant="regular" className="sb-hosted-gate-card sb-access-surface">
         <h1 id="hosted-access-title">Website Styleboard</h1>
         <p className="sb-access-detail">Open the cloud project or try the local Demo.</p>

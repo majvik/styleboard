@@ -1,50 +1,40 @@
-import type { ButtonHTMLAttributes, CSSProperties, KeyboardEvent, ReactNode } from 'react';
-import { Button, SegmentedControl } from 'glisse';
+import type { KeyboardEvent, ReactNode } from 'react';
+import { Button, SegmentedControl, type ButtonProps } from 'glisse';
 
 type Board = 'moodboard' | 'styleboard';
-const boards = [{value:'moodboard',label:'Moodboard'},{value:'styleboard',label:'Styleboard'}] as const;
+const boards: {value:Board;label:string}[] = [{value:'moodboard',label:'Moodboard'},{value:'styleboard',label:'Styleboard'}];
 
-type CompactButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & {
-  tablet: boolean; icon?: ReactNode; tint?: string;
-};
-
-export function CompactButton({tablet, icon, tint, children, className, style, type='button', ...props}: CompactButtonProps) {
-  if (!tablet) return <Button {...props} type={type} size="sm" className={className} icon={icon} tint={tint} style={style}>{children}</Button>;
-  // Glisse visual tokens, without mounting the material/spring runtime.
-  return <button {...props} type={type} className={['lg-button','sb-tablet-button',className].filter(Boolean).join(' ')}
-    data-icon={icon ? (children == null ? 'only' : '') : undefined}
-    style={tint ? {...style,'--sb-tablet-tint':tint} as CSSProperties : style}>
-    {icon}{children}
-  </button>;
+export function CompactButton({className, size = 'sm', ...props}: ButtonProps) {
+  return <Button {...props} size={size} className={['sb-compact-glisse',className].filter(Boolean).join(' ')} />;
 }
 
-function StaticBoards({value,onValueChange}:{value:Board;onValueChange:(value:Board)=>void}) {
-  function key(event: KeyboardEvent<HTMLDivElement>) {
-    const current = boards.findIndex(board => board.value === value);
-    const rtl = getComputedStyle(event.currentTarget).direction === 'rtl';
-    const offset = event.key === 'ArrowDown' || (rtl ? event.key === 'ArrowLeft' : event.key === 'ArrowRight') ? 1
-      : event.key === 'ArrowUp' || (rtl ? event.key === 'ArrowRight' : event.key === 'ArrowLeft') ? -1 : 0;
-    const index = event.key === 'Home' ? 0 : event.key === 'End' ? boards.length - 1
-      : offset ? (current + offset + boards.length) % boards.length : -1;
-    if (index < 0) return;
-    event.preventDefault();
-    event.currentTarget.querySelectorAll('button')[index]?.focus({preventScroll:true});
-    onValueChange(boards[index].value);
-  }
-  return <div className="sb-tablet-tabs" role="radiogroup" aria-label="Boards" onKeyDown={key}>
-    {boards.map(board => <button key={board.value} type="button" role="radio" aria-checked={board.value===value}
-      tabIndex={board.value===value ? 0 : -1} onClick={()=>onValueChange(board.value)}>{board.label}</button>)}
-  </div>;
-}
-
-export function CompactBoardControls({tablet, value, onValueChange, onReset, resetIcon, resetLabel, resetTooltip}: {
-  tablet:boolean; value:Board; onValueChange:(value:Board)=>void; onReset:()=>void;
+export function CompactBoardControls({value, onValueChange, onReset, resetIcon, resetLabel, resetTooltip}: {
+  value:Board; onValueChange:(value:Board)=>void; onReset:()=>void;
   resetIcon:ReactNode; resetLabel:string; resetTooltip?:string;
 }) {
+  // Glisse handles horizontal arrows, Home/End, native radio focus, presses
+  // and dragging. Teach its compact radio only the missing vertical/RTL keys.
+  function extraKeyboard(event: KeyboardEvent<HTMLDivElement>) {
+    const { key } = event;
+    const vertical = key === 'ArrowDown' || key === 'ArrowUp';
+    const rtl = (key === 'ArrowLeft' || key === 'ArrowRight')
+      && getComputedStyle(event.currentTarget).direction === 'rtl';
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || (!vertical && !rtl)) return;
+    const radios = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button[role="radio"]'));
+    const current = radios.indexOf(event.target as HTMLButtonElement);
+    if (current < 0 || radios.length !== boards.length) return;
+    const delta = key === 'ArrowDown' || key === 'ArrowLeft' ? 1 : -1;
+    const next = (current + delta + radios.length) % radios.length;
+    event.preventDefault();
+    event.stopPropagation();
+    radios[next].focus({preventScroll:true});
+    onValueChange(boards[next].value);
+  }
+
   return <>
-    {tablet ? <StaticBoards value={value} onValueChange={onValueChange} />
-      : <SegmentedControl className="sb-tabs" aria-label="Boards" items={[...boards]} value={value}
-          onValueChange={next=>{if(next==='moodboard'||next==='styleboard')onValueChange(next);}} size="sm" />}
-    <CompactButton tablet={tablet} icon={resetIcon} aria-label={resetLabel} data-tooltip={resetTooltip} onClick={onReset} />
+    <SegmentedControl className="sb-tabs sb-compact-glisse" aria-label="Boards" items={boards} value={value}
+      onValueChange={next=>{if(next==='moodboard'||next==='styleboard')onValueChange(next);}}
+      size="sm" onKeyDownCapture={extraKeyboard} />
+    <CompactButton icon={resetIcon} aria-label={resetLabel} data-tooltip={resetTooltip} onClick={onReset} />
   </>;
 }

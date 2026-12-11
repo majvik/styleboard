@@ -51,13 +51,21 @@
 .sb-review-tile video { object-fit: contain; }
 .sb-review-link, .sb-review-placeholder { display: flex; align-items: center; gap: .4rem; color: #c5c5c9; font-size: .82rem; }
 .sb-review-link { min-block-size: 2.6rem; padding: .45rem .85rem; background: #323235; border-radius: 999px; }
-.sb-review-approve {
-  position: absolute; z-index: 2; inset-block-start: .5rem; inset-inline-end: .5rem; inline-size: 2.625rem; block-size: 2.625rem;
+.sb-review-tile > .sb-review-approve {
+  position: absolute; z-index: 2; inset-block-start: .5rem; inset-inline-end: .5rem;
+}
+.sb-review-approve:not(.lg-button) {
+  inline-size: 2.625rem; block-size: 2.625rem;
   color: white; border-radius: 999px; background: rgb(15 16 18 / .75); backdrop-filter: blur(10px);
   border: 1px solid rgb(255 255 255 / .2); display: grid; place-items: center;
 }
-.sb-review-approve[aria-pressed="true"] { background: #074e35; border-color: #10b981; color: #c5fbea; }
-.sb-review-tile[data-pending] .sb-review-approve { border-style: dashed; }
+.sb-review-approve:not(.lg-button)[aria-pressed="true"] { background: #074e35; border-color: #10b981; color: #c5fbea; }
+.sb-review-tile[data-pending] .sb-review-approve:not(.lg-button) { border-style: dashed; }
+.sb-review-approve.lg-button[aria-pressed="true"][data-tint] {
+  --lg-glass: color-mix(in srgb, var(--lg-tint) 25%, transparent);
+  --lg-glass-active: color-mix(in srgb, var(--lg-tint) 39%, transparent);
+  color: #e5ffeb;
+}
 .sb-review-page button:focus-visible, .sb-review-page a:focus-visible { outline: 2px solid #d3dde8; outline-offset: -3px; }
 .sb-review-mobile-save { display: none; }
 @media (max-width: 1024px), (pointer: coarse) {
@@ -69,7 +77,7 @@
   .sb-review-compact-top {
     display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: .875rem;
   }
-  .sb-review-approve { min-inline-size: 44px; min-block-size: 44px; }
+  .sb-review-approve.lg-button { --lg-control-size: 44px; min-inline-size: 44px; min-block-size: 44px; }
   .sb-review-cards :is(button, a, video) {
     scroll-margin-block-start: calc(env(safe-area-inset-top, 0px) + 4.5rem);
     scroll-margin-block-end: var(--sb-review-bottom-reserve);

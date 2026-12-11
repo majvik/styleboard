@@ -91,38 +91,39 @@
   }
 }
 
-/* A static tablet surface uses Glisse's own sizes, text, fill and edge
-   tokens, without mounting its lens or button press animation. */
-.sb-tablet-tabs {
-  display: flex; gap: 2px; align-items: center; pointer-events: auto;
-  border-radius: 22px; background: var(--lg-surface);
-  box-shadow: inset 0 0 0 .5px var(--lg-surface-edge);
+/* The compact layout has no surface. Preserve each Glisse control's own rim,
+   backdrop filter and press; use an outline for keyboard focus, not a tap. */
+:is(.sb-compact-glisse.lg-button, .sb-compact-glisse .lg-tab) {
+  -webkit-tap-highlight-color: transparent;
 }
-.sb-tablet-tabs button {
-  min-inline-size: 91px; min-block-size: 44px; padding-inline: .65rem;
-  border-radius: 22px; font-size: 13px; color: var(--lg-foreground); transition: none;
+:is(.sb-compact-glisse.lg-button, .sb-compact-glisse .lg-tab, .sb-compact-glisse.lg-button.sb-tile-approve):focus:not(:focus-visible) {
+  outline: none;
 }
-.sb-tablet-tabs button[aria-checked="true"] {
-  background: var(--lg-segment-thumb); color: var(--lg-segment-label); font-weight: 500;
+:is(.sb-compact-glisse.lg-button, .sb-compact-glisse .lg-tab, .sb-compact-glisse.lg-button.sb-tile-approve):focus-visible {
+  outline: 2px solid var(--lg-foreground);
+  outline-offset: -3px;
 }
-.sb-tablet-button.lg-button {
-  --lg-control-size: 44px;
-  background: var(--lg-surface); color: var(--sb-tablet-tint, var(--lg-foreground));
-  box-shadow: inset 0 0 0 .5px var(--lg-surface-edge); transition: none;
+.sb-compact-glisse.lg-segmented :is(.lg-tab, .lg-tab-copy)[data-selected] { font-weight: 600; }
+.sb-compact-glisse.lg-button:is(.sb-mobile-board-save, .sb-review-mobile-save-button)[data-tint] {
+  --lg-glass: color-mix(in srgb, var(--lg-tint) 27%, transparent);
+  --lg-glass-active: color-mix(in srgb, var(--lg-tint) 42%, transparent);
+  color: #e5ffeb;
 }
-.sb-tile-hud .sb-tablet-button.sb-tile-approve[aria-pressed="true"] {
-  background: color-mix(in srgb, var(--lg-on) 24%, var(--lg-surface));
+.sb-compact-glisse.lg-button:is(.sb-mobile-board-save, .sb-review-mobile-save-button):disabled { opacity: .64; }
+@media (forced-colors: active) {
+  .sb-compact-glisse.lg-segmented .lg-tab[aria-checked="true"] {
+    forced-color-adjust: none;
+    background-color: Highlight;
+    color: HighlightText;
+  }
+  :is(.sb-compact-glisse.lg-button, .sb-compact-glisse .lg-tab, .sb-compact-glisse.lg-button.sb-tile-approve):focus-visible {
+    outline-color: CanvasText;
+  }
+  .sb-compact-glisse.lg-segmented .lg-tab[aria-checked="true"]:focus-visible { outline-color: HighlightText; }
 }
-[data-sb-tablet] :is(.lg-glass, .sb-review-approve) {
-  -webkit-backdrop-filter: none !important; backdrop-filter: none !important;
-  background-image: none !important;
-}
-[data-sb-tablet] .lg-glass[data-rim] {
-  box-shadow: inset 0 0 0 .5px var(--lg-surface-edge);
-}
-[data-sb-tablet] :is(.lg-glass, .lg-dialog-card, .sb-tile-media, .sb-review-approve) {
-  animation: none !important; transition: none !important;
-}
-[data-sb-tablet] :is(.lg-button.lg-glass, .lg-dialog-card) {
-  scale: none !important; translate: none !important; transform: none !important;
+@media (prefers-reduced-motion: reduce) {
+  .sb-compact-glisse.lg-button { scale: none !important; translate: none !important; }
+  .sb-compact-glisse.lg-button, .sb-compact-glisse.lg-button::after,
+  .sb-compact-glisse.lg-segmented :is(.lg-tab, .lg-segmented-thumb, .lg-tab-lens, .lg-tab-bar-glass)::before,
+  .sb-compact-glisse.lg-segmented :is(.lg-tab, .lg-segmented-thumb, .lg-tab-lens, .lg-tab-bar-glass) { transition: none; }
 }

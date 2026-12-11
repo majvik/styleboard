@@ -20,7 +20,7 @@ const code = ts.transpileModule(statement.getText(file), {
   compilerOptions: { target:ts.ScriptTarget.ES2022, jsx:ts.JsxEmit.React, module:ts.ModuleKind.CommonJS },
 }).outputText;
 function harness() {
-  const controls = [], staticControls = [];
+  const controls = [], compactControls = [];
   const Tile = runInNewContext(code + '\nTile;', {
     require, React, useState:React.useState, useRef:React.useRef, useEffect:React.useEffect, useLayoutEffect:React.useEffect, GRID:16,
     Button: props => {
@@ -29,8 +29,8 @@ function harness() {
       return React.createElement('button', button, icon);
     },
     CompactButton: props => {
-      staticControls.push(props);
-      const { tablet, tint, icon, ...button } = props;
+      compactControls.push(props);
+      const { size, tint, icon, ...button } = props;
       return React.createElement('button',button,icon);
     },
     StyleboardIcon: () => null, Hand: () => null, Skeleton: () => null,
@@ -45,30 +45,30 @@ function harness() {
     compactHudHostRef:{current:{}},inlineApproval:true,mediaAllowed:true,
     onApprove:id => approvals.push(id),
   };
-  return { controls, staticControls, approvals, render(overrides) {
-    controls.length = 0;staticControls.length = 0;
+  return { controls, compactControls, approvals, render(overrides) {
+    controls.length = 0;compactControls.length = 0;
     return renderToStaticMarkup(React.createElement(Tile,{...base,...overrides}));
   }, base };
 }
 
 test('tile mounts only one approval action on compact editor and preserves full desktop HUD', () => {
-  const {render, controls, staticControls, approvals, base} = harness();
+  const {render, controls, compactControls, approvals, base} = harness();
   const compact = render({compactEditor:true});
-  assert.deepEqual(controls.map(control => control['aria-label']), ['Approve item']);
+  assert.deepEqual(compactControls.map(control => control['aria-label']), ['Approve item']);
   assert.doesNotMatch(compact,/sb-resize-handle|sb-tile-swap-overlay|Copy media|Delete item|Pan media/);
-  controls[0].onClick();
+  compactControls[0].onClick();
   assert.deepEqual(approvals,['approved-card']);
   const approved = render({compactEditor:true,item:{...base.item,approved:true}});
   assert.match(approved,/aria-label="Unapprove item" aria-pressed="true"/);
   const small = render({compactEditor:true,compactHud:true,inlineApproval:false,approvalX:26,approvalY:58});
   assert.match(small,/sb-tile-approval-portal[^>]+style="left:26px;top:58px"/);
-  assert.deepEqual(controls.map(control => control['aria-label']), ['Approve item']);
+  assert.deepEqual(compactControls.map(control => control['aria-label']), ['Approve item']);
   assert.equal((render({compactEditor:true, selected:false, inlineApproval:false}).match(/<button/g)||[]).length,0);
   const tablet = render({compactEditor:true,tablet:true});
   assert.match(tablet,/aria-label="Approve item"/);
-  assert.equal(controls.length,0,'tablet never mounts the animated Glisse approval button');
-  assert.equal(staticControls.length,1);
-  staticControls[0].onClick();
+  assert.equal(controls.length,0,'no extra desktop controls on tablet');
+  assert.equal(compactControls.length,1);
+  compactControls[0].onClick();
   assert.deepEqual(approvals,['approved-card','approved-card']);
   const desktop = render({compactEditor:false});
   assert.match(desktop,/aria-label="Move tile"/);
@@ -78,13 +78,13 @@ test('tile mounts only one approval action on compact editor and preserves full 
 });
 
 test('compact tiles retain native media playback and link content without editor actions', () => {
-  const {render, controls, base} = harness();
+  const {render, compactControls, base} = harness();
   const video = render({compactEditor:true,item:{...base.item,kind:'video',url:'https://example.com/file.mp4'}});
   assert.match(video,/<video[^>]+controls=""[^>]+preload="none"/);
   const link = render({compactEditor:true,item:{...base.item,kind:'site',url:'https://example.com/site'}});
   assert.match(link,/<a class="sb-tile-content-link"[^>]+href="https:\/\/example\.com\/site"[^>]+noopener noreferrer/);
   assert.doesNotMatch(link,/sb-tile-open-original|sb-resize-handle|Copy media|Delete item/);
-  assert.deepEqual(controls.map(control => control['aria-label']), ['Approve item']);
+  assert.deepEqual(compactControls.map(control => control['aria-label']), ['Approve item']);
 });
 
 test('approval placement stays between independent glass plates and blocks stale edit gestures only', () => {

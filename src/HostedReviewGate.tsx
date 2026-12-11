@@ -298,10 +298,9 @@ function ScopedReview({ readKey, request }: Props) {
   </form>;
 
   if (gate !== 'ready' || !review) {
-    return <main className="sb-access-page sb-review-gate" data-theme="dark" data-sb-tablet={tablet || undefined}
-      data-glisse-refraction={tablet ? 'off' : undefined}>
+    return <main className="sb-access-page sb-review-gate" data-theme="dark">
       <div className="sb-access-stage">
-        <div className="sb-access-backdrop" data-glisse-backdrop={tablet ? undefined : ''} aria-hidden="true"><div className="sb-access-dots" /></div>
+        <div className="sb-access-backdrop" data-glisse-backdrop="" aria-hidden="true"><div className="sb-access-dots" /></div>
         <Glass role="region" aria-labelledby="hosted-review-title" variant="regular" className="sb-access-surface sb-review-box">
           <LockKeyhole size={21} strokeWidth={1.6} aria-hidden="true"/>
           <h1 id="hosted-review-title">{gate === 'closed' ? 'Review link unavailable' : 'Shared workspace'}</h1>
@@ -322,12 +321,11 @@ function ScopedReview({ readKey, request }: Props) {
   const canSaveApprovals = !busy && pending.length > 0;
   const selectBoard = (value: Board) => { setBoard(value); setActive(null); };
   const external = sheet.items.some(card => !card.privateMedia && !!publicShareMediaUrl(card.url));
-  return <main className="sb-review-page" data-theme="dark" data-sb-tablet={tablet || undefined}
-    data-glisse-refraction={tablet ? 'off' : undefined}>
+  return <main className="sb-review-page" data-theme="dark" data-sb-tablet={tablet || undefined}>
     <EditorTooltips/>
     <div className="sb-review-top">
       {compact ? <div className="sb-review-compact-top" role="toolbar" aria-label="Review controls">
-        <CompactBoardControls tablet={tablet} value={board} onValueChange={selectBoard}
+        <CompactBoardControls value={board} onValueChange={selectBoard}
           resetIcon={<RotateCcw size={16} strokeWidth={1.5} aria-hidden="true"/>} resetLabel="Reset"
           resetTooltip="Reset requires editor access" onReset={requestEditor} />
       </div> : <Glass variant="clear" className="sb-toolbar-material sb-review-chrome" data-glisse-refraction="off">
@@ -352,20 +350,21 @@ function ScopedReview({ readKey, request }: Props) {
       {sheet.items.map((card, index) => {
         const draft = pending.some(item => same(item, ref(board, card)));
         const label = card.approved ? 'Approved. Editor access required to change' : draft ? 'Undo approval' : 'Approve';
+        const approve = {className:'sb-review-approve', 'aria-label':label + ' · ' + card.kind + ' ' + (index + 1),
+          'aria-pressed':!!card.approved || draft, 'data-tooltip':label, disabled:busy, onClick:() => toggle(card)};
+        const icon = draft ? <Undo2 size={17} aria-hidden="true"/> : <Check size={18} aria-hidden="true"/>;
         return <article key={signature(ref(board, card))} className="sb-review-tile" data-approved={!!card.approved || draft}
           data-pending={draft || undefined} style={{ '--sb-card-aspect': card.gw / card.gh } as CSSProperties}
           onFocus={() => setActive(card.id)} onPointerDown={() => setActive(card.id)}>
           <ReviewMedia key={readEpoch} card={card}
             allowPrivate={review.includePrivateMedia === true} onRefresh={() => void perform('review-read')} />
-          <button className="sb-review-approve" type="button" aria-label={label + ' · ' + card.kind + ' ' + (index + 1)}
-            aria-pressed={!!card.approved || draft} data-tooltip={label} disabled={busy} onClick={() => toggle(card)}>
-            {draft ? <Undo2 size={17} aria-hidden="true"/> : <Check size={18} aria-hidden="true"/>}
-          </button>
+          {compact ? <CompactButton {...approve} icon={icon} tint={approve['aria-pressed'] ? 'var(--lg-on)' : undefined}/>
+            : <button type="button" {...approve}>{icon}</button>}
         </article>;
       })}
     </section>
     {compact && <div className="sb-review-mobile-save" role="group" aria-label="Save review">
-      <CompactButton tablet={tablet} className="sb-review-mobile-save-button" aria-label="Save review approvals"
+      <CompactButton className="sb-review-mobile-save-button" aria-label="Save review approvals"
         disabled={!canSaveApprovals} onClick={saveApprovals} tint="var(--lg-on)">Save</CompactButton>
     </div>}
     {/* Mount this form only when open. No idle rehearse pass, and no marked

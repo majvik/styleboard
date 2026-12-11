@@ -59,9 +59,13 @@ test('bare controls have no shared surface; only phone Save spans safe width and
   for (const rule of [tablet,declarations(reviewCss,mobile,reviewSave)]) {
     for (const property of ['background','border','box-shadow','backdrop-filter']) assert.ok(!rule.has(property));
   }
-  const tabletEffects=declarations(authorCss,null,'[data-sb-tablet] :is(.lg-glass, .sb-review-approve)');
-  assert.equal(tabletEffects.get('backdrop-filter'),'none');
-  assert.equal(declarations(authorCss,null,'[data-sb-tablet] :is(.lg-glass, .lg-dialog-card, .sb-tile-media, .sb-review-approve)').get('animation'),'none');
+  authorCss.walkRules(rule=>{
+    if (rule.selector.includes('[data-sb-tablet]')) {
+      assert.doesNotMatch(rule.selector,/\.lg-glass/,'tablet should only select dock layout, not disable material');
+      rule.walkDecls(d=>assert.notEqual(d.prop,'backdrop-filter'));
+    }
+  });
+  assert.doesNotMatch(app,/data-glisse-refraction=\{tablet/);
   assert.match(app,/data-glisse-backdrop=\{tablet \? undefined : ''\}/);
   assert.equal(declarations(reviewCss,mobile,'.sb-review-page').get('padding-block-end'),'var(--sb-review-bottom-reserve)');
   assert.equal(declarations(reviewCss,mobile,'.sb-review-cards :is(button, a, video)').get('scroll-margin-block-end'),
@@ -89,7 +93,8 @@ test('small screens replace shortcut hints without adding editor controls or cha
   const mobileSave=review.match(/<div[^>]*sb-review-mobile-save[^>]*>[\s\S]+?<\/div>/)?.[0];
   assert.match(mobileSave,/onClick=\{saveApprovals\}/);
   assert.doesNotMatch(mobileSave,/requestEditor|Approve.*Unapprove/);
-  assert.match(review,/className="sb-review-approve"[\s\S]+?onClick=\{\(\) => toggle\(card\)\}/);
+  assert.match(review,/className:'sb-review-approve'[\s\S]+?onClick:\(\) => toggle\(card\)/);
+  assert.match(review,/\{compact \? <CompactButton \{\.\.\.approve\} icon=\{icon\}/);
 });
 
 test('both visible compact plates are measured, including a wrapped top, without changing desktop HUD bounds', () => {
@@ -126,4 +131,25 @@ test('both visible compact plates are measured, including a wrapped top, without
   const empty=declarations(authorCss,mobile,'.sb-app .sb-board-empty-overlay');
   assert.match(empty.get('inset-block-start'),/--sb-frame-top/);
   assert.match(empty.get('inset-block-end'),/--sb-frame-bottom-edge/);
+});
+
+test('compact Glisse leaves selection as a thumb and gives keyboard one focus outline, including forced colors', () => {
+  const control = ':is(.sb-compact-glisse.lg-button, .sb-compact-glisse .lg-tab, .sb-compact-glisse.lg-button.sb-tile-approve)';
+  const focused = control + ':focus-visible';
+  assert.equal(declarations(authorCss,null,':is(.sb-compact-glisse.lg-button, .sb-compact-glisse .lg-tab)').get('-webkit-tap-highlight-color'),'transparent');
+  assert.equal(declarations(authorCss,null,control + ':focus:not(:focus-visible)').get('outline'),'none');
+  assert.equal(declarations(authorCss,null,focused).get('outline'),'2px solid var(--lg-foreground)');
+  assert.equal(declarations(authorCss,null,focused).get('outline-offset'),'-3px');
+  assert.equal(declarations(authorCss,'(forced-colors: active)',focused).get('outline-color'),'CanvasText');
+  const selected = '.sb-compact-glisse.lg-segmented .lg-tab[aria-checked="true"]';
+  assert.equal(declarations(authorCss,'(forced-colors: active)',selected).get('background-color'),'Highlight');
+  assert.equal(declarations(authorCss,'(forced-colors: active)',selected + ':focus-visible').get('outline-color'),'HighlightText');
+  assert.equal(declarations(authorCss,'(prefers-reduced-motion: reduce)','.sb-compact-glisse.lg-button').get('scale'),'none');
+  authorCss.walkRules(rule=>{
+    if (!rule.selector.includes('.sb-compact-glisse')) return;
+    rule.walkDecls(/^(backdrop-filter|box-shadow|outline)/,d=>{
+      assert.ok(d.prop==='outline' || d.prop.startsWith('outline-'),'vendor optical styling is not overridden');
+      assert.match(rule.selector,/:focus/,'selection alone never gains a focus outline');
+    });
+  });
 });

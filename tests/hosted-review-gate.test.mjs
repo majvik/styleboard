@@ -243,7 +243,7 @@ test('media policy, icon Reset, touch targets and phone-width chrome remain scop
   assert.ok(ui.all().some(n=>n.type==='Glass' && n.props?.className?.includes('sb-review-chrome')));
   assert.match(css,/width: fit-content/);
   assert.match(css,/@media \(max-width: 600px\)[\s\S]*?sb-review-mobile-save\s+\.sb-review-mobile-save-button \{ inline-size: 100%/);
-  assert.match(css,/sb-review-approve \{[\s\S]*?inline-size: 2\.625rem/);
+  assert.match(css,/sb-review-approve:not\(\.lg-button\) \{[\s\S]*?inline-size: 2\.625rem/);
   assert.doesNotMatch(source,/localStorage|sessionStorage|indexedDB|\.innerHTML|<iframe/);
 });
 
@@ -252,14 +252,18 @@ test('both compact modes keep the bare lower Save and the same version-bound Rev
   for (const tablet of [true,false]) {
     const ui=mount({'review-save':body=>({revision:4,approved:body.approvals,alreadyApproved:[],skipped:[]})},readKey,{compact:true,tablet});
     await ui.flush(); await ui.click('Review');
-    assert.equal(ui.find('CompactBoardControls').props.tablet,tablet);
+    assert.ok(ui.find('CompactBoardControls'));
+    assert.equal(ui.find('main').props['data-sb-tablet'],tablet || undefined);
     assert.equal(ui.all().some(n=>n.type==='Glass' && n.props?.className?.includes('sb-review-chrome')),false);
     const bottom=ui.all().find(n=>n.props?.['aria-label']==='Save review');
     assert.equal(bottom.type,'div');
-    assert.equal(bottom.props.children.props.tablet,tablet);
+    assert.equal(bottom.props.children.type,'CompactButton');
     assert.equal(bottom.props.children.props.disabled,true);
     assert.equal(ui.find('button','Save'),undefined);
+    assert.equal(ui.find('button','Approve ·'),undefined);
+    assert.equal(ui.find('CompactButton','Approve ·').props['aria-pressed'],false);
     await ui.click('Approve ·');
+    assert.equal(ui.find('CompactButton','Undo approval').props['aria-pressed'],true);
     await ui.click('Save review approvals');
     assert.deepEqual(ui.calls.at(-1),{action:'review-save',payload:{approvals:[
       {board:'moodboard',id:'first',version:'first-immutable-version'},

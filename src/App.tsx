@@ -2571,18 +2571,18 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
 
   return (
     <div className="sb-app bg-black text-neutral-200 select-none" data-theme="dark"
-      data-sb-tablet={tablet || undefined} data-glisse-refraction={tablet ? 'off' : undefined}
+      data-sb-tablet={tablet || undefined}
       style={chromeFrame ? { '--sb-frame-top': `${chromeFrame.y}px`,
         '--sb-frame-bottom-edge': `${chromeFrame.y + chromeFrame.height}px` } as React.CSSProperties : undefined}>
       <div className="sb-editor-chrome">
         <div ref={mobileTopChromeRef} className="sb-mobile-board-controls sb-mobile-board-top"
           role="toolbar" aria-label="Board controls">
-          {compactEditor && <CompactBoardControls tablet={tablet} value={board} onValueChange={switchBoard}
+          {compactEditor && <CompactBoardControls value={board} onValueChange={switchBoard}
             resetIcon={<StyleboardIcon name="reset"/>} resetLabel="Reset artboard view" onReset={resetView} />}
         </div>
         <div ref={mobileBottomChromeRef} className="sb-mobile-board-controls sb-mobile-board-bottom"
           role="group" aria-label="Save board">
-          {compactEditor && <CompactButton tablet={tablet} className="sb-mobile-board-save" disabled={hostedBusy}
+          {compactEditor && <CompactButton className="sb-mobile-board-save" disabled={hostedBusy}
             aria-label={saveLabel} onClick={saveExplicit} tint="var(--lg-on)">Save</CompactButton>}
         </div>
         <Glass className="sb-toolbar-material sb-shell-corner sb-shell-corner-left" variant="clear">
@@ -2685,6 +2685,8 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
         </div>
       </div>
 
+      {/* Keep the tablet artboard unmarked: actual Glisse controls use
+          their local material without sampling the whole viewport. */}
       <div
         ref={containerRef}
         className="sb-canvas-viewport"
@@ -2745,7 +2747,6 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
                 selected={isSelected}
                 swapTarget={!compactEditor && swapTargetId === it.id}
                 compactEditor={compactEditor}
-                tablet={tablet}
                 inlineApproval={approval?.inline === true}
                 approvalX={approval?.anchor?.x}
                 approvalY={approval?.anchor?.y}
@@ -2931,7 +2932,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
 
 const Tile = React.memo(function Tile({
   item, mediaScope, tileStorage, displayWidth, displayHeight, onDelete, onApprove, onMediaView, spaceHeld, ctrlHeld, isMoodboard,
-  selected, swapTarget, compactEditor, tablet, inlineApproval, approvalX, approvalY,
+  selected, swapTarget, compactEditor, inlineApproval, approvalX, approvalY,
   compactHud, canResize, compactHudAnchor, compactHudHostRef, notify,
   mediaAllowed, mediaActive, onActiveMediaChange, onSelect, onStartResize, onStartSwap
 }: {
@@ -2947,7 +2948,6 @@ const Tile = React.memo(function Tile({
   selected: boolean;
   swapTarget: boolean;
   compactEditor: boolean;
-  tablet: boolean;
   inlineApproval: boolean;
   approvalX?: number;
   approvalY?: number;
@@ -3180,7 +3180,7 @@ const Tile = React.memo(function Tile({
   const approvalProps = { className:'sb-tile-hud-button sb-tile-approve', tint:'#30d158',
     icon:<StyleboardIcon name="check" />, 'aria-label':item.approved ? 'Unapprove item' : 'Approve item',
     'aria-pressed':item.approved, 'data-tooltip':item.approved ? 'Unapprove' : 'Approve', onClick:()=>onApprove(item.id) };
-  const approvalButton = tablet ? <CompactButton tablet {...approvalProps} /> : <Button size="md" {...approvalProps} />;
+  const approvalButton = compactEditor ? <CompactButton size="md" {...approvalProps} /> : <Button size="md" {...approvalProps} />;
   const approvalPortal = compactEditor && !inlineApproval && selected && approvalX !== undefined && approvalY !== undefined;
   const portalKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
     const buttons = event.currentTarget.querySelectorAll('button:not(:disabled)');

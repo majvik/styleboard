@@ -45,44 +45,54 @@ test('tablet stays inside existing compact while excluding phone, and unregister
   assert.equal(listeners.size,0);
 });
 
-test('real controls keep native Glisse on phones and do not mount visual runtime on tablets', () => {
-  const props={value:'moodboard',onValueChange(){},onReset(){},resetIcon:React.createElement('svg'),resetLabel:'Reset'};
-  const tablet=renderToStaticMarkup(React.createElement(controls.CompactBoardControls,{...props,tablet:true}));
-  assert.match(tablet,/role="radiogroup"/);
-  assert.match(tablet,/role="radio" aria-checked="true" tabindex="0">Moodboard/);
-  assert.match(tablet,/role="radio" aria-checked="false" tabindex="-1">Styleboard/);
-  assert.match(tablet,/aria-label="Reset"[^>]*lg-button sb-tablet-button[^>]*data-icon="only"/);
-  assert.doesNotMatch(tablet,/lg-glass|lg-segmented-thumb|lg-tab-lens/);
-  const phone=renderToStaticMarkup(React.createElement(controls.CompactBoardControls,{...props,tablet:false}));
-  assert.match(phone,/lg-tab-lens/);
-  assert.match(phone,/aria-label="Reset"/);
-  const saving=renderToStaticMarkup(React.createElement(controls.CompactButton,{tablet:true,disabled:true,tint:'var(--lg-on)'},'Save'));
-  assert.match(saving,/<button[^>]*disabled/);
-  assert.doesNotMatch(saving,/lg-glass/);
+test('the compact controls are the official Glisse material and have real radio/disabled semantics', () => {
+  const selected = [];
+  let resets = 0;
+  const props={value:'moodboard',onValueChange:value=>selected.push(value),onReset(){resets++;},resetIcon:React.createElement('svg'),resetLabel:'Reset'};
+  const html=renderToStaticMarkup(React.createElement(controls.CompactBoardControls,props));
+  assert.match(html,/role="radiogroup"[^>]+lg-segmented sb-tabs sb-compact-glisse/);
+  assert.match(html,/role="radio"[^>]*aria-checked="true" tabindex="0"/);
+  assert.match(html,/role="radio"[^>]*aria-checked="false" tabindex="-1"/);
+  assert.match(html,/lg-glass lg-tab-bar-glass/);
+  assert.match(html,/lg-segmented-thumb/);
+  assert.match(html,/lg-glass lg-tab-lens/);
+  assert.match(html,/lg-glass lg-button sb-compact-glisse[^>]*data-icon="only"[^>]*aria-label="Reset"/);
+  assert.doesNotMatch(html,/sb-tablet-(tabs|button)|data-glisse-refraction="off"/);
+  const saving=renderToStaticMarkup(React.createElement(controls.CompactButton,{disabled:true,tint:'var(--lg-on)'},'Save'));
+  assert.match(saving,/<button[^>]*lg-glass lg-button sb-compact-glisse[^>]*disabled/);
+  const [tabs, reset] = controls.CompactBoardControls(props).props.children;
+  tabs.props.onValueChange('styleboard');
+  tabs.props.onValueChange('unsupported');
+  reset.props.onClick();
+  assert.deepEqual(selected,['styleboard']);
+  assert.equal(resets,1);
 });
 
-test('tablet board radios handle keyboard arrows, Home, End and RTL; unrelated keys are native', () => {
+test('compact Glisse radios extend vendor keyboard directions without double activation', () => {
   const oldGetStyle=globalThis.getComputedStyle;
   let direction='ltr';
   globalThis.getComputedStyle=()=>({direction});
   try {
-    let chosen,focused;
-    const group=controls.CompactBoardControls({tablet:true,value:'moodboard',onValueChange:value=>{chosen=value;},
+    const chosen=[];
+    let focused;
+    const tabs=controls.CompactBoardControls({value:'moodboard',onValueChange:value=>chosen.push(value),
       onReset(){},resetIcon:React.createElement('svg'),resetLabel:'Reset'}).props.children[0];
-    const staticGroup=group.type(group.props);
-    const keys = (key) => {
-      let prevented=false;
-      const result=staticGroup.props.onKeyDown({key,preventDefault(){prevented=true;},currentTarget:{querySelectorAll:()=>[
-        {focus(){focused='moodboard';}},{focus(){focused='styleboard';}}
-      ]}});
-      return [prevented,focused,chosen];
+    const buttons=['moodboard','styleboard'].map(name=>({focus(options){focused=name;assert.equal(options.preventScroll,true);}}));
+    const keys=(key,index=0,shiftKey=false)=>{
+      let prevented=false, stopped=false;
+      tabs.props.onKeyDownCapture({key,target:buttons[index],shiftKey,
+        preventDefault(){prevented=true;},stopPropagation(){stopped=true;},currentTarget:{querySelectorAll:()=>buttons}});
+      return [prevented,stopped,focused,chosen.at(-1)];
     };
-    assert.deepEqual(keys('Tab'),[false,undefined,undefined]);
-    assert.deepEqual(keys('ArrowRight'),[true,'styleboard','styleboard']);
-    assert.deepEqual(keys('Home'),[true,'moodboard','moodboard']);
-    assert.deepEqual(keys('End'),[true,'styleboard','styleboard']);
+    assert.deepEqual(keys('Tab'),[false,false,undefined,undefined]);
+    assert.deepEqual(keys('ArrowRight'),[false,false,undefined,undefined],'vendor handles horizontal LTR arrows');
+    assert.deepEqual(keys('Home'),[false,false,undefined,undefined],'vendor handles Home/End');
+    assert.deepEqual(keys('ArrowDown'),[true,true,'styleboard','styleboard']);
+    assert.deepEqual(keys('ArrowUp',1),[true,true,'moodboard','moodboard']);
     direction='rtl';
-    assert.deepEqual(keys('ArrowLeft'),[true,'styleboard','styleboard']);
+    assert.deepEqual(keys('ArrowLeft'),[true,true,'styleboard','styleboard']);
+    assert.deepEqual(keys('ArrowLeft',0,true),[false,false,'styleboard','styleboard']);
+    assert.equal(chosen.length,3);
   } finally {
     if(oldGetStyle===undefined)delete globalThis.getComputedStyle;
     else globalThis.getComputedStyle=oldGetStyle;
