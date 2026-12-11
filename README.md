@@ -26,6 +26,10 @@ Vite проксирует запросы `/api` к локальным Netlify Fu
 
 Перед релизом запусти `npm test`, `npm run typecheck` и `npm run build`.
 
+## Известные проблемы
+
+- **Styleboard → Export:** по сообщению пользователя, экспорт не работает. Ожидается скачивание `design.md` с одобренными HTTP(S)-референсами из Styleboard. Фактическое скачивание не проверено; причина пока не установлена.
+
 ## Cloudflare storage setup
 
 The API uses Cloudflare R2 for image/video objects and D1 for board records. It has no Supabase or PostgreSQL runtime fallback. Add these server-side variables to `.env` and Netlify Functions:
