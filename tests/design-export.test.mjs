@@ -153,6 +153,7 @@ test('actual export button function sends only after consent and cannot retry a 
     itemsRef: { current: [card('offscreen', 'idb://media', 'image', { gy: 120 }), card('link', 'https://link.example/site', 'site')] },
     canvasByBoardRef: { current: { styleboard: { w: 3840, h: 3840 } } }, exportFileRef: { current: null },
     showToast: msg => notices.push(msg), setExportingBoard() {},
+    workspaceLive: { current: true }, askEditor: async () => consent ? 'confirmed' : null,
     effectiveMediaKind: item => item.kind, hasApprovedStyleboardReferences, makeExportZip, collectStyleboardExport,
     styleboardArchiveEntries, designMode: 'design', setDesignStatus: status => {
       if (status.state === 'daily') ctx.designMode = 'archive';

@@ -2,13 +2,13 @@ import type { StyleboardArchiveEntry } from './design-export';
 
 export type DesignStatus = {
   state: 'connect' | 'ready' | 'disabled' | 'daily' | 'rate' | 'busy' | 'unavailable' | 'generated';
-  provider?: string; retryAt?: number; markdown?: string;
+  connected?: boolean; provider?: string; retryAt?: number; markdown?: string;
 };
 type Preview = { id: string; path: string; data: string };
 export const DESIGN_PREVIEW_LIMIT = 24;
 const maxFrameChars = 32_000;
 
-export async function designAiRequest(op: 'status' | 'start' | 'generate', options?: { previews?: Preview[] }, fetcher = fetch) {
+export async function designAiRequest(op: 'status' | 'start' | 'generate' | 'disconnect', options?: { previews?: Preview[] }, fetcher = fetch) {
   const request = op === 'status' ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(op === 'generate' ? { consent: true, previews: options?.previews } : {}) };
   const response = await fetcher('/api?op=design-' + op, { ...request, credentials: 'same-origin', cache: 'no-store',

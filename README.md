@@ -26,6 +26,12 @@ Vite проксирует запросы `/api` к локальным Netlify Fu
 
 Перед релизом запусти `npm test`, `npm run typecheck` и `npm run build`.
 
+## Projects and Settings
+
+Open Projects from the folder button at top left. Projects group independent workspaces, and unfiled ones appear under Workspaces. Pin and rename either, move a workspace between folders, search by name, or restore a workspace from Archive. Removing a folder keeps its workspaces. Within every workspace, the two boards, their artboard sizes and the last view stay separate. New workspaces are stored on this device; permanent deletion removes that workspace’s local snapshots and view, not cloud data or shared cached media. The protected Shared workspace continues to use the original cloud boards. Upgrading the previous project list keeps the existing boards under their original names without copying media.
+
+Open the round Settings button at top right to connect or disconnect your OpenRouter account and find the owner’s Netlify environment-variable setup. Sign-in itself does not send media.
+
 ## Styleboard export
 
 Approve the cards you want, then use the download button. It covers the whole board, not just the viewport.

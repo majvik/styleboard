@@ -1,4 +1,15 @@
 import { placeStyleboardTile, placeTile } from './placement';
+import { PROJECT_CATALOG_KEY, PROJECT_TOMBSTONE_PREFIX, SHARED_PROJECT, WORKSPACE_VIEW_KEY, hasOpenWorkspace, loadProjectCatalog, loadWorkspaceView, newProjectId, newWorkspaceId, projectStorageKey,
+  recordProjectAction, saveProjectValue, type ProjectAction, type ProjectCatalog, type WorkspaceView } from './projects';
+import { ProjectPanel, type ProjectCommand } from './ProjectPanel';
+import { ProjectShareDialog } from './ProjectShareDialog';
+import { ProjectShareViewer } from './ProjectShareViewer';
+import { ProjectShareError, type ProjectShareRecord, prepareProjectShare, readProjectShareRoute, publishProjectShare,
+  getProjectShareRecord, saveProjectShareRecord, revokeProjectShare, removeProjectShareRecord } from './project-share';
+import { useEditorDialog } from './EditorDialog';
+import { EditorTooltips } from './EditorTooltips';
+import { OpenRouterSettings } from './OpenRouterSettings';
+import { ReactiveDots } from './ReactiveDots';
 import { CANVAS_RATIO, MAX_ARTBOARD_SIDE, canvasFromCloud, canvasToCloud, containingCanvas, fitsCanvas,
   mergeCanvasSizes, needsModernArtboard, proportionalSize, sameCanvasSize, validCanvasSize, type CanvasSize } from './editor-artboard';
 import { createPortal } from 'react-dom';
@@ -10,6 +21,7 @@ import { useVisibleTiles } from './useVisibleTiles';
 import { ViewportOverview } from './ViewportOverview';
 import { screenToWorld, worldToScreen, zoomAtScreenPoint } from './viewport-engine';
 import { computeResizeDraft, type Dir } from './resize';
+import { isStageControl, wantsStagePan } from './stage-pointer';
 import React, { useEffect, useRef, useState, useLayoutEffect } from "react";
 import { remoteLoad, remotePoll, remoteSave, remoteSaveNow, remoteSetupStatus, uploadBlobToS3,
   type ArtboardDimensions, type RemoteSaveError, type RemoteSavedResult, type RemoteSaveOptions } from './remote';
@@ -18,8 +30,8 @@ import { mergeBoardItems } from './collaboration';
 import { collectStyleboardExport, hasApprovedStyleboardReferences, requestStyleboardZipDownload, styleboardArchiveEntries } from './design-export';
 import { designAiRequest, designAuthDestination, designButtonMode, prepareDesignPreviews, type DesignStatus } from './styleboard-ai';
 import { makeExportZip } from './export-zip';
-import { Check, ChevronDown, ClipboardPaste, Combine, Copy, Download, Hand, ImagePlus, Link2, Minus, Move, Plus, RotateCcw, Settings2, Shuffle, Trash2, X, ZoomIn, ZoomOut } from 'lucide-react';
-import { Button, Glass, Input, Progress, SegmentedControl, Spinner, Toolbar } from 'glisse';
+import { Check, ChevronDown, ClipboardPaste, Combine, Copy, Download, Folder, Hand, ImagePlus, Link2, Minus, Move, Plus, RotateCcw, Settings2, Shuffle, Trash2, X, ZoomIn, ZoomOut } from 'lucide-react';
+import { Button, Glass, Input, Modal, Progress, SegmentedControl, Spinner, Toolbar } from 'glisse';
 /**
  * Website Styleboard — Local (React + TS + Tailwind)
  * - Two boards (Moodboard / Styleboard)
@@ -80,9 +92,9 @@ const R_MAX = 16 / 9;  // 1.7777…  (не шире чем 16:9)
 const MIN_ARTBOARD_SIDE = 1_000;
 type BoardSnapshot = { items: SBItem[]; canvas: CanvasSize };
 
-function loadCanvasSize(board: BoardKey, fallback: CanvasSize): CanvasSize {
+function loadCanvasSize(board: BoardKey, fallback: CanvasSize, projectId: string): CanvasSize {
   try {
-    const saved = JSON.parse(localStorage.getItem('sb:canvas:' + board) || 'null');
+    const saved = JSON.parse(localStorage.getItem(projectStorageKey(projectId, 'sb:canvas:' + board)) || 'null');
     if (saved && !saved.version) {
       const wasDefault = board === 'moodboard'
         ? saved.w === 1920 && saved.h === 1080
@@ -262,16 +274,16 @@ async function validateUrl(u: string): Promise<boolean> {
 
 function round2(n:number){ return Math.round(n*100)/100 }
 
-function loadBoard(key: BoardKey): SBItem[] {
+function loadBoard(key: BoardKey, projectId: string): SBItem[] {
   try {
-    const raw = localStorage.getItem(`styleboard:${key}`);
+    const raw = localStorage.getItem(projectStorageKey(projectId, `styleboard:${key}`));
     if (!raw) return [];
     const arr = JSON.parse(raw);
     return Array.isArray(arr) ? arr : [];
   } catch { return []; }
 }
-function saveBoard(key: BoardKey, items: SBItem[]) {
-  try { localStorage.setItem(`styleboard:${key}`, JSON.stringify(items)); } catch {}
+function saveBoard(key: BoardKey, items: SBItem[], projectId: string) {
+  return saveProjectValue(localStorage, projectId, `styleboard:${key}`, JSON.stringify(items));
 }
 
 // Only viewport bounds expand to show saved placements. Loading should never edit
@@ -375,14 +387,6 @@ const IDB_VERSION = 2; // ← чтобы не «даунгрейдить» су�
 type SBMediaRow = { id: string; blob: Blob; mime: string; createdAt: number };
 
 // helper для полного удаления БД (используем при ?sb=clear)
-function idbDrop(): Promise<void> {
-  return new Promise((resolve) => {
-    const del = indexedDB.deleteDatabase(IDB_NAME);
-    del.onsuccess = () => resolve();
-    del.onerror = () => resolve(); // игнорируем сбой — нам важна идемпотентность
-    del.onblocked = () => resolve();
-  });
-}
 
 function idbOpen(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -792,9 +796,25 @@ function useTileHandler<A extends unknown[], R>(handler: (...args: A) => R) {
   return React.useCallback((...args: A) => ref.current(...args), []);
 }
 
-function AppInner() {
-  const [board, setBoard] = useState<BoardKey>(() => new URLSearchParams(location.search).has('styleboardAi') ? 'styleboard' : 'moodboard');
-  const [items, setItems] = useState<SBItem[]>(() => loadBoard(board));
+type WorkspaceProps = {
+  catalog: ProjectCatalog; projectId: string; projectsOpen: boolean;
+  onProjectsOpen: (open: boolean) => void; onProjectAction: (action: ProjectAction) => boolean;
+};
+function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectAction }: WorkspaceProps) {
+  const cloudEnabled = projectId === SHARED_PROJECT;
+  const { ask: askEditor, element: editorDialog } = useEditorDialog();
+  const projectsButtonRef = useRef<HTMLButtonElement>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [projectEditor, setProjectEditor] = useState<{ id: string; name: string } | null>(null);
+  const editingProject = projectEditor && catalog.projects.find(project => project.id === projectEditor.id);
+  const [sharing, setSharing] = useState<{ projectId: string; name: string; current: ProjectShareRecord | null;
+    draft: (ReturnType<typeof prepareProjectShare> & { ids: string[]; includesShared: boolean }) | null } | null>(null);
+  const [settingsBusy, setSettingsBusy] = useState(false);
+  const workspaceLive = useRef(true);
+  useEffect(() => { workspaceLive.current = true; return () => { workspaceLive.current = false; }; }, []);
+  const [savedView] = useState(() => loadWorkspaceView(localStorage, projectId));
+  const [board, setBoard] = useState<BoardKey>(() => new URLSearchParams(location.search).has('styleboardAi') ? 'styleboard' : savedView.board);
+  const [items, setItems] = useState<SBItem[]>(() => loadBoard(board, projectId));
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [activeMediaId, setActiveMediaId] = useState<string | null>(null);
   const onActiveMediaChange = React.useCallback((id: string, active: boolean) => {
@@ -869,11 +889,16 @@ function AppInner() {
   }
 
   async function addImageBlob(blob: Blob) {
+    const importBoard = boardRef.current;
+    const importEpoch = boardSelectionEpochRef.current;
+    const stillCurrent = () => workspaceLive.current && boardRef.current === importBoard
+      && boardSelectionEpochRef.current === importEpoch;
     const mediaKind: ItemKind = blob.type.startsWith('image/') ? 'image' : blob.type.startsWith('video/') ? 'video' : 'site';
     if (mediaKind === 'site') { showToast('Choose an image or video file', 'err'); return; }
     const objectUrl = URL.createObjectURL(blob);
     const dim = mediaKind === 'image' ? await probeImageFromBlob(blob) : await probeVideo(objectUrl);
     URL.revokeObjectURL(objectUrl);
+    if (!stillCurrent()) return;
     const { gw, gh } = cellsFromPxNoCrop(dim.w, dim.h);
     
     let url: string;
@@ -883,14 +908,15 @@ function AppInner() {
       return;
     }
     
-    if (remoteReadyRef.current && passRef.current) {
-      const { publicUrl } = await uploadBlobToS3(board, id, blob, passRef.current);
+    if (cloudEnabled && remoteReadyRef.current && passRef.current) {
+      const { publicUrl } = await uploadBlobToS3(importBoard, id, blob, passRef.current);
       url = publicUrl;
     } else {
       const idbId = await idbPutBlob(blob);
       url = IDB_URL_PREFIX + idbId;
     }
 
+    if (!stillCurrent()) return;
     setItemsUndo(prev => {
       const curBoard = boardRef.current;
       const curW = WRef.current, curH = HRef.current;
@@ -1076,12 +1102,33 @@ function AppInner() {
   }, [board]); // ← теперь хэндлер перевешивается при смене борда
 
   const [cameraByBoard, setCameraByBoard] = useState<Record<BoardKey, BoardCamera>>(() => ({
-    moodboard:  { scale: 1, tx: 0, ty: 0 },
-    styleboard: { scale: 1, tx: 0, ty: 0 },
+    moodboard: savedView.cameras.moodboard ?? { scale: 1, tx: 0, ty: 0 },
+    styleboard: savedView.cameras.styleboard ?? { scale: 1, tx: 0, ty: 0 },
   }));
   const cameraRef = useRef(cameraByBoard);
-  const initializedCameraRef = useRef<Record<BoardKey, boolean>>({ moodboard: false, styleboard: false });
+  const initializedCameraRef = useRef<Record<BoardKey, boolean>>({
+    moodboard: Boolean(savedView.cameras.moodboard), styleboard: Boolean(savedView.cameras.styleboard),
+  });
   const initialStyleboardEmptyRef = useRef(false);
+  const lastSavedViewRef = useRef(JSON.stringify(savedView));
+  const saveWorkspaceView = React.useCallback(() => {
+    const cameras: WorkspaceView['cameras'] = {};
+    if (initializedCameraRef.current.moodboard) cameras.moodboard = cameraRef.current.moodboard;
+    // Do not preserve the temporary framing that waits for the first real Styleboard content.
+    if (initializedCameraRef.current.styleboard && !initialStyleboardEmptyRef.current) cameras.styleboard = cameraRef.current.styleboard;
+    const value = JSON.stringify({ board, cameras });
+    if (value !== lastSavedViewRef.current && saveProjectValue(localStorage, projectId, WORKSPACE_VIEW_KEY, value)) {
+      lastSavedViewRef.current = value;
+    }
+  }, [board, projectId]);
+  useEffect(() => {
+    const timer = window.setTimeout(saveWorkspaceView, 300);
+    return () => window.clearTimeout(timer);
+  }, [saveWorkspaceView, cameraByBoard]);
+  useEffect(() => {
+    window.addEventListener('pagehide', saveWorkspaceView);
+    return () => window.removeEventListener('pagehide', saveWorkspaceView);
+  }, [saveWorkspaceView]);
   const cam = cameraByBoard[board];
   const { scale, tx, ty } = cam;
 
@@ -1108,7 +1155,7 @@ function AppInner() {
   useEffect(()=>{ itemsRef.current = items; }, [items]);
 
   // remote functionality refs
-  const passRef = useRef<string | null>(sessionStorage.getItem('sb:pass'));
+  const passRef = useRef<string | null>(cloudEnabled ? sessionStorage.getItem('sb:pass') : null);
   const remoteReadyRef = useRef<boolean>(false);
   const boardRemoteReadyRef = useRef<Record<BoardKey, boolean>>({ moodboard: false, styleboard: false });
   const boardRevisionRef = useRef<Record<BoardKey, number>>({ moodboard: 0, styleboard: 0 });
@@ -1135,6 +1182,7 @@ function AppInner() {
     const url = new URL(location.href);
     const returned = url.searchParams.get('styleboardAi');
     if (!returned) return;
+    setSettingsOpen(true);
     url.searchParams.delete('styleboardAi');
     window.history.replaceState(window.history.state, '', url.pathname + url.search + url.hash);
     showToast(returned === 'connected'
@@ -1142,7 +1190,7 @@ function AppInner() {
       : 'OpenRouter was not connected. You can still export a ZIP.', returned === 'connected' ? 'ok' : 'err');
   }, []);
   useEffect(() => {
-    if (board !== 'styleboard') return;
+    if (board !== 'styleboard' && !settingsOpen) return;
     let active = true;
     const refresh = () => {
       if (exportTaskRef.current.busy) return;
@@ -1153,7 +1201,7 @@ function AppInner() {
     refresh();
     window.addEventListener('focus', refresh);
     return () => { active = false; window.removeEventListener('focus', refresh); };
-  }, [board]);
+  }, [board, settingsOpen]);
   useEffect(() => {
     if (board !== 'styleboard' || !designStatus.retryAt) return;
     const timer = window.setTimeout(() => {
@@ -1188,6 +1236,7 @@ function AppInner() {
   }
 
   function setItemsUndo(updater: (prev:SBItem[]) => SBItem[]) {
+    if (!workspaceLive.current) return;
     const prev = itemsRef.current;
     const next = updater(prev);
     if (next === prev) return;
@@ -1219,8 +1268,8 @@ function AppInner() {
 
   // canvas size per board
   const [canvasByBoard, setCanvasByBoard] = useState<{[K in BoardKey]: {w:number; h:number}}>(() => ({
-    moodboard: loadCanvasSize('moodboard', { w: 3840, h: 2160 }),
-    styleboard: loadCanvasSize('styleboard', { w: 3840, h: 3840 }),
+    moodboard: loadCanvasSize('moodboard', { w: 3840, h: 2160 }, projectId),
+    styleboard: loadCanvasSize('styleboard', { w: 3840, h: 3840 }, projectId),
   }));
 
   const canvasByBoardRef = useRef(canvasByBoard);
@@ -1230,8 +1279,7 @@ function AppInner() {
     const next = { ...canvasByBoardRef.current, [targetBoard]: size };
     canvasByBoardRef.current = next;
     setCanvasByBoard(next);
-    try { localStorage.setItem('sb:canvas:' + targetBoard, JSON.stringify({ version: 2, ...size })); }
-    catch { /* The new size is still available in this session. */ }
+    saveProjectValue(localStorage, projectId, 'sb:canvas:' + targetBoard, JSON.stringify({ version: 2, ...size }));
   }
 
   function finishBoardRequest(targetBoard: BoardKey) {
@@ -1248,6 +1296,8 @@ function AppInner() {
   }
 
   function markBoardEdit(targetBoard: BoardKey) {
+    onProjectAction({ kind: 'edit', id: projectId, at: Date.now() });
+    if (!cloudEnabled) return;
     boardEditRevisionRef.current[targetBoard]++;
     try { localStorage.setItem('sb:cloud-pending:' + targetBoard, '1'); } catch { /* Session dirty state still works. */ }
   }
@@ -1472,11 +1522,12 @@ function AppInner() {
   }
 
   useEffect(() => {
+    if (!detectChrome()) showToast('This editor is tested in Chrome. Other browsers may behave differently.', 'ok');
+    if (!cloudEnabled) return;
     let active = true;
     void remoteSetupStatus().then(status => {
       if (!active) return;
       if (status?.artboardMetadataVersion === 1) cloudMetadataRef.current = 1;
-      if (!status?.ready && !sessionStorage.getItem('sb:setup-dismissed')) setSetupGuideOpen(true);
     });
     return () => { active = false; };
   }, []);
@@ -1508,7 +1559,7 @@ function AppInner() {
       setItems(nextItems);
       setItemsBoard(targetBoard);
     }
-    saveBoard(targetBoard, nextItems);
+    saveBoard(targetBoard, nextItems, projectId);
   }
 
   function acceptRemoteSnapshot(targetBoard: BoardKey, remoteItems: SBItem[], revision: number,
@@ -1577,13 +1628,21 @@ function AppInner() {
   }
 
   async function explicitCloudSave(targetBoard: BoardKey, conflict?: NonNullable<typeof collaborationConflict>) {
-    if (savingBoard) return;
+    if (!cloudEnabled || savingBoard) return;
     const sourceItems = itemsRef.current.map(item => ({ ...item }));
     const currentSize = canvasByBoardRef.current[targetBoard];
     const sourceSize = containingCanvas(targetBoard, currentSize, sourceItems);
     if (!sourceSize) { showToast('These items cannot fit inside the maximum canvas size.', 'err'); return; }
-    const password = conflict ? passRef.current || prompt('Database password:') || '' : prompt('Database password:') || '';
-    if (!password) return;
+    const baseItemsAtPrompt = itemsRef.current;
+    const password = (conflict ? passRef.current : null) || await askEditor({
+      title: 'Save to cloud', detail: 'Enter the editing password for the shared workspace. The entire current board will be saved.',
+      accept: 'Save board', field: { name: 'Database password', password: true },
+    });
+    if (!password || !workspaceLive.current) return;
+    if (boardRef.current !== targetBoard || itemsRef.current !== baseItemsAtPrompt || canvasByBoardRef.current[targetBoard] !== currentSize) {
+      showToast('The board changed before saving. Choose Save again.', 'err');
+      return;
+    }
     const revision = conflict?.revision ?? boardRevisionRef.current[targetBoard];
     const baseline = conflict ? conflict.items ?? [] : boardBaselineRef.current[targetBoard];
     const editRevision = boardEditRevisionRef.current[targetBoard];
@@ -1604,6 +1663,7 @@ function AppInner() {
       const upgraded = await upgradeIdbUrls(sourceItems, targetBoard, password);
       const result = await remoteSaveNow(targetBoard, upgraded, password, revision, baseline,
         { ...options, overwrite: !!conflict });
+      if (!workspaceLive.current) return;
       acceptSaveResult(targetBoard, result, sourceItems, currentSize, editRevision);
       if (!result.artboard && !sameCanvasSize(currentSize, sourceSize)) {
         showToast('Cloud items saved. Recalc the canvas to retain its expanded size on this device.', 'ok');
@@ -1624,6 +1684,25 @@ function AppInner() {
     const conflict = collaborationConflict;
     if (!conflict || conflict.board !== board) return;
     await explicitCloudSave(conflict.board, conflict);
+  }
+
+  async function changeOpenRouterConnection(connect: boolean) {
+    if (settingsBusy) return;
+    setSettingsBusy(true);
+    try {
+      if (connect) {
+        const response = await designAiRequest('start');
+        const auth = designAuthDestination(response.authorizing);
+        if (!auth) throw Error();
+        window.location.assign(auth);
+      } else {
+        const state = await designAiRequest('disconnect');
+        if (state.state !== 'connect') throw Error();
+        setDesignStatus(await designAiRequest('status'));
+        showToast('OpenRouter disconnected on this browser.', 'ok');
+      }
+    } catch { showToast(connect ? 'Could not open OpenRouter sign-in.' : 'Could not disconnect OpenRouter.', 'err'); }
+    finally { setSettingsBusy(false); }
   }
 
   async function exportApprovedDesign() {
@@ -1648,19 +1727,16 @@ function AppInner() {
         const status = await designAiRequest('status').catch(() => ({ state: 'unavailable' } as const));
         if (epoch !== task.epoch) return;
         setDesignStatus(status);
-        if (status.state === 'connect' && window.confirm(
-          'Connect your personal OpenRouter account? Only a free route is used. No images are sent while connecting. Cancel exports media and links only.'
-        )) {
-          const start = await designAiRequest('start').catch(() => null);
-          const auth = designAuthDestination(start?.authorizing);
-          if (epoch !== task.epoch) return;
-          if (auth) { window.location.assign(auth); return; }
-          setDesignStatus({ state: 'unavailable', retryAt: Date.now() + 60_000 });
-          showToast('Could not connect OpenRouter. Preparing media and links only.', 'err');
-        } else if (status.state === 'ready') {
-          consent = window.confirm('Send up to 24 small approved-media previews to OpenRouter and '
-            + (status.provider ?? 'its model provider') + '? Proceed only if all materials are public, non-confidential and contain no personal data. '
-            + 'No originals or site links are sent. Cancel exports media and links only.');
+        if (status.state === 'connect') {
+          setSettingsOpen(true);
+          showToast('Connect your personal OpenRouter account in Settings.', 'ok');
+          return;
+        }
+        if (status.state === 'ready') {
+          consent = (await askEditor({ title: 'Send approved previews?', accept: 'Generate design.md', cancel: 'ZIP only',
+            detail: 'OpenRouter and ' + (status.provider ?? 'the configured model provider')
+              + ' receive up to 24 small previews. Continue only if they are public, non-confidential and contain no personal data. Originals and site links are not sent.' })) !== null;
+          if (!workspaceLive.current || epoch !== task.epoch) return;
         }
       }
       showToast(consent ? 'Preparing approved previews…' : 'Preparing Styleboard ZIP…', 'ok');
@@ -1722,6 +1798,7 @@ function AppInner() {
   }
 
   useEffect(() => {
+    if (!cloudEnabled) return;
     const requestedBoard = board;
     const loadRevision = ++boardLoadRevisionRef.current;
     const initialEditRevision = boardEditRevisionRef.current[requestedBoard];
@@ -1783,7 +1860,7 @@ function AppInner() {
   }, [board]);
 
   useEffect(() => {
-    if (itemsBoard !== board || !boardRemoteReadyRef.current[board]) return;
+    if (!cloudEnabled || itemsBoard !== board || !boardRemoteReadyRef.current[board]) return;
     let active = true;
     let timer: number;
     const poll = async () => {
@@ -1815,7 +1892,8 @@ function AppInner() {
 
   useEffect(() => {
     if (itemsBoard !== board || boardRef.current !== board) return;
-    saveBoard(board, items);
+    if (!saveBoard(board, items, projectId)) return;
+    if (!cloudEnabled) return;
     if (!hasPendingLocalBoard(board) || !remoteReadyRef.current || !boardRemoteReadyRef.current[board]
       || !passRef.current || collaborationConflict?.board === board || savingBoard) return;
     const editRevision = boardEditRevisionRef.current[board];
@@ -1840,7 +1918,7 @@ function AppInner() {
     queuedBoardEditRef.current[board] = editRevision;
     boardSaveRequestsRef.current[board]++;
     remoteSave(board, snapshot, passRef.current, baseRevision, baseItems, saveOptions(board, canvas)).then(result => {
-      if (result.status === 'superseded') return;
+      if (!workspaceLive.current || result.status === 'superseded') return;
       acceptSaveResult(board, result, snapshot, canvas, editRevision);
     }).catch(error => {
       if (boardRef.current !== board) return;
@@ -1855,70 +1933,53 @@ function AppInner() {
     redoRef.current = [];
   }, [board]);
 
-  // URL-флаг для очистки всего
+  // The legacy explicit clear URL is scoped to the current workspace.
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const shouldClear = params.get('sb') === 'clear' || params.get('sbclear') === '1';
-
-    if (!shouldClear) return;
-
-    params.delete('sb');
-    params.delete('sbclear');
-    const qs = params.toString();
-    window.history.replaceState({}, '', window.location.pathname + (qs ? `?${qs}` : '') + window.location.hash);
-    if (!confirm('Clear both local boards and remove their cached media?')) return;
-    for (const target of BOARD_KEYS) {
-      markBoardEdit(target);
-      boardRemoteReadyRef.current[target] = false;
-    }
-
-    // 1) localStorage
-    Object.keys(localStorage).forEach(k => {
-      if (k.startsWith('styleboard:')) localStorage.removeItem(k);
-    });
-
-    // 2) IndexedDB
-    idbDrop().then(() => {
-      console.info('[styleboard] IDB dropped via ?sb=clear');
-    });
-
-    // 2.5) забываем пароль локально
-    sessionStorage.removeItem('sb:pass');
-    passRef.current = null;
-
-    // 3) локальный стейт
-    itemsRef.current = [];
-    setItems([]);
-
-    // 4) попытка очистить БД (по возможности)
-    (async () => {
-      // спросим пароль, если его нет в сессии
-      const pwd = passRef.current || sessionStorage.getItem('sb:pass') || (prompt('Password to clear remote DB (optional):') || '');
-      if (pwd) {
-        try {
-          await Promise.all(BOARD_KEYS.map(async target => {
-            const editRevision = boardEditRevisionRef.current[target];
-            boardSaveRequestsRef.current[target]++;
-            try {
-              const result = await flushBoardToCloud(target, [], pwd);
-              acceptSaveResult(target, result, [], canvasByBoardRef.current[target], editRevision);
-            } finally { finishBoardRequest(target); }
-          }));
-          // вернём пароль в сессию (удобно для следующей записи)
+    let active = true;
+    const run = async () => {
+      const url = new URL(window.location.href);
+      if (url.searchParams.get('sb') !== 'clear' && url.searchParams.get('sbclear') !== '1') return;
+      url.searchParams.delete('sb');
+      url.searchParams.delete('sbclear');
+      window.history.replaceState(window.history.state, '', url.pathname + url.search + url.hash);
+      if (!await askEditor({ title: 'Clear both local boards?', detail: 'Only this workspace’s local tab contents are removed. Original cached media and other projects remain untouched.',
+        accept: 'Clear local boards', danger: true }) || !active) return;
+      for (const target of BOARD_KEYS) {
+        boardRemoteReadyRef.current[target] = false;
+        if (!saveBoard(target, [], projectId)) {
+          showToast('Could not clear this local board.', 'err'); return;
+        }
+      }
+      onProjectAction({ kind: 'edit', id: projectId, at: Date.now() });
+      itemsRef.current = [];
+      setItems([]);
+      if (!cloudEnabled) return;
+      sessionStorage.removeItem('sb:pass');
+      passRef.current = null;
+      const pwd = await askEditor({ title: 'Also clear the shared cloud boards?', detail: 'This replaces both shared database tabs with empty boards. Cancel keeps the cloud copy.',
+        accept: 'Clear cloud boards', danger: true, field: { name: 'Database password', password: true } });
+      if (!pwd || !active) return;
+      try {
+        await Promise.all(BOARD_KEYS.map(async target => {
+          const editRevision = boardEditRevisionRef.current[target];
+          boardSaveRequestsRef.current[target]++;
+          try {
+            const result = await flushBoardToCloud(target, [], pwd);
+            if (active) acceptSaveResult(target, result, [], canvasByBoardRef.current[target], editRevision);
+          } finally { finishBoardRequest(target); }
+        }));
+        if (active) {
           passRef.current = pwd;
           sessionStorage.setItem('sb:pass', pwd);
           remoteReadyRef.current = true;
-          console.info('[styleboard] remote DB cleared');
-        } catch (e) {
-          console.warn('[styleboard] remote DB clear failed', e);
+          showToast('Both shared cloud boards were cleared.', 'ok');
         }
-      } else {
-        console.info('[styleboard] remote DB not cleared (no password provided)');
+      } catch {
+        if (active) showToast('Could not clear the shared cloud boards.', 'err');
       }
-    })();
-
-
-    console.info('[styleboard] storage cleared via ?sb=clear');
+    };
+    const timer = window.setTimeout(() => { void run(); }, 0);
+    return () => { active = false; window.clearTimeout(timer); };
   }, []);
 
   useEffect(() => {
@@ -1937,7 +1998,7 @@ function AppInner() {
   const onBoardKey = useTileHandler((e: KeyboardEvent) => {
     const meta = e.metaKey || e.ctrlKey;
     const target = e.target as HTMLElement | null;
-    if (target?.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])')
+    if (target?.closest('.sb-project-panel, .sb-project-action-popup, .sb-shell-corner, input, textarea, select, [contenteditable]:not([contenteditable="false"])')
       || document.querySelector('dialog[open]')) return;
 
     if (e.key === 'Escape') {
@@ -2021,9 +2082,7 @@ function AppInner() {
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      const target = event.target as HTMLElement | null;
-      const editing = !!target?.closest('input, textarea, select, button, a, [contenteditable]:not([contenteditable="false"])')
-        || !!document.querySelector('dialog[open]');
+      const editing = isStageControl(event.target) || !!document.querySelector('dialog[open]');
       const held = event.type === 'keydown';
       if (event.code === 'Space' && (!held || !editing)) {
         modifiersRef.current.space = held;
@@ -2038,17 +2097,21 @@ function AppInner() {
       setSpaceHeld(false);
       setCtrlHeld(false);
     };
-    window.addEventListener('keydown', onKey, { passive: false });
-    window.addEventListener('keyup', onKey);
+    const resetHidden = () => { if (document.visibilityState !== 'visible') reset(); };
+    window.addEventListener('keydown', onKey, { capture: true, passive: false });
+    window.addEventListener('keyup', onKey, true);
     window.addEventListener('blur', reset);
+    document.addEventListener('visibilitychange', resetHidden);
     return () => {
-      window.removeEventListener('keydown', onKey);
-      window.removeEventListener('keyup', onKey);
+      window.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('keyup', onKey, true);
       window.removeEventListener('blur', reset);
+      document.removeEventListener('visibilitychange', resetHidden);
     };
   }, []);
 
   async function addUrl(u: string) {
+    const importBoard = boardRef.current, importEpoch = boardSelectionEpochRef.current;
     const trimmed = u.trim();
     if (!trimmed) return;
 
@@ -2069,6 +2132,7 @@ function AppInner() {
       }
     }
 
+    if (!workspaceLive.current || boardRef.current !== importBoard || boardSelectionEpochRef.current !== importEpoch) return;
     setItemsUndo(prev => {
       const curBoard = boardRef.current;
       const curW = WRef.current, curH = HRef.current;
@@ -2116,16 +2180,145 @@ function AppInner() {
   }
 
 
+  function prepareShareDialog(id: string) {
+    const latest = loadProjectCatalog(localStorage);
+    const folder = latest.projects.find(project => project.id === id);
+    if (!folder) return;
+    const current = getProjectShareRecord(localStorage, id);
+    if (current) { setSharing({ projectId: id, name: folder.name, current, draft: null }); return; }
+    const members = latest.workspaces.filter(w => w.projectId === id && !w.archived);
+    if (!members.length) { showToast('Add a workspace before sharing this project.', 'err'); return; }
+    const workspaces = members.map(workspace => {
+      const boardData = (key: BoardKey) => {
+        const fallback = key === 'moodboard' ? { w: 3840, h: 2160 } : { w: 3840, h: 3840 };
+        const dimensions = workspace.id === projectId ? canvasByBoardRef.current[key] : loadCanvasSize(key, fallback, workspace.id);
+        const source = workspace.id === projectId && boardRef.current === key ? itemsRef.current : loadBoard(key, workspace.id);
+        return { width: dimensions.w, height: dimensions.h, items: source.map(item => ({
+          ...item, kind: effectiveMediaKind(item),
+        })) };
+      };
+      return { name: workspace.name, boards: { moodboard: boardData('moodboard'), styleboard: boardData('styleboard') } };
+    });
+    try {
+      const prepared = prepareProjectShare(folder.name, workspaces, GRID);
+      setSharing({ projectId: id, name: folder.name, current: null,
+        draft: { ...prepared, ids: members.map(w => w.id).sort(), includesShared: members.some(w => w.id === SHARED_PROJECT) } });
+    } catch (error) {
+      showToast(error instanceof ProjectShareError && error.code === 'limit'
+        ? 'This project is too large to share as one snapshot.' : 'The project’s board data cannot be shared.', 'err');
+    }
+  }
+
+  async function projectCommand(command: ProjectCommand) {
+    const current = loadProjectCatalog(localStorage);
+    const id = 'id' in command ? command.id : '';
+    const workspace = current.workspaces.find(w => w.id === id);
+    const project = current.projects.find(p => p.id === id);
+    if (command.kind === 'share-project') {
+      if (project) prepareShareDialog(project.id);
+      return;
+    }
+    const affectedByArchive = command.kind === 'archive-project-workspaces' && project
+      && current.workspaces.some(w => w.id === projectId && w.projectId === project.id && w.id !== SHARED_PROJECT);
+    const activeChange = command.kind === 'open' || command.kind === 'new-workspace' || affectedByArchive
+      || ((command.kind === 'archive-workspace' || command.kind === 'delete-workspace') && id === projectId);
+    if (activeChange && (savingBoard || exportTaskRef.current.busy || heavyBusy)) {
+      showToast('Wait for the current board action before switching workspaces.', 'err');
+      return;
+    }
+    const switchSnapshot = () => {
+      if (saveBoard(boardRef.current, itemsRef.current, projectId)
+        && saveProjectValue(localStorage, projectId, 'sb:canvas:' + boardRef.current,
+          JSON.stringify({ version: 2, ...canvasByBoardRef.current[boardRef.current] }))) {
+        saveWorkspaceView();
+        return true;
+      }
+      showToast('Could not save your edits on this device. The workspace is still open.', 'err');
+      return false;
+    };
+    const update = (action: ProjectAction) => {
+      if (!onProjectAction(action)) showToast('Could not update the workspace list on this device.', 'err');
+    };
+    if (command.kind === 'new-project' || command.kind === 'new-workspace') {
+      const isProject = command.kind === 'new-project';
+      const label = isProject ? 'project' : 'workspace';
+      const name = await askEditor({ title: 'New ' + label, accept: 'Create', field: { name: isProject ? 'Project name' : 'Workspace name' } });
+      if (!name?.trim() || !workspaceLive.current) return;
+      if (command.kind === 'new-project') update({ kind: 'new-project', id: newProjectId(), name });
+      else if (switchSnapshot()) update({ kind: 'new-workspace', id: newWorkspaceId(), projectId: command.projectId, name, at: Date.now() });
+      return;
+    }
+    if (!workspaceLive.current) return;
+    if (command.kind === 'rename-project') {
+      if (project) setProjectEditor({ id: project.id, name: project.name });
+      return;
+    }
+    if (command.kind === 'rename-workspace') {
+      if (!workspace) return;
+      const name = await askEditor({ title: 'Rename workspace', accept: 'Rename',
+        field: { name: 'Workspace name', initial: workspace.name } });
+      if (name?.trim() && workspaceLive.current) update({ kind: command.kind, id, name });
+      return;
+    }
+    if (command.kind === 'remove-project' || command.kind === 'archive-project-workspaces') {
+      if (!project) return;
+      const remove = command.kind === 'remove-project';
+      if (remove && getProjectShareRecord(localStorage, id)) {
+        showToast('Revoke the project link before removing this folder.', 'err'); return;
+      }
+      const accepted = await askEditor({ title: remove ? 'Remove project?' : 'Archive workspaces?',
+        detail: remove ? 'The folder will be removed. Its workspaces stay under Workspaces.' : 'Workspaces in this project move to Archive and can be restored.',
+        accept: remove ? 'Remove project' : 'Archive workspaces' });
+      if (accepted === null || !workspaceLive.current) return;
+      const latest = loadProjectCatalog(localStorage);
+      if (!remove && latest.workspaces.some(w => w.id === projectId && w.projectId === project.id && w.id !== SHARED_PROJECT)
+        && !switchSnapshot()) return;
+      update({ kind: command.kind, id });
+      return;
+    }
+    if (command.kind === 'pin-project') {
+      if (project) update({ kind: command.kind, id });
+      return;
+    }
+    if (!workspace) return;
+    if (command.kind === 'open') {
+      if (!workspace.archived && id !== projectId && switchSnapshot()) update({ kind: 'select', id, at: Date.now() });
+    } else if (command.kind === 'delete-workspace') {
+      if (id === SHARED_PROJECT) return;
+      const answer = await askEditor({ title: 'Permanently delete workspace?', danger: true, accept: 'Delete workspace',
+        detail: 'This removes the workspace’s local boards and their settings, not cloud data or shared cached media. Type ' + workspace.name + ' to confirm.',
+        field: { name: 'Workspace name' } });
+      if (answer === null || !workspaceLive.current) return;
+      if (answer.trim() !== workspace.name || loadProjectCatalog(localStorage).workspaces.find(w => w.id === id)?.name !== workspace.name) {
+        showToast('Workspace name did not match. Nothing was deleted.', 'err'); return;
+      }
+      update({ kind: command.kind, id });
+    } else if (command.kind === 'move-workspace') {
+      update({ kind: command.kind, id, projectId: command.projectId });
+    } else if (command.kind !== 'archive-workspace' || id !== projectId || switchSnapshot()) {
+      update({ kind: command.kind, id });
+    }
+  }
+
+  function saveProjectEditor() {
+    if (!editingProject || !projectEditor?.name.trim()) return;
+    if (onProjectAction({ kind: 'rename-project', id: editingProject.id, name: projectEditor.name })) setProjectEditor(null);
+    else showToast('Could not update the project on this device.', 'err');
+  }
+
   function switchBoard(nextBoard: BoardKey) {
     if (nextBoard === board) return;
     clearStageGestures();
     setSelectedId(null);
     setActiveMediaId(null);
-    saveBoard(board, itemsRef.current);
+    if (!saveBoard(board, itemsRef.current, projectId)) {
+      showToast('Could not save this board on this device. Your changes are still open.', 'err');
+      return;
+    }
     ++boardSelectionEpochRef.current;
     boardRef.current = nextBoard;
     boardRemoteReadyRef.current[nextBoard] = false;
-    const localItems = loadBoard(nextBoard);
+    const localItems = loadBoard(nextBoard, projectId);
     itemsRef.current = localItems;
     setItemsBoard(nextBoard);
     setItems(localItems);
@@ -2136,19 +2329,31 @@ function AppInner() {
 
   async function saveBoardToCloud() {
     const targetBoard = boardRef.current;
-    if (!boardRemoteReadyRef.current[targetBoard] && !confirm('The cloud board has not been verified. Replace it with the current local board?')) return;
-    await explicitCloudSave(targetBoard);
+    if (!cloudEnabled) {
+      const ok = saveBoard(targetBoard, itemsRef.current, projectId);
+      showToast(ok ? 'Saved on this device.' : 'Could not save this board on this device.', ok ? 'ok' : 'err');
+      return;
+    }
+    const before = itemsRef.current;
+    if (!boardRemoteReadyRef.current[targetBoard] && !await askEditor({
+      title: 'Replace the shared cloud board?', detail: 'The current cloud version could not be verified. Saving will replace it with this local board.',
+      accept: 'Continue to save', danger: true,
+    })) return;
+    if (workspaceLive.current && boardRef.current === targetBoard && itemsRef.current === before) await explicitCloudSave(targetBoard);
   }
 
   const notifyTileAction = useTileHandler(showToast);
-  const deleteTile = useTileHandler((id: string) => {
+  const deleteTile = useTileHandler(async (id: string) => {
+    const targetBoard = boardRef.current;
     const target = itemsRef.current.find(item => item.id === id);
     if (!target) return;
     if (target.approved) {
       showToast('Unapprove this item before deleting it.', 'err');
       return;
     }
-    if (!window.confirm('Delete this item?')) return;
+    if (!await askEditor({ title: 'Delete this item?', detail: 'This will remove the item from the current board. You can Undo it.',
+      accept: 'Delete item', danger: true })) return;
+    if (!workspaceLive.current || boardRef.current !== targetBoard || itemsRef.current.find(item => item.id === id) !== target) return;
     onActiveMediaChange(id, false);
     setItemsUndo(items => {
       const next = items.filter(item => item.id !== id);
@@ -2177,7 +2382,7 @@ function AppInner() {
   ) => {
     const stage = containerRef.current;
     if (!stage || event.button !== 0 || !event.isPrimary || modifiersRef.current.space
-      || modifiersRef.current.ctrl || event.ctrlKey || editGestureRef.current || touchPointersRef.current.size) return;
+      || event.ctrlKey || editGestureRef.current || touchPointersRef.current.size) return;
     event.preventDefault();
     event.stopPropagation();
     const base = itemsRef.current;
@@ -2197,8 +2402,8 @@ function AppInner() {
     event: React.PointerEvent<HTMLElement>, id: string, fromButton: boolean, onMode: (moving: boolean) => void,
   ) => {
     const stage = containerRef.current;
-    if (!stage || event.button !== 0 || !event.isPrimary || modifiersRef.current.space
-      || modifiersRef.current.ctrl || event.ctrlKey || editGestureRef.current || touchPointersRef.current.size) return;
+    if (!stage || event.button !== 0 || !event.isPrimary
+      || (!fromButton && (modifiersRef.current.space || event.ctrlKey)) || editGestureRef.current || touchPointersRef.current.size) return;
     event.preventDefault();
     event.stopPropagation();
     stage.setPointerCapture(event.pointerId);
@@ -2212,26 +2417,20 @@ function AppInner() {
   }
 
   function onStagePointerDownCapture(event: React.PointerEvent<HTMLDivElement>) {
-    if ((event.target as Element).closest('.sb-compact-tile-hud')) return;
-    if (mouseGestureRef.current || editGestureRef.current) return;
-    if (event.pointerType === 'touch') return;
-    const pan = event.button === 1 || (event.button === 0
-      && (modifiersRef.current.space || modifiersRef.current.ctrl || event.ctrlKey));
-    if (!pan) return;
+    if (mouseGestureRef.current || editGestureRef.current || !wantsStagePan(event, modifiersRef.current.space)) return;
     event.preventDefault();
     event.stopPropagation();
     const stage = event.currentTarget;
     stage.focus({ preventScroll: true });
     stage.setPointerCapture(event.pointerId);
-    mouseGestureRef.current = { pointer: event.pointerId, kind: pan ? 'pan' : 'inspect', camera: cameraRef.current[board],
+    mouseGestureRef.current = { pointer: event.pointerId, kind: 'pan', camera: cameraRef.current[board],
       start: stagePoint(event.clientX, event.clientY, stage.getBoundingClientRect()) };
-    if (pan) stage.style.cursor = 'grabbing';
+    stage.style.cursor = 'grabbing';
   }
 
   function onStagePointerDown(event: React.PointerEvent<HTMLDivElement>) {
     const target = event.target as HTMLElement;
-    if (target.closest('button, a, input, textarea, select, video, [role="menu"]')
-      || editGestureRef.current || mouseGestureRef.current) return;
+    if (isStageControl(event.target) || editGestureRef.current || mouseGestureRef.current) return;
     const stage = event.currentTarget;
     const point = stagePoint(event.clientX, event.clientY, stage.getBoundingClientRect());
     if (event.pointerType !== 'touch') {
@@ -2424,6 +2623,15 @@ function AppInner() {
     }
   }
 
+  // Glisse generates tool buttons from its item arrays and hardcodes native titles.
+  // Transfer only those titles to the editor tooltip delegate without replacing the buttons.
+  const dockTooltipRef = React.useCallback((dock: HTMLDivElement | null) => {
+    dock?.querySelectorAll<HTMLButtonElement>('.lg-toolbar-item[title]').forEach(button => {
+      button.dataset.tooltip = button.title;
+      button.removeAttribute('title');
+    });
+  }, [board, heavyBusy]);
+
   const clipStart = worldToScreen({ x: contentBounds.x, y: contentBounds.y }, cam);
   const clipEnd = worldToScreen({ x: contentBounds.x + contentBounds.width,
     y: contentBounds.y + contentBounds.height }, cam);
@@ -2433,6 +2641,17 @@ function AppInner() {
     <div className="sb-app bg-black text-neutral-200 select-none" data-theme="dark"
       style={chromeFrame ? { '--sb-frame-top': `${chromeFrame.y}px` } as React.CSSProperties : undefined}>
       <div className="sb-editor-chrome">
+        <Glass className="sb-toolbar-material sb-shell-corner sb-shell-corner-left" variant="clear">
+          <Button ref={projectsButtonRef} icon={<Folder size={17} strokeWidth={1.5} aria-hidden="true" />}
+            aria-label="Projects" aria-controls="sb-projects-panel" aria-expanded={projectsOpen}
+            data-tooltip="Projects" onClick={() => onProjectsOpen(!projectsOpen)} />
+        </Glass>
+        {projectsOpen && <ProjectPanel catalog={catalog} onCommand={command => void projectCommand(command)}
+          onClose={() => { onProjectsOpen(false); projectsButtonRef.current?.focus(); }} />}
+        <Glass className="sb-toolbar-material sb-shell-corner sb-shell-corner-right" variant="clear">
+          <Button icon={<StyleboardIcon name="settings" />} aria-label="Settings" aria-haspopup="dialog" aria-expanded={settingsOpen}
+            data-tooltip="Settings" onClick={() => setSettingsOpen(true)} />
+        </Glass>
         <div className="sb-editor-top" ref={topChromeRef}>
           <Glass variant="clear" className="sb-toolbar-material sb-toolbar-position">
       <Toolbar
@@ -2442,23 +2661,23 @@ function AppInner() {
           <SegmentedControl
             className="sb-tabs"
             aria-label="Boards"
+            data-tooltip="Switch between Moodboard and Styleboard"
             items={[{ value: 'moodboard', label: 'Moodboard' }, { value: 'styleboard', label: 'Styleboard' }]}
             value={board}
             onValueChange={value => switchBoard(value as BoardKey)}
             size="lg"
           />,
           <div className="sb-canvas-size" role="group" aria-label="Canvas size">
-            <Input value={formW} aria-label="Canvas width" onValueChange={value => editCanvasDimension('w', value)} trailing="px" inputMode="numeric" className="sb-canvas-size-input" />
+            <Input value={formW} aria-label="Canvas width" data-tooltip="Canvas width" onValueChange={value => editCanvasDimension('w', value)} trailing="px" inputMode="numeric" className="sb-canvas-size-input" />
             <StyleboardIcon name="x" />
-            <Input value={formH} aria-label="Canvas height" onValueChange={value => editCanvasDimension('h', value)} trailing="px" inputMode="numeric" className="sb-canvas-size-input" />
+            <Input value={formH} aria-label="Canvas height" data-tooltip="Canvas height" onValueChange={value => editCanvasDimension('h', value)} trailing="px" inputMode="numeric" className="sb-canvas-size-input" />
           </div>,
-          <Button size="sm" className="sb-recalc-button" tint="#f4cb65" aria-label="Recalc canvas size" onClick={applyCanvasSize}>Recalc</Button>,
+          <Button size="sm" className="sb-recalc-button" tint="#f4cb65" aria-label="Recalc canvas size" data-tooltip="Apply the artboard dimensions" onClick={applyCanvasSize}>Recalc</Button>,
           <Glass className="sb-zoom-control" role="group" aria-label="Canvas zoom">
-            <button type="button" aria-label="Zoom out" onClick={() => zoomAt(1 / 1.1)}><StyleboardIcon name="zoomOut" /></button>
+            <button type="button" aria-label="Zoom out" data-tooltip="Zoom out" onClick={() => zoomAt(1 / 1.1)}><StyleboardIcon name="zoomOut" /></button>
             <output aria-label="Zoom level">{scale < 0.01 ? Math.round(scale * 10000) / 100 : Math.round(scale * 100)}%</output>
-            <button type="button" aria-label="Zoom in" onClick={() => zoomAt(1.1)}><StyleboardIcon name="zoomIn" /></button>
+            <button type="button" aria-label="Zoom in" data-tooltip="Zoom in" onClick={() => zoomAt(1.1)}><StyleboardIcon name="zoomIn" /></button>
           </Glass>,
-          [{ label: 'Board storage', icon: <StyleboardIcon name="settings" />, onSelect: () => setSetupGuideOpen(true) }],
         ]}
       />
 
@@ -2469,9 +2688,10 @@ function AppInner() {
       <Toolbar
         className="sb-tool-dock"
         aria-label="Board tools"
+        ref={dockTooltipRef}
         items={[
           <div className="sb-add-media-slot">
-            <Button className="sb-add-media-button" {...{ popovertarget: 'sb-add-media-options' }} onClick={event => {
+            <Button className="sb-add-media-button" data-tooltip="Add media" {...{ popovertarget: 'sb-add-media-options' }} onClick={event => {
               const anchor = event.currentTarget.getBoundingClientRect();
               const dockTop = event.currentTarget.closest('.sb-dock-position')?.getBoundingClientRect().top ?? anchor.top;
               const popover = mediaPopoverRef.current;
@@ -2483,8 +2703,8 @@ function AppInner() {
             </Button>
             <div ref={mediaPopoverRef} id="sb-add-media-options" {...{ popover: 'auto' }} className="sb-media-popover" role="group" aria-label="Add media options">
               <Glass variant="regular" className="sb-media-popover-surface">
-                <button type="button" onClick={() => { mediaPopoverRef.current?.hidePopover(); mediaFileInputRef.current?.click(); }}><StyleboardIcon name="image" /> Upload image or video</button>
-                <button type="button" onClick={() => { mediaPopoverRef.current?.hidePopover(); void pasteImageFromClipboard(); }}><StyleboardIcon name="clipboard" /> Paste image from clipboard</button>
+                <button type="button" data-tooltip="Upload image or video" onClick={() => { mediaPopoverRef.current?.hidePopover(); mediaFileInputRef.current?.click(); }}><StyleboardIcon name="image" /> Upload image or video</button>
+                <button type="button" data-tooltip="Paste image from clipboard" onClick={() => { mediaPopoverRef.current?.hidePopover(); void pasteImageFromClipboard(); }}><StyleboardIcon name="clipboard" /> Paste image from clipboard</button>
               </Glass>
             </div>
             <input ref={mediaFileInputRef} type="file" accept="image/*,video/mp4,video/webm,video/ogg,video/quicktime" hidden onChange={async event => { const input = event.currentTarget; const file = input.files?.[0]; input.value = ''; if (file) await addImageBlob(file); }} />
@@ -2494,9 +2714,9 @@ function AppInner() {
             ? [{ label: heavyBusy ? 'Collecting…' : 'Collect', icon: <StyleboardIcon name="combine" />, disabled: heavyBusy || heavyCooldown, onSelect: () => runHeavy('collect', collectFill) }]
             : [{ label: heavyBusy ? 'Shuffling…' : 'Shuffle', icon: <span className="sb-shuffle-button-label"><StyleboardIcon name="shuffle" />{heavyBusy ? 'Shuffling…' : 'Shuffle'}</span>, disabled: heavyBusy || heavyCooldown, onSelect: shuffleFill }],
           board === 'moodboard' && <Glass className="sb-intensity-control" role="group" aria-label="Shuffle intensity">
-            <button type="button" aria-label="Decrease shuffle intensity by 10" disabled={moodShuffleIntensity === 0} onClick={() => { setIntensityDraft(null); setMoodShuffleIntensity(value => Math.max(0, value - 10)); }}><StyleboardIcon name="minus" /></button>
-            <input type="text" inputMode="numeric" aria-label="Shuffle intensity value" value={intensityDraft ?? String(moodShuffleIntensity)} onChange={event => setIntensityDraft(event.currentTarget.value)} onBlur={event => { if (intensityDraft !== null) commitIntensityDraft(event.currentTarget.value); }} onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); event.currentTarget.blur(); } }} />
-            <button type="button" aria-label="Increase shuffle intensity by 10" disabled={moodShuffleIntensity === 100} onClick={() => { setIntensityDraft(null); setMoodShuffleIntensity(value => Math.min(100, value + 10)); }}><StyleboardIcon name="plus" /></button>
+            <button type="button" aria-label="Decrease shuffle intensity by 10" data-tooltip="Decrease shuffle intensity by 10" disabled={moodShuffleIntensity === 0} onClick={() => { setIntensityDraft(null); setMoodShuffleIntensity(value => Math.max(0, value - 10)); }}><StyleboardIcon name="minus" /></button>
+            <input type="text" inputMode="numeric" aria-label="Shuffle intensity value" data-tooltip="Set shuffle intensity from 0 to 100" value={intensityDraft ?? String(moodShuffleIntensity)} onChange={event => setIntensityDraft(event.currentTarget.value)} onBlur={event => { if (intensityDraft !== null) commitIntensityDraft(event.currentTarget.value); }} onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); event.currentTarget.blur(); } }} />
+            <button type="button" aria-label="Increase shuffle intensity by 10" data-tooltip="Increase shuffle intensity by 10" disabled={moodShuffleIntensity === 100} onClick={() => { setIntensityDraft(null); setMoodShuffleIntensity(value => Math.min(100, value + 10)); }}><StyleboardIcon name="plus" /></button>
           </Glass>,
           board === 'styleboard' && <Button size="sm" icon={<StyleboardIcon name="download" />}
             data-design-mode={designMode} data-glisse-refraction={designMode === 'design' ? 'off' : undefined}
@@ -2504,10 +2724,11 @@ function AppInner() {
             className={designMode === 'archive' ? 'sb-recalc-button sb-design-export' : 'sb-design-export'}
             disabled={exportingBoard || !hasApprovedStyleboardReferences(board, items)}
             aria-busy={exportingBoard} aria-label={designMode === 'design' ? 'Generate design.md from approved media' : 'Download ZIP of approved media and links'}
-            title={designStatus.state === 'daily' ? 'Design generation resets at midnight UTC' : undefined}
+            data-tooltip={exportingBoard ? 'Preparing export' : designMode === 'design' ? 'Generate design.md from approved media'
+              : designStatus.state === 'daily' ? 'Download ZIP. Design generation resets at midnight UTC.' : 'Download ZIP of approved media and links'}
             onClick={exportApprovedDesign}>{designMode === 'design' ? 'design.md' : '.zip'}</Button>,
-          <Button size="sm" className="sb-reset-button" onClick={resetView}>Reset view</Button>,
-          <Button className="sb-glisse-save" aria-label={savingBoard ? 'Saving board to database' : 'Save board to database'} title={savingBoard ? 'Saving board' : 'Save board to database'} disabled={savingBoard} aria-busy={savingBoard} onClick={saveBoardToCloud} tint="#30d158" loading={savingBoard}>Save</Button>,
+          <Button size="sm" className="sb-reset-button" data-tooltip="Reset the artboard view" onClick={resetView}>Reset view</Button>,
+          <Button className="sb-glisse-save" aria-label={savingBoard ? 'Saving board to database' : cloudEnabled ? 'Save board to database' : 'Save board on this device'} data-tooltip={savingBoard ? 'Saving board' : cloudEnabled ? 'Save board to database' : 'Save board on this device'} disabled={savingBoard} aria-busy={savingBoard} onClick={saveBoardToCloud} tint="#30d158" loading={savingBoard}>Save</Button>,
         ]}
       />
 
@@ -2530,7 +2751,7 @@ function AppInner() {
           if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)
             && !compactHudHostRef.current?.contains(event.relatedTarget)) focusedTileRef.current = null;
         }}
-        onContextMenu={event => { if (modifiersRef.current.ctrl || event.ctrlKey) event.preventDefault(); }}
+        onContextMenu={event => { if (event.ctrlKey && !isStageControl(event.target)) event.preventDefault(); }}
         onPointerDownCapture={onStagePointerDownCapture}
         onPointerDown={onStagePointerDown}
         onPointerMove={onStagePointerMove}
@@ -2540,13 +2761,7 @@ function AppInner() {
 
       >
         <div className="sb-artboard-surface" style={{ clipPath: artboardClip }}>
-          <div className="sb-canvas-window" aria-hidden="true"
-            style={{
-              backgroundImage: GRID * scale < 4 ? 'none' : undefined,
-              backgroundSize: `${GRID * scale}px ${GRID * scale}px`,
-              backgroundPosition: `${tx}px ${ty}px`,
-              '--grid-dot': `${scale}px`,
-            } as React.CSSProperties} />
+          <ReactiveDots viewportRef={containerRef} tx={tx} ty={ty} />
           <ViewportOverview rects={overviewRects} width={viewport.width} height={viewport.height} />
           <div className="sb-canvas absolute left-0 top-0" style={{
             transform: `translate(${tx}px, ${ty}px) scale(${scale})`,
@@ -2621,10 +2836,66 @@ function AppInner() {
         </Glass>
       )}
 
-      <BoardStorageDialog open={setupGuideOpen} onClose={() => {
-        sessionStorage.setItem('sb:setup-dismissed', '1');
-        setSetupGuideOpen(false);
-      }} />
+      {projectEditor && editingProject && <Modal open onOpenChange={visible => { if (!visible) setProjectEditor(null); }}
+        title="Edit project" size="md" className="sb-site-dialog" data-glisse-refraction="off"
+        footer={<><Button onClick={() => setProjectEditor(null)}>Cancel</Button>
+          <Button tint="#85c5ff" disabled={!projectEditor.name.trim()} onClick={saveProjectEditor}>Save</Button></>}>
+        <form className="sb-dialog-form" onSubmit={event => { event.preventDefault(); saveProjectEditor(); }}>
+          <label>Project name<Input autoFocus value={projectEditor.name} aria-label="Project name" maxLength={80}
+            onValueChange={name => setProjectEditor({ id: editingProject.id, name })} /></label>
+        </form>
+        <div className="sb-project-editor-actions">
+          <Button disabled={!catalog.workspaces.some(w => w.projectId === editingProject.id && !w.archived && w.id !== SHARED_PROJECT)}
+            onClick={() => { setProjectEditor(null); void projectCommand({ kind: 'archive-project-workspaces', id: editingProject.id }); }}>
+            Archive workspaces
+          </Button>
+          <Button onClick={() => { setProjectEditor(null); void projectCommand({ kind: 'remove-project', id: editingProject.id }); }}>
+            Remove project
+          </Button>
+        </div>
+      </Modal>}
+      {sharing && <ProjectShareDialog key={sharing.projectId} projectName={sharing.name}
+        draft={sharing.draft && { snapshot: sharing.draft.snapshot, workspaces: sharing.draft.ids.length, total: sharing.draft.total,
+          unavailable: sharing.draft.unavailable, includesShared: sharing.draft.includesShared }}
+        current={sharing.current} onClose={() => setSharing(null)}
+        onPublish={async () => {
+          const { projectId: folderId, draft } = sharing;
+          if (!draft) throw new ProjectShareError('invalid');
+          const publish = async () => {
+            const latest = loadProjectCatalog(localStorage);
+            const ids = latest.workspaces.filter(w => w.projectId === folderId && !w.archived).map(w => w.id).sort();
+            if (!latest.projects.some(project => project.id === folderId) || JSON.stringify(ids) !== JSON.stringify(draft.ids)
+              || getProjectShareRecord(localStorage, folderId)) throw new ProjectShareError('invalid');
+            const record = await publishProjectShare(draft.snapshot);
+            if (getProjectShareRecord(localStorage, folderId)) {
+              await revokeProjectShare(record.revokeKey);
+              throw new ProjectShareError('invalid');
+            }
+            const remembered = saveProjectShareRecord(localStorage, folderId, record);
+            setSharing(previous => previous?.projectId === folderId ? { ...previous, current: record, draft: null } : previous);
+            return { record, remembered };
+          };
+          return typeof navigator.locks?.request === 'function'
+            ? navigator.locks.request('styleboard-project-share:' + folderId, publish) : publish();
+        }} onRevoke={async record => {
+          const folderId = sharing.projectId;
+          await revokeProjectShare(record.revokeKey);
+          if (getProjectShareRecord(localStorage, folderId, 0)?.revokeKey === record.revokeKey) removeProjectShareRecord(localStorage, folderId);
+          setSharing(previous => previous?.current?.revokeKey === record.revokeKey ? { ...previous, current: null } : previous);
+        }} />}
+      {editorDialog}
+      {settingsOpen && <Modal open onOpenChange={visible => { if (!visible) setSettingsOpen(false); }}
+        title="Settings" size="md" className="sb-site-dialog sb-settings-window" data-glisse-refraction="off"
+        footer={<Button onClick={() => setSettingsOpen(false)}>Done</Button>}>
+        <OpenRouterSettings status={designStatus} busy={settingsBusy}
+          onConnect={() => void changeOpenRouterConnection(true)} onDisconnect={() => void changeOpenRouterConnection(false)} />
+        <section className="sb-settings-storage" aria-label="Board storage">
+          <h3>Board storage</h3>
+          <p>{cloudEnabled ? 'Cloud sync is enabled for this workspace.' : 'Stored on this device only.'}</p>
+          {cloudEnabled && <Button onClick={() => { setSettingsOpen(false); setSetupGuideOpen(true); }}>Board storage details</Button>}
+        </section>
+      </Modal>}
+      <BoardStorageDialog open={setupGuideOpen} onClose={() => setSetupGuideOpen(false)} />
 
       {(heavyBusy || toast) && (
         <div className="sb-feedback-layer">
@@ -2880,17 +3151,17 @@ const Tile = React.memo(function Tile({
   const hudControls = ( <>
         <div className="sb-tile-hud sb-tile-hud-top-left" role="group" aria-label="Media zoom"
           style={{ transform: 'scale(var(--tile-inverse-scale))', transformOrigin: 'top left' }}>
-          <Button className="sb-tile-hud-button" size="md" icon={<StyleboardIcon name="zoomOut" />} aria-label="Zoom out media" title="Zoom out media" disabled={mediaZoom === 50} onClick={() => setMediaZoom(value => Math.max(50, value - 10))} />
-          <Button className="sb-tile-hud-button" size="md" icon={<StyleboardIcon name="zoomIn" />} aria-label="Zoom in media" title="Zoom in media" disabled={mediaZoom === 300} onClick={() => setMediaZoom(value => Math.min(300, value + 10))} />
+          <Button className="sb-tile-hud-button" size="md" icon={<StyleboardIcon name="zoomOut" />} aria-label="Zoom out media" data-tooltip="Zoom out media" disabled={mediaZoom === 50} onClick={() => setMediaZoom(value => Math.max(50, value - 10))} />
+          <Button className="sb-tile-hud-button" size="md" icon={<StyleboardIcon name="zoomIn" />} aria-label="Zoom in media" data-tooltip="Zoom in media" disabled={mediaZoom === 300} onClick={() => setMediaZoom(value => Math.min(300, value + 10))} />
         </div>
         <div className="sb-tile-hud sb-tile-hud-top-right" role="group" aria-label="Media reset"
           style={{ transform: 'scale(var(--tile-inverse-scale))', transformOrigin: 'top right' }}>
-          <Button className="sb-tile-hud-button" size="md" icon={<StyleboardIcon name="reset" />} aria-label="Reset media view" title="Reset media view" disabled={view.zoom === 100 && view.x === 0 && view.y === 0} onClick={() => onMediaView(item.id, { zoom: 100, x: 0, y: 0 })} />
+          <Button className="sb-tile-hud-button" size="md" icon={<StyleboardIcon name="reset" />} aria-label="Reset media view" data-tooltip="Reset media view" disabled={view.zoom === 100 && view.x === 0 && view.y === 0} onClick={() => onMediaView(item.id, { zoom: 100, x: 0, y: 0 })} />
         </div>
         <div className="sb-tile-hud sb-tile-hud-bottom-left" role="group" aria-label="Media movement"
           style={{ transform: 'scale(var(--tile-inverse-scale))', transformOrigin: 'bottom left' }}>
-          <Button className="sb-tile-hud-button sb-tile-drag-toggle" size="md" icon={<Hand size={16} strokeWidth={1} absoluteStrokeWidth className="sb-control-icon" aria-hidden="true" />} aria-label="Pan media" aria-pressed={panMode} title="Move content inside tile" onClick={() => { onSelect(item.id); setDragMode(panMode ? null : 'pan'); }} />
-          <Button className="sb-tile-hud-button sb-tile-drag-toggle" size="md" icon={<StyleboardIcon name="move" />} aria-label="Move tile" aria-pressed={moveMode} title="Swap tile positions" onPointerDown={event => startTileSwap(event, true)} onClick={event => {
+          <Button className="sb-tile-hud-button sb-tile-drag-toggle" size="md" icon={<Hand size={16} strokeWidth={1} absoluteStrokeWidth className="sb-control-icon" aria-hidden="true" />} aria-label="Pan media" aria-pressed={panMode} data-tooltip="Move content inside tile" onClick={() => { onSelect(item.id); setDragMode(panMode ? null : 'pan'); }} />
+          <Button className="sb-tile-hud-button sb-tile-drag-toggle" size="md" icon={<StyleboardIcon name="move" />} aria-label="Move tile" aria-pressed={moveMode} data-tooltip="Swap tile positions" onPointerDown={event => startTileSwap(event, true)} onClick={event => {
             if (event.detail !== 0) return;
             onSelect(item.id);
             setDragMode(moveMode ? null : 'move');
@@ -2898,9 +3169,9 @@ const Tile = React.memo(function Tile({
         </div>
         <div className="sb-tile-hud sb-tile-hud-bottom-right" role="group" aria-label="Media actions"
           style={{ transform: 'scale(var(--tile-inverse-scale))', transformOrigin: 'bottom right' }}>
-          <Button className="sb-tile-hud-button" size="md" icon={<StyleboardIcon name="copy" />} aria-label="Copy media or link" title="Copy media or link" onClick={() => void copyMedia()} />
-          <Button className="sb-tile-hud-button sb-tile-approve" tint="#30d158" size="md" icon={<StyleboardIcon name="check" />} aria-label={item.approved ? 'Unapprove item' : 'Approve item'} aria-pressed={item.approved} title={item.approved ? 'Unapprove' : 'Approve'} onClick={() => onApprove(item.id)} />
-          <Button className="sb-tile-hud-button sb-tile-delete" size="md" icon={<StyleboardIcon name="trash" />} tint="#ff453a" disabled={item.approved} aria-label="Delete item" title={item.approved ? 'Unapprove before deleting' : 'Delete'} onClick={() => onDelete(item.id)} />
+          <Button className="sb-tile-hud-button" size="md" icon={<StyleboardIcon name="copy" />} aria-label="Copy media or link" data-tooltip="Copy media or link" onClick={() => void copyMedia()} />
+          <Button className="sb-tile-hud-button sb-tile-approve" tint="#30d158" size="md" icon={<StyleboardIcon name="check" />} aria-label={item.approved ? 'Unapprove item' : 'Approve item'} aria-pressed={item.approved} data-tooltip={item.approved ? 'Unapprove' : 'Approve'} onClick={() => onApprove(item.id)} />
+          <Button className="sb-tile-hud-button sb-tile-delete" size="md" icon={<StyleboardIcon name="trash" />} tint="#ff453a" disabled={item.approved} aria-label="Delete item" data-tooltip={item.approved ? 'Unapprove before deleting' : 'Delete'} onClick={() => onDelete(item.id)} />
         </div>
       </> );
 
@@ -3058,23 +3329,48 @@ function detectChrome(): boolean {
   return /Chrome/.test(ua) && !/Edg|OPR|Opera/.test(ua);
 }
 
-function showSystemNotification(message: string) {
-  if ('Notification' in window && Notification.permission === 'granted') {
-    new Notification('Styleboard', { body: message, icon: '/favicon.ico' });
-  } else if ('Notification' in window && Notification.permission !== 'denied') {
-    Notification.requestPermission().then(permission => {
-      if (permission === 'granted') {
-        new Notification('Styleboard', { body: message, icon: '/favicon.ico' });
-      }
-    });
-  }
+function AuthoringApp() {
+  const [catalog, setCatalog] = useState(() => loadProjectCatalog(localStorage));
+  const [projectsOpen, setProjectsOpen] = useState(false);
+  useEffect(() => {
+    const refresh = (event: StorageEvent) => {
+      if (event.key !== PROJECT_CATALOG_KEY && event.key !== null && !event.key.startsWith(PROJECT_TOMBSTONE_PREFIX)) return;
+      const latest = loadProjectCatalog(localStorage);
+      setCatalog(current => ({ ...latest, active: hasOpenWorkspace(latest, current.active)
+        ? current.active : latest.active }));
+    };
+    window.addEventListener('storage', refresh);
+    return () => window.removeEventListener('storage', refresh);
+  }, []);
+
+  const onProjectAction = (action: ProjectAction) => {
+    try {
+      const { catalog: latest } = recordProjectAction(localStorage, action);
+      setCatalog(current => {
+        const shouldOpen = (action.kind === 'select' || action.kind === 'new-workspace') && hasOpenWorkspace(latest, action.id);
+        const active = shouldOpen ? action.id : hasOpenWorkspace(latest, current.active) ? current.active : latest.active;
+        return { ...latest, active };
+      });
+      if (action.kind === 'new-workspace') return hasOpenWorkspace(latest, action.id);
+      if (action.kind === 'new-project') return latest.projects.some(p => p.id === action.id);
+      return true;
+    } catch { return false; }
+  };
+  return <>
+    <AppInner key={catalog.active} projectId={catalog.active} catalog={catalog}
+      projectsOpen={projectsOpen} onProjectsOpen={setProjectsOpen} onProjectAction={onProjectAction} />
+    <EditorTooltips key={catalog.active} />
+  </>;
 }
 
 export default function App() {
+  const [shareKey, setShareKey] = useState(() => readProjectShareRoute(location.hash));
   useEffect(() => {
-    if (!detectChrome()) {
-      showSystemNotification('This app is tested in Chrome. Other browsers may behave differently.');
-    }
+    const handleHash = () => setShareKey(readProjectShareRoute(location.hash));
+    window.addEventListener('hashchange', handleHash);
+    return () => window.removeEventListener('hashchange', handleHash);
   }, []);
-  return <AppInner />;
+  // The fragment stays reloadable; it is not part of HTTP URLs or referrers.
+  // Never mount editing, storage hydration or cloud requests on a share route.
+  return shareKey !== undefined ? <ProjectShareViewer readKey={shareKey} /> : <AuthoringApp />;
 }

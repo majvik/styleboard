@@ -53,6 +53,12 @@ button:focus-visible, input:focus-visible, label:has(input[type="file"]:focus-vi
   min-inline-size: 0;
   overflow: hidden;
   --sb-chrome-gap: .5rem;
+  --sb-command-top: calc(env(safe-area-inset-top, 0px) + var(--sb-chrome-gap));
+  --sb-command-start: calc(env(safe-area-inset-left, 0px) + var(--sb-chrome-gap));
+  --sb-command-end: calc(env(safe-area-inset-right, 0px) + var(--sb-chrome-gap));
+  --sb-command-size: 3rem;
+  --sb-top-reserve-start: calc(var(--sb-command-start) + var(--sb-command-size) + var(--sb-chrome-gap));
+  --sb-top-reserve-end: calc(var(--sb-command-end) + var(--sb-command-size) + var(--sb-chrome-gap));
   --sb-safe-start: max(var(--sb-chrome-gap), env(safe-area-inset-left, 0px));
   --sb-safe-end: max(var(--sb-chrome-gap), env(safe-area-inset-right, 0px));
   background: hsl(var(--background));
@@ -85,8 +91,7 @@ button:focus-visible, input:focus-visible, label:has(input[type="file"]:focus-vi
   overflow: hidden;
   contain: strict;
   background-color: #141416;
-  background-image: radial-gradient(color-mix(in srgb, hsl(var(--foreground)) 12%, transparent) var(--grid-dot, 1px), transparent 0);
-  background-size: 16px 16px;
+  color: hsl(var(--foreground));
 }
 .sb-empty {
   display: grid; justify-items: start; gap: .25rem;
@@ -179,7 +184,7 @@ button:focus-visible, input:focus-visible, label:has(input[type="file"]:focus-vi
   min-inline-size: 0;
   pointer-events: none;
 }
-.sb-editor-top { inset-block-start: calc(env(safe-area-inset-top, 0px) + .5rem); }
+.sb-editor-top { inset-block-start: var(--sb-command-top); }
 .sb-editor-bottom { inset-block-end: calc(env(safe-area-inset-bottom, 0px) + .75rem); }
 .sb-editor-chrome :is(.sb-toolbar-position, .sb-dock-position) { pointer-events: auto; }
 .lg-toolbar.sb-toolbar,
@@ -624,7 +629,8 @@ button:focus-visible, input:focus-visible, label:has(input[type="file"]:focus-vi
 .sb-tile-hud {
   position: absolute;
   --sb-hud-inset: calc(var(--sb-hud-inset-screen, 9) * var(--tile-px));
-  z-index: 10;
+  z-index: 12;
+  pointer-events: none;
   display: flex;
   gap: var(--sb-hud-gap, 6px);
   visibility: hidden;
@@ -657,6 +663,7 @@ button:focus-visible, input:focus-visible, label:has(input[type="file"]:focus-vi
   gap: 6px;
 }
 .sb-tile-hud .sb-tile-hud-button {
+  pointer-events: auto;
   flex: none;
   width: var(--sb-hud-button-size, 32px);
   height: var(--sb-hud-button-size, 32px);
@@ -775,3 +782,82 @@ button:focus-visible, input:focus-visible, label:has(input[type="file"]:focus-vi
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }
+
+/* All three top plates share the same glass material and safe edge gap. */
+.sb-editor-chrome .sb-editor-top {
+  inset-inline: var(--sb-top-reserve-start) var(--sb-top-reserve-end);
+  max-inline-size: max(0px, calc(100% - var(--sb-top-reserve-start) - var(--sb-top-reserve-end)));
+}
+.sb-editor-chrome .sb-shell-corner.lg-glass {
+  position: absolute;
+  z-index: 85;
+  inset-block-start: var(--sb-command-top);
+  display: grid;
+  place-items: center;
+  inline-size: var(--sb-command-size);
+  block-size: var(--sb-command-size);
+  border-radius: 50%;
+  pointer-events: auto;
+}
+.sb-shell-corner-left { inset-inline-start: var(--sb-command-start); }
+.sb-shell-corner-right { inset-inline-end: var(--sb-command-end); }
+.sb-shell-corner .lg-button {
+  inline-size: calc(var(--sb-command-size) - 2px);
+  block-size: calc(var(--sb-command-size) - 2px);
+  border-radius: 50%;
+  padding: 0;
+  color: #efedf0;
+  background: transparent;
+  box-shadow: none;
+}
+.sb-shell-corner .lg-button:is(:hover, :focus-visible, [aria-expanded="true"]) { background: rgb(255 255 255 / .10); }
+@media (max-width: 390px) {
+  .sb-app { --sb-command-size: 2.75rem; }
+  .sb-editor-top .sb-tabs.lg-segmented { --lg-tab-width: 76px; }
+  .sb-editor-top .sb-canvas-size .lg-input { inline-size: 66px; max-inline-size: 66px; }
+}
+
+.sb-site-dialog .lg-dialog-card { --lg-blur: 20px; }
+.sb-site-dialog[data-ahead]:not([open]) { opacity: 0; pointer-events: none; }
+.sb-dialog-detail { color: #d3d2db; font-size: .86rem; line-height: 1.5; margin: .25rem 0 .75rem; }
+.sb-dialog-form label { display: grid; gap: .45rem; color: #e5e4eb; }
+/* Glisse already wraps the native field. Paint the focus state once, on that shell,
+   rather than inheriting the global rectangular native input focus outline too. */
+:is(.sb-site-dialog, .sb-setup-modal) .lg-input {
+  inline-size: 100%; max-inline-size: 100%; min-inline-size: 0;
+  --lg-field-glass: rgb(255 255 255 / .055);
+  border: none; outline: none; box-shadow: inset 0 0 0 1px rgb(255 255 255 / .15);
+}
+:is(.sb-site-dialog, .sb-setup-modal) .lg-input:is([data-focus-ring], :focus-within) {
+  outline: none; box-shadow: inset 0 0 0 1px rgb(255 255 255 / .36);
+}
+:is(.sb-site-dialog, .sb-setup-modal) .lg-input input:is(:focus, :focus-visible) {
+  outline: none; outline-offset: 0; box-shadow: none;
+}
+.sb-share-status, .sb-share-error { margin-block-start: .65rem; font-size: .82rem; }
+.sb-share-status { color: #c8d6dc; }
+.sb-share-error { color: #ffaaa7; }
+.sb-share-copy-field { margin-block-start: .8rem; }
+.sb-share-review { max-block-size: min(13rem, 27dvh); overflow: auto; margin-block-start: .65rem; padding: .55rem;
+  background: rgb(255 255 255 / .05); border-radius: .55rem; overflow-wrap: anywhere; font-size: .75rem; }
+.sb-share-review p { font-weight: 580; }
+.sb-share-review ul { list-style: disc; margin: .25rem 0 .45rem 1rem; }
+.sb-project-editor-actions {
+  display: flex; flex-wrap: wrap; gap: .5rem; margin-block-start: 1.2rem;
+  padding-block-start: .8rem; border-block-start: 1px solid rgb(255 255 255 / .12);
+}
+@media (forced-colors: active) {
+  :is(.sb-site-dialog, .sb-setup-modal) .lg-input { outline: 1px solid CanvasText; }
+  :is(.sb-site-dialog, .sb-setup-modal) .lg-input:is([data-focus-ring], :focus-within) { outline: 2px solid Highlight; }
+}
+.sb-settings-storage { margin-block-start: 1rem; padding-block-start: .8rem; border-block-start: 1px solid rgb(255 255 255 / .14); }
+.sb-settings-storage h3 { font-weight: 550; }
+.sb-settings-storage p { color: #b8b7c1; margin-block: .35rem .7rem; }
+.sb-editor-tooltip {
+  position: fixed; z-index: 9999; transform: translateX(-50%); pointer-events: none;
+  padding: .38rem .55rem; max-inline-size: min(250px, calc(100vw - 20px));
+  border: 1px solid rgb(255 255 255 / .15); border-radius: .55rem;
+  background: #26262b; color: #f0eff3; box-shadow: 0 4px 14px rgb(0 0 0 / .32);
+  font-size: .72rem; line-height: 1.28; text-align: center; overflow-wrap: anywhere;
+}
+.sb-editor-tooltip[data-above] { transform: translate(-50%, -100%); }
