@@ -28,7 +28,7 @@ const fixture = () => {
 const defaults = { 'review-status': () => ({valid:true}), 'review-read': fixture, 'review-unlock': () => reject(401) };
 
 // Exercise the actual handlers and effects without a browser, network or persisted data.
-function mount(answers = {}, key = readKey, { storageDenied = false } = {}) {
+function mount(answers = {}, key = readKey, { storageDenied = false, compact = false, tablet = false } = {}) {
   const events = new Map(), calls = [], navigations = [], storage = new Map();
   const browser = {
     location:{replace:url=>navigations.push(url)},
@@ -40,6 +40,7 @@ function mount(answers = {}, key = readKey, { storageDenied = false } = {}) {
   const slots = [], effects = [];
   let pointer = 0, tree, timer;
   const react = {
+    useSyncExternalStore(_subscribe,getSnapshot) { return getSnapshot(); },
     useState(initial) {
       const slot = pointer++;
       if (!(slot in slots)) slots[slot] = initial;
@@ -64,6 +65,8 @@ function mount(answers = {}, key = readKey, { storageDenied = false } = {}) {
       'react/jsx-runtime':{jsx:element,jsxs:element},react,
       glisse:{Button:'Button',Glass:'Glass',Input:'Input',Modal:'Modal'},
       'lucide-react':{},'./EditorTooltips':{EditorTooltips:'Tooltips'},'./project-share':{publicShareMediaUrl},'./hosted-review.css':{},
+      './CompactBoardControls':{CompactBoardControls:'CompactBoardControls',CompactButton:'CompactButton'},
+      './compact-editor':{compactEditorMatches:()=>compact,tabletEditorMatches:()=>tablet,subscribeCompactEditor:()=>{},subscribeTabletEditor:()=>{}},
       './hosted-review-handoff':{HostedReviewHandoffError,navigateReviewToEditor:(...args)=>navigateReviewToEditor(...args,browser)},
     })[name] ?? assert.fail(name),
   });
@@ -85,7 +88,7 @@ function mount(answers = {}, key = readKey, { storageDenied = false } = {}) {
   const all = (node = tree) => !node || typeof node !== 'object' ? []
     : Array.isArray(node) ? node.flatMap(n=>all(n??null)) : [node,...all(node.props?.children??null)];
   const find = (type, text) => all().find(n=>n.type===type && (!text || n.props.children === text || n.props['aria-label']?.startsWith(text)));
-  const action = (label) => find('button',label) ?? find('Button',label) ?? assert.fail('Control missing: '+label);
+  const action = (label) => find('button',label) ?? find('Button',label) ?? find('CompactButton',label) ?? assert.fail('Control missing: '+label);
   const flush = async () => { await tick(); render(); await tick(); render(); };
   const click = async label => {
     const node=action(label);
@@ -236,11 +239,8 @@ test('media policy, icon Reset, touch targets and phone-width chrome remain scop
   assert.equal(ui.media({card:{kind:'site',url:'javascript:alert(1)'}}).type,'span');
   const menu=ui.all().find(n=>n.props?.['aria-label']==='Review controls');
   assert.deepEqual(menu.props.children.flat(Infinity).map(x=>x.props['aria-label']||x.props.children).join('|'),'Moodboard|Styleboard|Reset|Save');
-  const bottom=ui.all().find(n=>n.props?.['aria-label']==='Save review');
-  assert.equal(bottom.type,'Glass');
-  assert.equal(bottom.props.children.props['aria-label'],'Save review approvals');
-  assert.equal(bottom.props.children.props.disabled,true);
-  assert.equal(bottom.props.children.props.onClick,ui.action('Save').props.onClick);
+  assert.equal(ui.all().find(n=>n.props?.['aria-label']==='Save review'),undefined);
+  assert.ok(ui.all().some(n=>n.type==='Glass' && n.props?.className?.includes('sb-review-chrome')));
   assert.match(css,/width: fit-content/);
   assert.match(css,/@media \(max-width: 600px\)[\s\S]*?sb-review-mobile-save\s+\.sb-review-mobile-save-button \{ inline-size: 100%/);
   assert.match(css,/sb-review-approve \{[\s\S]*?inline-size: 2\.625rem/);
@@ -248,18 +248,26 @@ test('media policy, icon Reset, touch targets and phone-width chrome remain scop
 });
 
 
-test('the separate compact Save uses the same scoped Review approval route', async () => {
-  const ui=mount({'review-save':body=>({revision:4,approved:body.approvals,alreadyApproved:[],skipped:[]})});
-  await ui.flush(); await ui.click('Review'); await ui.click('Approve ·');
-  const compact=ui.find('Button','Save review approvals');
-  assert.ok(compact);
-  assert.equal(compact.props.disabled,false);
-  assert.equal(compact.props.onClick,ui.action('Save').props.onClick);
-  await ui.click('Save review approvals');
-  assert.deepEqual(ui.calls.at(-1),{action:'review-save',payload:{approvals:[
-    {board:'moodboard',id:'first',version:'first-immutable-version'},
-  ]}});
-  assert.equal(ui.find('Button','Save review approvals').props.disabled,true);
+test('both compact modes keep the bare lower Save and the same version-bound Review approval route', async () => {
+  for (const tablet of [true,false]) {
+    const ui=mount({'review-save':body=>({revision:4,approved:body.approvals,alreadyApproved:[],skipped:[]})},readKey,{compact:true,tablet});
+    await ui.flush(); await ui.click('Review');
+    assert.equal(ui.find('CompactBoardControls').props.tablet,tablet);
+    assert.equal(ui.all().some(n=>n.type==='Glass' && n.props?.className?.includes('sb-review-chrome')),false);
+    const bottom=ui.all().find(n=>n.props?.['aria-label']==='Save review');
+    assert.equal(bottom.type,'div');
+    assert.equal(bottom.props.children.props.tablet,tablet);
+    assert.equal(bottom.props.children.props.disabled,true);
+    assert.equal(ui.find('button','Save'),undefined);
+    await ui.click('Approve ·');
+    await ui.click('Save review approvals');
+    assert.deepEqual(ui.calls.at(-1),{action:'review-save',payload:{approvals:[
+      {board:'moodboard',id:'first',version:'first-immutable-version'},
+    ]}});
+    assert.equal(ui.find('CompactButton','Save review approvals').props.disabled,true);
+    await ui.find('CompactBoardControls').props.onReset(); await ui.flush();
+    assert.ok(ui.find('Modal'),'Review Reset must remain gated by the password');
+  }
 });
 
 test('only a scoped Editor response for the expected workspace starts a hard editor navigation',async()=>{

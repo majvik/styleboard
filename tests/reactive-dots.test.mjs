@@ -47,6 +47,9 @@ test('the existing artboard clip shows fewer equal-size dots zoomed out and more
   assert.match(app, /className="sb-artboard-surface" style=\{\{ clipPath: artboardClip \}\}>\s*<ReactiveDots viewportRef=\{containerRef\} tx=\{tx\} ty=\{ty\} \/>/);
   const src = readFileSync(new URL('../src/ReactiveDots.tsx', import.meta.url), 'utf8');
   assert.match(src, /sb-canvas-window.*style=\{dotGridBackground\(\{ offsetX, offsetY \}\)\}/);
+  assert.match(src, /useSyncExternalStore\(subscribeCompactEditor, compactEditorMatches,/);
+  assert.match(src, /if \(compact \|\| !stage \|\| !canvas\) return/);
+  assert.match(src, /\{!compact && <canvas/);
   const rect = { width: 328, height: 224 };
   const zooms = [.12, .48, 1, 1.37, 2.25, 8];
   const visible = zooms.map(scale => {
@@ -72,9 +75,9 @@ class Target {
   removeEventListener(type) { this.handlers.delete(type); }
   fire(type, data) { this.handlers.get(type)?.(data); }
 }
-function harness(dpr = 1) {
+function harness(dpr = 1, { motionReduced = false, canHover = true } = {}) {
   const win = new Target(), viewport = new Target(), doc = new Target(), reduce = new Target(), hover = new Target();
-  Object.assign(reduce, { matches: false }); Object.assign(hover, { matches: true });
+  Object.assign(reduce, { matches: motionReduced }); Object.assign(hover, { matches: canHover });
   let frame = null, requests = 0, draws = 0, reads = 0, offset = { left: 100.25, top: 200.5 }, arcs = [], ratio;
   Object.assign(win, { devicePixelRatio: dpr, getComputedStyle: () => ({ color: 'white', backgroundColor: '#141416' }),
     matchMedia: q => q.includes('reduce') ? reduce : hover,
@@ -141,8 +144,26 @@ test('pointer bursts do one bounded draw, stationary/hidden/touch/drag/reduced m
   h.move(651, 454); h.viewport.fire('pointerleave'); assert.equal(h.frame, null); assert.equal(h.canvas.style.visibility, 'hidden');
   for (const opts of [{ pointerType: 'touch' }, { buttons: 1 }]) { h.move(646, 454, opts); assert.equal(h.frame, null); }
   h.reduce.matches = true; h.reduce.fire('change'); h.move(644, 454); assert.equal(h.frame, null);
-  h.reduce.matches = false; h.doc.hidden = true; h.doc.fire('visibilitychange'); h.move(644, 454); assert.equal(h.frame, null);
+  h.reduce.matches = false; h.reduce.fire('change'); h.doc.hidden = true; h.doc.fire('visibilitychange'); h.move(644, 454); assert.equal(h.frame, null);
   h.doc.hidden = false; h.hover.matches = false; h.hover.fire('change'); h.move(644, 454); assert.equal(h.frame, null);
-  h.hover.matches = true; h.move(644, 454); h.control.dispose(); assert.equal(h.frame, null);
+  h.hover.matches = true; h.hover.fire('change'); h.move(644, 454); h.control.dispose(); assert.equal(h.frame, null);
   assert.equal([h.viewport, h.doc, h.hover, h.reduce, h.win].reduce((n,t) => n+t.handlers.size, 0), 0);
+});
+
+test('inactive motion policy installs no pointer, scroll or visibility handlers and can resume', () => {
+  for (const preferences of [{ motionReduced: true }, { canHover: false }]) {
+    const h = harness(2, preferences);
+    assert.equal(h.viewport.handlers.size + h.win.handlers.size + h.doc.handlers.size, 0);
+    for (let i=0; i<100; i++) { h.move(650+i, 453); h.pan(i, 20); }
+    assert.equal(h.requests + h.draws + h.reads, 0);
+    h.reduce.matches = false; h.hover.matches = true;
+    h.hover.fire('change');
+    h.move(650, 453); h.flush();
+    assert.equal(h.draws, 1);
+    h.reduce.matches = true;
+    h.reduce.fire('change');
+    assert.equal(h.viewport.handlers.size + h.win.handlers.size + h.doc.handlers.size, 0);
+    assert.equal(h.canvas.style.visibility, 'hidden');
+    h.control.dispose();
+  }
 });

@@ -1,16 +1,26 @@
 import type { StageFrame } from './editor-overlays';
 
+export const PHONE_EDITOR_QUERY = '(max-width: 600px)';
 export const COMPACT_EDITOR_QUERY = '(max-width: 1024px), (pointer: coarse)';
-let compactMode: MediaQueryList | undefined;
-function editorQuery() {
+const editors = new Map<string, MediaQueryList>();
+function editorQuery(query: string) {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined;
-  return compactMode ??= window.matchMedia(COMPACT_EDITOR_QUERY);
+  if (!editors.has(query)) editors.set(query, window.matchMedia(query));
+  return editors.get(query);
 }
-export const compactEditorMatches = () => editorQuery()?.matches ?? false;
-export function subscribeCompactEditor(update: () => void) {
-  const query = editorQuery();
-  query?.addEventListener('change', update);
-  return () => query?.removeEventListener('change', update);
+const subscribe = (media: string, update: () => void) => {
+  const query = editorQuery(media);
+  query?.addEventListener('change',update);
+  return () => query?.removeEventListener('change',update);
+};
+export const compactEditorMatches = () => editorQuery(COMPACT_EDITOR_QUERY)?.matches ?? false;
+export const subscribeCompactEditor = (update: () => void) => subscribe(COMPACT_EDITOR_QUERY,update);
+// The complement of phone within compact. Reuse original envelope/coarse detection.
+export const tabletEditorMatches = () => compactEditorMatches() && !editorQuery(PHONE_EDITOR_QUERY)?.matches;
+export function subscribeTabletEditor(update: () => void) {
+  const compact = subscribeCompactEditor(update);
+  const phone = subscribe(PHONE_EDITOR_QUERY,update);
+  return () => { compact(); phone(); };
 }
 
 /** Compact uses one touch target: inline where visible, otherwise anchored at the selected tile. */

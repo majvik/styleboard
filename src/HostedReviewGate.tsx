@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type FormEvent } from 'react';
 import { Button, Glass, Input, Modal } from 'glisse';
 import { Check, ExternalLink, Image, LockKeyhole, RotateCcw, Undo2 } from 'lucide-react';
 import { EditorTooltips } from './EditorTooltips';
+import { compactEditorMatches, subscribeCompactEditor, subscribeTabletEditor, tabletEditorMatches } from './compact-editor';
+import { CompactBoardControls, CompactButton } from './CompactBoardControls';
 import { HostedReviewHandoffError, navigateReviewToEditor, type ReviewBoard as Board, type ReviewCardRef } from './hosted-review-handoff';
 import { publicShareMediaUrl } from './project-share';
 import './hosted-review.css';
@@ -113,6 +115,8 @@ export function HostedReviewGate(props: Props) {
 }
 
 function ScopedReview({ readKey, request }: Props) {
+  const compact = useSyncExternalStore(subscribeCompactEditor,compactEditorMatches,()=>false);
+  const tablet = useSyncExternalStore(subscribeTabletEditor,tabletEditorMatches,()=>false);
   const [gate, setGate] = useState<'checking' | 'ready' | 'retry' | 'closed' | 'redirecting'>('checking');
   const [review, setReview] = useState<Review>();
   const [readEpoch, setReadEpoch] = useState(0);
@@ -294,9 +298,10 @@ function ScopedReview({ readKey, request }: Props) {
   </form>;
 
   if (gate !== 'ready' || !review) {
-    return <main className="sb-access-page sb-review-gate" data-theme="dark">
+    return <main className="sb-access-page sb-review-gate" data-theme="dark" data-sb-tablet={tablet || undefined}
+      data-glisse-refraction={tablet ? 'off' : undefined}>
       <div className="sb-access-stage">
-        <div className="sb-access-backdrop" data-glisse-backdrop="" aria-hidden="true"><div className="sb-access-dots" /></div>
+        <div className="sb-access-backdrop" data-glisse-backdrop={tablet ? undefined : ''} aria-hidden="true"><div className="sb-access-dots" /></div>
         <Glass role="region" aria-labelledby="hosted-review-title" variant="regular" className="sb-access-surface sb-review-box">
           <LockKeyhole size={21} strokeWidth={1.6} aria-hidden="true"/>
           <h1 id="hosted-review-title">{gate === 'closed' ? 'Review link unavailable' : 'Shared workspace'}</h1>
@@ -315,22 +320,27 @@ function ScopedReview({ readKey, request }: Props) {
   const sheet = review.snapshot[board];
   const saveApprovals = () => void perform('review-save');
   const canSaveApprovals = !busy && pending.length > 0;
+  const selectBoard = (value: Board) => { setBoard(value); setActive(null); };
   const external = sheet.items.some(card => !card.privateMedia && !!publicShareMediaUrl(card.url));
-  return <main className="sb-review-page" data-theme="dark">
+  return <main className="sb-review-page" data-theme="dark" data-sb-tablet={tablet || undefined}
+    data-glisse-refraction={tablet ? 'off' : undefined}>
     <EditorTooltips/>
     <div className="sb-review-top">
-      <Glass variant="clear" className="sb-toolbar-material sb-review-chrome" data-glisse-refraction="off">
+      {compact ? <div className="sb-review-compact-top" role="toolbar" aria-label="Review controls">
+        <CompactBoardControls tablet={tablet} value={board} onValueChange={selectBoard}
+          resetIcon={<RotateCcw size={16} strokeWidth={1.5} aria-hidden="true"/>} resetLabel="Reset"
+          resetTooltip="Reset requires editor access" onReset={requestEditor} />
+      </div> : <Glass variant="clear" className="sb-toolbar-material sb-review-chrome" data-glisse-refraction="off">
         <div className="sb-review-toolbar" role="group" aria-label="Review controls">
-          {boards.map(value => <button type="button" key={value} aria-pressed={board === value} onClick={() => {
-            setBoard(value); setActive(null);
-          }}>{value === 'moodboard' ? 'Moodboard' : 'Styleboard'}</button>)}
+          {boards.map(value => <button type="button" key={value} aria-pressed={board === value} onClick={() => selectBoard(value)}>
+            {value === 'moodboard' ? 'Moodboard' : 'Styleboard'}</button>)}
           <button type="button" data-tooltip="Reset requires editor access" aria-label="Reset" onClick={requestEditor}>
             <RotateCcw size={16} strokeWidth={1.5} aria-hidden="true"/>
           </button>
           <button type="button" className="sb-review-save" disabled={!canSaveApprovals}
             onClick={saveApprovals}>Save</button>
         </div>
-      </Glass>
+      </Glass>}
     </div>
     <div className="sb-review-summary">
       <p role="status">{notice || (pending.length ? pending.length + ' pending · Save to share your approvals.' : 'Review · Select a checkmark to approve.')}</p>
@@ -354,11 +364,10 @@ function ScopedReview({ readKey, request }: Props) {
         </article>;
       })}
     </section>
-    <Glass variant="clear" className="sb-toolbar-material sb-review-mobile-save" role="group"
-      aria-label="Save review" data-glisse-refraction="off">
-      <Button type="button" className="sb-review-mobile-save-button" aria-label="Save review approvals"
-        disabled={!canSaveApprovals} onClick={saveApprovals} tint="var(--lg-on)">Save</Button>
-    </Glass>
+    {compact && <div className="sb-review-mobile-save" role="group" aria-label="Save review">
+      <CompactButton tablet={tablet} className="sb-review-mobile-save-button" aria-label="Save review approvals"
+        disabled={!canSaveApprovals} onClick={saveApprovals} tint="var(--lg-on)">Save</CompactButton>
+    </div>}
     {/* Mount this form only when open. No idle rehearse pass, and no marked
         backdrop in the active review canvas for the modal to filter. */}
     {prompt && <Modal open onOpenChange={open => { if (!open) dismiss(); }}

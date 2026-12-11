@@ -56,6 +56,19 @@ export function tileForDisplayMedia<T extends TileMediaBounds>(
 
 export const DETAIL_TILE_LIMIT = 128;
 export const OVERVIEW_RECT_LIMIT = 2048;
+const MAX_OVERVIEW_BACKING_PIXELS = 4_194_304;
+const MAX_OVERVIEW_BACKING_SIDE = 4096;
+
+/** Budget the framebuffer, not the CSS/world coordinate system or the visible cards. */
+export function overviewBackingSize(width: number, height: number, dpr: number, compact = false) {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return;
+  const deviceScale = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+  const scale = Math.min(deviceScale, compact ? 1 : 2,
+    MAX_OVERVIEW_BACKING_SIDE / width, MAX_OVERVIEW_BACKING_SIDE / height,
+    Math.sqrt(MAX_OVERVIEW_BACKING_PIXELS / (width * height)));
+  return { pixelWidth: Math.max(1, Math.floor(width * scale)), pixelHeight: Math.max(1, Math.floor(height * scale)) };
+}
+
 const MIN_DETAIL_SIDE = 8;
 const RETAINED_DETAIL_SIDE = 6;
 

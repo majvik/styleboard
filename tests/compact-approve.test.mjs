@@ -20,13 +20,18 @@ const code = ts.transpileModule(statement.getText(file), {
   compilerOptions: { target:ts.ScriptTarget.ES2022, jsx:ts.JsxEmit.React, module:ts.ModuleKind.CommonJS },
 }).outputText;
 function harness() {
-  const controls = [];
+  const controls = [], staticControls = [];
   const Tile = runInNewContext(code + '\nTile;', {
     require, React, useState:React.useState, useRef:React.useRef, useEffect:React.useEffect, useLayoutEffect:React.useEffect, GRID:16,
     Button: props => {
       controls.push(props);
       const { tint, size, icon, ...button } = props;
       return React.createElement('button', button, icon);
+    },
+    CompactButton: props => {
+      staticControls.push(props);
+      const { tablet, tint, icon, ...button } = props;
+      return React.createElement('button',button,icon);
     },
     StyleboardIcon: () => null, Hand: () => null, Skeleton: () => null,
     boardExternalUrl: url => url,
@@ -40,14 +45,14 @@ function harness() {
     compactHudHostRef:{current:{}},inlineApproval:true,mediaAllowed:true,
     onApprove:id => approvals.push(id),
   };
-  return { controls, approvals, render(overrides) {
-    controls.length = 0;
+  return { controls, staticControls, approvals, render(overrides) {
+    controls.length = 0;staticControls.length = 0;
     return renderToStaticMarkup(React.createElement(Tile,{...base,...overrides}));
   }, base };
 }
 
 test('tile mounts only one approval action on compact editor and preserves full desktop HUD', () => {
-  const {render, controls, approvals, base} = harness();
+  const {render, controls, staticControls, approvals, base} = harness();
   const compact = render({compactEditor:true});
   assert.deepEqual(controls.map(control => control['aria-label']), ['Approve item']);
   assert.doesNotMatch(compact,/sb-resize-handle|sb-tile-swap-overlay|Copy media|Delete item|Pan media/);
@@ -59,6 +64,12 @@ test('tile mounts only one approval action on compact editor and preserves full 
   assert.match(small,/sb-tile-approval-portal[^>]+style="left:26px;top:58px"/);
   assert.deepEqual(controls.map(control => control['aria-label']), ['Approve item']);
   assert.equal((render({compactEditor:true, selected:false, inlineApproval:false}).match(/<button/g)||[]).length,0);
+  const tablet = render({compactEditor:true,tablet:true});
+  assert.match(tablet,/aria-label="Approve item"/);
+  assert.equal(controls.length,0,'tablet never mounts the animated Glisse approval button');
+  assert.equal(staticControls.length,1);
+  staticControls[0].onClick();
+  assert.deepEqual(approvals,['approved-card','approved-card']);
   const desktop = render({compactEditor:false});
   assert.match(desktop,/aria-label="Move tile"/);
   assert.match(desktop,/aria-label="Delete item"/);
@@ -93,5 +104,5 @@ test('approval placement stays between independent glass plates and blocks stale
   assert.match(app,/const beginTileResize[\s\S]+?if \(compactEditor \|\| !stage/);
   assert.match(app,/const beginTileSwap[\s\S]+?if \(compactEditor \|\| !stage/);
   assert.match(app,/function onStagePointerMove[\s\S]+?gesture.kind === 'pinch'/);
-  assert.match(app,/onClick=\{\(\) => onApprove\(item.id\)\}/);
+  assert.match(app,/onClick:\(\)=>onApprove\(item.id\)/);
 });

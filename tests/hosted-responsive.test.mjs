@@ -23,12 +23,12 @@ function declarations(sheet, condition, selector) {
   return result;
 }
 
-test('only the lower Glass Save panel widens on phones; the separate top stays intrinsic', () => {
-  const editorChrome = '.sb-editor-chrome > .sb-mobile-board-controls.lg-glass';
-  const editorTop = '.sb-editor-chrome > .sb-mobile-board-top.lg-glass';
-  const editorSave = '.sb-editor-chrome > .sb-mobile-board-bottom.lg-glass';
+test('bare controls have no shared surface; only phone Save spans safe width and tablet Save docks right', () => {
+  const editorChrome = '.sb-editor-chrome > .sb-mobile-board-controls';
+  const editorTop = '.sb-editor-chrome > .sb-mobile-board-top';
+  const editorSave = '.sb-editor-chrome > .sb-mobile-board-bottom';
   const reviewTop = '.sb-review-top .sb-review-chrome.lg-glass';
-  const reviewSave = '.sb-review-page > .sb-review-mobile-save.lg-glass';
+  const reviewSave = '.sb-review-page > .sb-review-mobile-save';
   const tablet = declarations(authorCss,mobile,editorChrome);
   assert.equal(tablet.get('width'),'max-content');
   assert.match(tablet.get('max-inline-size'),/var\(--sb-mobile-inset-start\).*var\(--sb-mobile-inset-end\)/);
@@ -51,8 +51,18 @@ test('only the lower Glass Save panel widens on phones; the separate top stays i
   assert.equal(declarations(reviewCss,phone,'.sb-review-mobile-save .sb-review-mobile-save-button').get('inline-size'),'100%');
   assert.equal(declarations(reviewCss,null,'.sb-review-mobile-save').get('display'),'none');
   assert.equal(declarations(reviewCss,null,'.sb-review-toolbar .sb-review-save').get('display'),undefined);
-  assert.equal(declarations(reviewCss,mobile,'.sb-review-toolbar .sb-review-save').get('display'),'none');
-  assert.equal(declarations(reviewCss,mobile,'.sb-review-toolbar button').get('min-block-size'),'44px');
+  assert.equal(tablet.get('pointer-events'),'none');
+  assert.equal(tablet.get('gap'),'.875rem');
+  assert.equal(declarations(authorCss,mobile,'.sb-app[data-sb-tablet] .sb-editor-chrome > .sb-mobile-board-bottom').get('inset-inline-start'),'auto');
+  assert.equal(declarations(reviewCss,mobile,'.sb-review-page[data-sb-tablet] > .sb-review-mobile-save').get('inset-inline-start'),'auto');
+  assert.equal(declarations(reviewCss,mobile,'.sb-review-compact-top').get('gap'),'.875rem');
+  for (const rule of [tablet,declarations(reviewCss,mobile,reviewSave)]) {
+    for (const property of ['background','border','box-shadow','backdrop-filter']) assert.ok(!rule.has(property));
+  }
+  const tabletEffects=declarations(authorCss,null,'[data-sb-tablet] :is(.lg-glass, .sb-review-approve)');
+  assert.equal(tabletEffects.get('backdrop-filter'),'none');
+  assert.equal(declarations(authorCss,null,'[data-sb-tablet] :is(.lg-glass, .lg-dialog-card, .sb-tile-media, .sb-review-approve)').get('animation'),'none');
+  assert.match(app,/data-glisse-backdrop=\{tablet \? undefined : ''\}/);
   assert.equal(declarations(reviewCss,mobile,'.sb-review-page').get('padding-block-end'),'var(--sb-review-bottom-reserve)');
   assert.equal(declarations(reviewCss,mobile,'.sb-review-cards :is(button, a, video)').get('scroll-margin-block-end'),
     'var(--sb-review-bottom-reserve)');
@@ -66,17 +76,17 @@ test('small screens replace shortcut hints without adding editor controls or cha
   assert.equal(declarations(authorCss,null,'.sb-mobile-board-controls, .sb-empty > .sb-empty-touch').get('display'),'none');
   assert.match(app,/className="sb-board-empty-overlay pointer-events-none[^"]*"/);
   assert.match(app,/className="sb-empty-title sb-empty-touch">This board is empty/);
-  const top=app.match(/<Glass ref=\{mobileTopChromeRef\}[^>]+>[\s\S]+?<\/Glass>/)?.[0];
-  const bottom=app.match(/<Glass ref=\{mobileBottomChromeRef\}[^>]+>[\s\S]+?<\/Glass>/)?.[0];
-  assert.match(top,/Moodboard[\s\S]+Styleboard[\s\S]+aria-label="Reset artboard view" onClick=\{resetView\}/);
-  assert.doesNotMatch(top,/saveExplicit|sb-mobile-board-save/);
+  const top=app.match(/<div ref=\{mobileTopChromeRef\}[^>]+>[\s\S]+?<\/div>/)?.[0];
+  const bottom=app.match(/<div ref=\{mobileBottomChromeRef\}[^>]+>[\s\S]+?<\/div>/)?.[0];
+  assert.match(top,/CompactBoardControls[\s\S]+onValueChange=\{switchBoard\}[\s\S]+resetLabel="Reset artboard view" onReset=\{resetView\}/);
+  assert.doesNotMatch(top,/saveExplicit|sb-mobile-board-save|<Glass/);
   assert.match(bottom,/className="sb-mobile-board-save"[\s\S]+?onClick=\{saveExplicit\}/);
-  assert.doesNotMatch(bottom,/Moodboard|Styleboard|resetView/);
+  assert.doesNotMatch(bottom,/Moodboard|Styleboard|resetView|<Glass/);
   assert.match(app,/const saveExplicit = hosted\?\(\)=>void saveHostedWorkspace\(\):saveBoardOnDevice/);
   assert.match(app,/onApprove=\{approveTile\}/);
   assert.match(review,/data-tooltip="Reset requires editor access" aria-label="Reset" onClick=\{requestEditor\}/);
   assert.match(review,/const saveApprovals = \(\) => void perform\('review-save'\)/);
-  const mobileSave=review.match(/<Glass[^>]*sb-review-mobile-save[^>]*>[\s\S]+?<\/Glass>/)?.[0];
+  const mobileSave=review.match(/<div[^>]*sb-review-mobile-save[^>]*>[\s\S]+?<\/div>/)?.[0];
   assert.match(mobileSave,/onClick=\{saveApprovals\}/);
   assert.doesNotMatch(mobileSave,/requestEditor|Approve.*Unapprove/);
   assert.match(review,/className="sb-review-approve"[\s\S]+?onClick=\{\(\) => toggle\(card\)\}/);

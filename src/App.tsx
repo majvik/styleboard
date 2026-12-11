@@ -26,7 +26,8 @@ import { ViewportOverview } from './ViewportOverview';
 import { screenToWorld, worldToScreen, zoomAtScreenPoint } from './viewport-engine';
 import { computeResizeDraft, type Dir } from './resize';
 import { isStageControl, wantsStagePan } from './stage-pointer';
-import { compactEditorMatches, placeCompactApproval, subscribeCompactEditor } from './compact-editor';
+import { compactEditorMatches, placeCompactApproval, subscribeCompactEditor, subscribeTabletEditor, tabletEditorMatches } from './compact-editor';
+import { CompactBoardControls, CompactButton } from './CompactBoardControls';
 import { BOARD_CARD_LIMIT, MAX_LOCAL_MEDIA_BYTES, boardExternalUrl, boardPasteTarget, localMediaKind,
   makeBoardAddLimiter, makeWorkspaceWriteGuard, parseSavedBackupBoard, type AddLease, type LocalWriteResult } from './board-beta';
 import React, { useEffect, useRef, useState, useLayoutEffect } from "react";
@@ -837,6 +838,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     return () => window.removeEventListener('storage',onStorage);
   },[board,projectId,workspaceDisk,mediaScope]);
   const compactEditor = React.useSyncExternalStore(subscribeCompactEditor, compactEditorMatches, () => false);
+  const tablet = React.useSyncExternalStore(subscribeTabletEditor, tabletEditorMatches, () => false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [activeMediaId, setActiveMediaId] = useState<string | null>(null);
   const onActiveMediaChange = React.useCallback((id: string, active: boolean) => {
@@ -2551,21 +2553,20 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
 
   return (
     <div className="sb-app bg-black text-neutral-200 select-none" data-theme="dark"
+      data-sb-tablet={tablet || undefined} data-glisse-refraction={tablet ? 'off' : undefined}
       style={chromeFrame ? { '--sb-frame-top': `${chromeFrame.y}px`,
         '--sb-frame-bottom-edge': `${chromeFrame.y + chromeFrame.height}px` } as React.CSSProperties : undefined}>
       <div className="sb-editor-chrome">
-        <Glass ref={mobileTopChromeRef} variant="clear" className="sb-toolbar-material sb-mobile-board-controls sb-mobile-board-top"
+        <div ref={mobileTopChromeRef} className="sb-mobile-board-controls sb-mobile-board-top"
           role="toolbar" aria-label="Board controls">
-          <SegmentedControl className="sb-tabs" aria-label="Boards"
-            items={[{value:'moodboard',label:'Moodboard'},{value:'styleboard',label:'Styleboard'}]}
-            value={board} onValueChange={value=>switchBoard(value as BoardKey)} size="sm" />
-          <Button size="sm" icon={<StyleboardIcon name="reset"/>} aria-label="Reset artboard view" onClick={resetView} />
-        </Glass>
-        <Glass ref={mobileBottomChromeRef} variant="clear" className="sb-toolbar-material sb-mobile-board-controls sb-mobile-board-bottom"
+          {compactEditor && <CompactBoardControls tablet={tablet} value={board} onValueChange={switchBoard}
+            resetIcon={<StyleboardIcon name="reset"/>} resetLabel="Reset artboard view" onReset={resetView} />}
+        </div>
+        <div ref={mobileBottomChromeRef} className="sb-mobile-board-controls sb-mobile-board-bottom"
           role="group" aria-label="Save board">
-          <Button className="sb-mobile-board-save" size="sm" disabled={hostedBusy} aria-label={saveLabel}
-            onClick={saveExplicit} tint="#30d158">Save</Button>
-        </Glass>
+          {compactEditor && <CompactButton tablet={tablet} className="sb-mobile-board-save" disabled={hostedBusy}
+            aria-label={saveLabel} onClick={saveExplicit} tint="var(--lg-on)">Save</CompactButton>}
+        </div>
         <Glass className="sb-toolbar-material sb-shell-corner sb-shell-corner-left" variant="clear">
           <Button ref={projectsButtonRef} icon={<Folder size={17} strokeWidth={1.5} aria-hidden="true" />}
             aria-label="Projects" aria-controls="sb-projects-panel" aria-expanded={projectsOpen}
@@ -2669,7 +2670,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
       <div
         ref={containerRef}
         className="sb-canvas-viewport"
-        data-glisse-backdrop=""
+        data-glisse-backdrop={tablet ? undefined : ''}
         data-resize-active={resizeDraft?.board === board && resizeDraft.base === items ? '' : undefined}
         tabIndex={0}
         role="region"
@@ -2726,6 +2727,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
                 selected={isSelected}
                 swapTarget={!compactEditor && swapTargetId === it.id}
                 compactEditor={compactEditor}
+                tablet={tablet}
                 inlineApproval={approval?.inline === true}
                 approvalX={approval?.anchor?.x}
                 approvalY={approval?.anchor?.y}
@@ -2903,7 +2905,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
 
 const Tile = React.memo(function Tile({
   item, mediaScope, tileStorage, displayWidth, displayHeight, onDelete, onApprove, onMediaView, spaceHeld, ctrlHeld, isMoodboard,
-  selected, swapTarget, compactEditor, inlineApproval, approvalX, approvalY,
+  selected, swapTarget, compactEditor, tablet, inlineApproval, approvalX, approvalY,
   compactHud, canResize, compactHudAnchor, compactHudHostRef, notify,
   mediaAllowed, mediaActive, onActiveMediaChange, onSelect, onStartResize, onStartSwap
 }: {
@@ -2919,6 +2921,7 @@ const Tile = React.memo(function Tile({
   selected: boolean;
   swapTarget: boolean;
   compactEditor: boolean;
+  tablet: boolean;
   inlineApproval: boolean;
   approvalX?: number;
   approvalY?: number;
@@ -3148,9 +3151,10 @@ const Tile = React.memo(function Tile({
     />;
   }
 
-  const approvalButton = <Button className="sb-tile-hud-button sb-tile-approve" tint="#30d158"
-    size="md" icon={<StyleboardIcon name="check" />} aria-label={item.approved ? 'Unapprove item' : 'Approve item'}
-    aria-pressed={item.approved} data-tooltip={item.approved ? 'Unapprove' : 'Approve'} onClick={() => onApprove(item.id)} />;
+  const approvalProps = { className:'sb-tile-hud-button sb-tile-approve', tint:'#30d158',
+    icon:<StyleboardIcon name="check" />, 'aria-label':item.approved ? 'Unapprove item' : 'Approve item',
+    'aria-pressed':item.approved, 'data-tooltip':item.approved ? 'Unapprove' : 'Approve', onClick:()=>onApprove(item.id) };
+  const approvalButton = tablet ? <CompactButton tablet {...approvalProps} /> : <Button size="md" {...approvalProps} />;
   const approvalPortal = compactEditor && !inlineApproval && selected && approvalX !== undefined && approvalY !== undefined;
   const portalKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
     const buttons = event.currentTarget.querySelectorAll('button:not(:disabled)');

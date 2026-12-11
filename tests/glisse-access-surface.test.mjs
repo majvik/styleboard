@@ -14,7 +14,7 @@ const read=name=>readFileSync(new URL('../src/'+name,import.meta.url),'utf8');
 function compile(name,extra={}){
   const exports={};
   const modules={'react':react,'react/jsx-runtime':runtime,'glisse':glisse,'lucide-react':icons,
-    './hosted-access.css':{}, './hosted-review.css':{}, './hosted-workspace':{}, './hosted-review-handoff':{},...extra};
+    './compact-editor':{subscribeTabletEditor:()=>()=>{},tabletEditorMatches:()=>false}, './hosted-access.css':{}, './hosted-review.css':{}, './hosted-workspace':{}, './hosted-review-handoff':{},...extra};
   const {outputText}=ts.transpileModule(read(name),{compilerOptions:{module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX,target:ts.ScriptTarget.ES2022}});
   runInNewContext(outputText,{exports,require:key=>modules[key]??assert.fail('Unexpected import: '+key)});
   return exports;
@@ -40,7 +40,7 @@ test('Review shares the gate surface without adding a backdrop or closed Modal t
   const source=read('HostedReviewGate.tsx');
   const marker='if (gate !== \'ready\' || !review)';
   const gate=source.slice(source.indexOf(marker),source.indexOf('return <main className="sb-review-page"',source.indexOf(marker)));
-  assert.match(gate,/data-glisse-backdrop="" aria-hidden="true"/);
+  assert.match(gate,/data-glisse-backdrop=\{tablet \? undefined : ''\} aria-hidden="true"/);
   assert.match(gate,/variant="regular" className="sb-access-surface sb-review-box"/);
   const active=source.slice(source.indexOf('return <main className="sb-review-page"',source.indexOf(marker)));
   assert.match(active,/\{prompt && <Modal open\b/);
