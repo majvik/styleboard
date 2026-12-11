@@ -353,6 +353,9 @@ button:focus-visible, input:focus-visible, label:has(input[type="file"]:focus-vi
 .sb-conflict-banner p { margin: .2rem 0 0; color: hsl(var(--muted-foreground)); font-size: .8rem; }
 .sb-conflict-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .5rem; }
 .sb-conflict-actions .sb-btn { min-height: 2rem; padding: 0 .65rem; font-size: .75rem; }
+/* Glisse rehearses a dummy glass card while this dialog is still closed.
+   Don't paint that scaling outline; a real open/dismiss still uses Glisse. */
+.sb-setup-modal.lg-dialog[data-ahead]:not([open]) { opacity: 0; pointer-events: none; }
 .sb-setup-modal .lg-modal-bar { padding-inline: 20px 10px; }
 .sb-setup-modal .lg-modal-bar .lg-sheet-close {
   grid-area: 1 / 3;
