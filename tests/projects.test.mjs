@@ -127,7 +127,7 @@ test('actual sidebar delete action requires exact workspace name; no cloud/cache
   const stale = db.getItem(PROJECT_CATALOG_KEY);
   let reply, count = 0;
   const context = {
-    projectId: SHARED_PROJECT, savingBoard:false, exportTaskRef:{current:{busy:false}}, heavyBusy:false,
+    hosted:undefined,demo:undefined,projectId: SHARED_PROJECT, savingBoard:false, exportTaskRef:{current:{busy:false}}, heavyBusy:false,
     workspaceLive:{current:true}, SHARED_PROJECT, loadProjectCatalog, localStorage:db,
     askEditor: async () => { count++; return reply; }, showToast() {},
     onProjectAction: action => { recordProjectAction(db, action); return true; },

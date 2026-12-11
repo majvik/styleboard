@@ -34,7 +34,7 @@ test('99 parent cards plus competing files only decode/store one; another board 
   const itemsRef={current:Array.from({length:99},(_,i)=>card(String(i)))};
   const calls={decode:0,put:0,remove:[]};
   const ctx={
-    reserveBoardAdd:{current:makeBoardAddLimiter()},BOARD_CARD_LIMIT,MAX_LOCAL_MEDIA_BYTES,localMediaKind,IDB_URL_PREFIX:'idb://',
+    mediaScope:undefined, reserveBoardAdd:{current:makeBoardAddLimiter()},BOARD_CARD_LIMIT,MAX_LOCAL_MEDIA_BYTES,localMediaKind,IDB_URL_PREFIX:'idb://',
     boardRef:{current:'styleboard'},boardSelectionEpochRef:{current:0},workspaceLive:{current:true},
     itemsRef, WRef:{current:240}, HRef:{current:240},moodShuffleIntensity:40,GUTTER:1,uid:()=> 'fresh-card',
     crypto:{randomUUID:()=> 'fresh-blob'}, URL:{createObjectURL:()=> 'blob:fixture',revokeObjectURL(){}},
@@ -156,7 +156,7 @@ test('actual owner backup and restore handlers keep local bytes and the existing
   }]};
   const funcs=app.slice(app.indexOf('  async function prepareLocalBackup('),app.indexOf('  async function connectLegacyCloud()'));
   const run=runInNewContext(compile(funcs+'\n({prepareLocalBackup,importLocalBackup});'),{
-    buildLocalBackup:()=>source, backupOperation:{current:false},setBackupBusy(){},setSettingsOpen(){},workspaceLive:{current:true},
+    mediaScope:undefined, buildLocalBackup:()=>source, backupOperation:{current:false},setBackupBusy(){},setSettingsOpen(){},workspaceLive:{current:true},
     createProjectBackup, readProjectBackup, restoreProjectBackup, ProjectBackupError,
     isIdbUrl:url=>url.startsWith('idb://'),idFromIdbUrl:url=>url.slice(6),
     idbGetBlob:async id=>{tally.push(id);return new Blob(['video original'],{type:'video/mp4'});},
