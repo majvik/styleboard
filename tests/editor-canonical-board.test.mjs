@@ -21,10 +21,12 @@ test('an offscreen approved tile is absent from detail but still exported from t
     camera: { scale: 1, tx: 0, ty: 0 }, viewport: { width: 200, height: 200 }, cell: 16,
   });
   assert.deepEqual(scene.detail.map(tile => tile.id), ['inside']);
-  const bundle = await collectStyleboardExport('styleboard', tiles, { width: 3840, height: 3840, cell: 16 },
-    { fetchImpl: async () => { throw new Error('test network is offline'); } });
-  const links = await bundle.entries.find(entry => entry.path === 'links.md').data.text();
-  assert.match(links, /https:\/\/example\.test\/outside/);
+  const sent = [];
+  const gif = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
+  const bundle = await collectStyleboardExport('styleboard', tiles,
+    { fetchImpl: async url => { sent.push(String(url)); return new Response(gif); } });
+  assert.ok(sent.includes('https://example.test/outside'));
+  assert.ok(bundle.entries.some(entry => entry.path === 'media/002-image.gif'));
 });
 
 test('App wiring keeps manual save and export sourced from canonical items, not the viewport', () => {

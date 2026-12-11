@@ -143,16 +143,10 @@ type Reference = {
   kind: ExportMediaKind | 'site';
   gx: number; gy: number; gw: number; gh: number;
   approved?: boolean | number;
-  mediaView?: { zoom: number; x: number; y: number };
-  natW?: number; natH?: number;
 };
-type Artboard = { width: number; height: number; cell: number };
-type ReferenceRow = Omit<Reference, 'url' | 'approved' | 'id'> & {
-  label: string;
-  source?: ReturnType<typeof exportSourceLink>;
-  path?: string;
-  failure?: MediaFailure;
-};
+
+export type StyleboardArchiveEntry = { path: string; data: Blob };
+type SourceLink = { label: string; source: NonNullable<ReturnType<typeof exportSourceLink>> };
 
 export function hasApprovedStyleboardReferences(board: string, items: readonly Pick<Reference, 'approved'>[]) {
   return board === 'styleboard' && items.some(item => item.approved === true || item.approved === 1);
@@ -165,73 +159,21 @@ function approvedRows<T extends Reference>(board: string, items: readonly T[]) {
     : [];
 }
 
-const reasons: Record<MediaFailure, string> = {
-  'not-found': 'the local file could not be read on this device',
-  'network': 'the original could not be fetched (host access, CORS or a redirect)',
-  'timeout': 'the export time limit was reached',
-  'too-large': 'a file or archive size limit was reached',
-  'unsupported': 'the response was not a supported passive image or video file',
-  'private-source': 'the source was not an exportable public URL or local media',
-};
-
-function md(body: string) { return new Blob([body], { type: 'text/markdown;charset=utf-8' }); }
-
-function designMarkdown(artboard: Artboard, rows: readonly ReferenceRow[], assetCount: number,
-  mediaMissing: number, hasLinks: boolean) {
-  const dimension = (n: number) => Number.isSafeInteger(n) && n > 0;
-  const validArtboard = [artboard.width, artboard.height, artboard.cell].every(dimension);
-  const lines = [
-    '# Styleboard design references', '',
-    '## Overview', '',
-    'This handoff records the approved visual references from this Styleboard, not a finished design system.',
-    'The board does not declare approved brand colors, fonts, or component tokens. No such values are inferred.',
-    '',
-    '- Approved cards: ' + rows.length,
-    '- Media files included: ' + assetCount,
-    '- Media originals not included: ' + mediaMissing,
-    ...(hasLinks ? ['- [Online references and source links](links.md) — `@links.md`'] : []),
-    '',
-    '## Layout', '',
-    ...(validArtboard ? [`Reference artboard: ${artboard.width} × ${artboard.height} px. Grid unit: ${artboard.cell} px.`]
-      : ['The reference artboard dimensions are unavailable.']),
-    'Positions describe the reference board (not an implementation grid). Cards are ordered top-to-bottom, then left-to-right.', '',
-    '### Approved references', '',
+export function styleboardArchiveEntries(entries: readonly StyleboardArchiveEntry[], design?: string): StyleboardArchiveEntry[] {
+  return [
+    ...(design ? [{ path: 'design.md', data: new Blob([design], { type: 'text/markdown;charset=utf-8' }) }] : []),
+    ...entries.filter(entry => entry.path === 'links.md' || entry.path.startsWith('media/')),
   ];
-  for (const row of rows) {
-    const { gx, gy, gw, gh, label, path, source, kind, failure } = row;
-    const px = [gx, gy, gw, gh].map(n => n * artboard.cell);
-    const geometry = validArtboard && px.every(Number.isSafeInteger) && dimension(px[2]) && dimension(px[3])
-      ? `x ${px[0]}, y ${px[1]}, ${px[2]} × ${px[3]} px` : 'position unavailable';
-    const reference = path ? `[Open ${label} locally](${path}) — ` + '`@' + path + '`'
-      : kind === 'site' ? (source ? 'Online reference in [links.md](links.md)' : 'No shareable source URL')
-      : `Original not included: ${reasons[failure ?? 'unsupported']}${source ? '; see [links.md](links.md)' : '; no shareable source URL'}`;
-    const details = [];
-    if (kind !== 'site' && dimension(row.natW ?? 0) && dimension(row.natH ?? 0)) {
-      details.push(`Source dimensions recorded on the board: ${row.natW} × ${row.natH} px.`);
-    }
-    const crop = row.mediaView;
-    if (kind !== 'site' && crop && [crop.x, crop.y, crop.zoom].every(Number.isFinite)
-      && crop.zoom > 0 && (crop.zoom !== 100 || crop.x !== 0 || crop.y !== 0)) {
-      details.push(`Board preview only: ${crop.zoom}% zoom, ${crop.x}% horizontal / ${crop.y}% vertical pan.`);
-    }
-    lines.push(`- **${label}** (${geometry}): ${reference}.${details.length ? ' ' + details.join(' ') : ''}`);
-  }
-  lines.push('', "## Do's and Don'ts", '',
-    '- Use the references as evidence when agreeing on design direction.',
-    '- Validate concrete styling and accessibility requirements before treating them as design rules.',
-    '- Do not treat colors, typography or layout inferred from screenshots as approved design tokens.', '');
-  return lines.join('\n');
 }
 
-function linksMarkdown(rows: readonly ReferenceRow[]) {
+function linksMarkdown(rows: readonly SourceLink[]) {
   const links = rows.flatMap(row => {
-    if (!row.source) return [];
     const { href, shortened } = row.source;
     return [`- [${row.label}](<${href.replace(/&/g, '&amp;')}>)${shortened ? ' (private or tracking parameters removed)' : ''}`];
   });
   return links.length ? [
     '# Styleboard links', '',
-    'Online references and public source URLs for the approved cards in [design.md](design.md).',
+    'Public links explicitly approved in the Styleboard.',
     'Opening a link contacts its host. Some media hosts may restrict access or downloads.', '',
     ...links, '',
   ].join('\n') : null;
@@ -239,17 +181,15 @@ function linksMarkdown(rows: readonly ReferenceRow[]) {
 
 type BundleOptions<T> = ExportOptions & { getKind?: (item: T) => Reference['kind'] };
 
-export async function collectStyleboardExport<T extends Reference>(board: string, items: readonly T[], artboard: Artboard,
+export async function collectStyleboardExport<T extends Reference>(board: string, items: readonly T[],
   options: BundleOptions<T> = {}) {
-  const references = approvedRows(board, items).map(item => ({
-    ...item, kind: options.getKind?.(item) ?? item.kind, mediaView: item.mediaView ? { ...item.mediaView } : undefined,
-  }));
+  const references = approvedRows(board, items).map(item => ({ ...item, kind: options.getKind?.(item) ?? item.kind }));
   if (!references.length) return null;
   const limits = { ...EXPORT_LIMITS, ...options.limits };
   const end = Date.now() + limits.overallMs;
-  const rows: ReferenceRow[] = [];
-  const assets: { path: string; data: Blob }[] = [];
-  const found = new Map<string, Pick<ReferenceRow, 'path' | 'failure'>>();
+  const linkRows: SourceLink[] = [];
+  const assets: StyleboardArchiveEntry[] = [];
+  const found = new Map<string, { path?: string; failure?: MediaFailure }>();
   const digits = Math.max(3, String(references.length).length);
   let bytes = 0, missing = 0;
 
@@ -267,10 +207,11 @@ export async function collectStyleboardExport<T extends Reference>(board: string
     await Promise.all(requests.values());
     for (let i = 0; i < batch.length; i++) {
       const item = batch[i];
-      const { kind, gx, gy, gw, gh, url } = item;
+      const { kind, url } = item;
       const number = String(first + i + 1).padStart(digits, '0');
       const label = number + ' ' + (kind === 'site' ? 'Website' : kind === 'image' ? 'Image' : 'Video');
-      const source = exportSourceLink(url);
+      const source = kind === 'site' ? exportSourceLink(url) : undefined;
+      if (source) linkRows.push({ label, source });
       const key = keyOf(item);
       let result = found.get(key);
       if (kind !== 'site' && !result) {
@@ -287,15 +228,12 @@ export async function collectStyleboardExport<T extends Reference>(board: string
         found.set(key, result);
       }
       if (kind === 'site' ? !source : !result?.path) missing++;
-      rows.push({ label, kind, gx, gy, gw, gh, mediaView: item.mediaView, natW: item.natW, natH: item.natH, source, ...result });
     }
   }
 
-  const links = linksMarkdown(rows);
-  const design = designMarkdown(artboard, rows, assets.length, rows.filter(row => row.failure).length, Boolean(links));
+  const links = linksMarkdown(linkRows);
   return {
-    entries: [{ path: 'design.md', data: md(design) }, ...assets,
-      ...(links ? [{ path: 'links.md', data: md(links) }] : [])],
+    entries: [...assets, ...(links ? [{ path: 'links.md', data: new Blob([links], { type: 'text/markdown;charset=utf-8' }) }] : [])],
     assetCount: assets.length,
     missing,
   };

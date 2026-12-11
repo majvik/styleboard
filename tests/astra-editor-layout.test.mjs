@@ -53,7 +53,7 @@ test('toolbar and dock preserve original controls and order, with keyboard Reset
   const dock = app.slice(app.indexOf('aria-label="Board tools"'), app.indexOf('ref={containerRef}', app.indexOf('aria-label="Board tools"')));
   for (const [section, labels] of [
     [toolbar, ['aria-label="Boards"', 'aria-label="Canvas width"', 'aria-label="Recalc canvas size"', 'aria-label="Canvas zoom"', "label: 'Board storage'"]],
-    [dock, ['Add media', 'Paste link from clipboard', "'Collect'", "'Shuffle'", 'Shuffle intensity', 'Export approved Styleboard references', '>Reset view<', '>Save<']],
+    [dock, ['Add media', 'Paste link from clipboard', "'Collect'", "'Shuffle'", 'Shuffle intensity', 'onClick={exportApprovedDesign}', '>Reset view<', '>Save<']],
   ]) {
     let last = -1;
     for (const label of labels) {

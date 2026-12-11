@@ -762,3 +762,16 @@ button:focus-visible, input:focus-visible, label:has(input[type="file"]:focus-vi
   background: rgb(130 200 255 / .15);
   pointer-events: none;
 }
+.lg-button.sb-design-export { gap: .45rem; border-radius: 9999px; padding-inline: .85rem; height: 36px; min-height: 36px; }
+@media (max-width: 700px), (pointer: coarse) {
+  .lg-button.sb-design-export { height: 44px; min-height: 44px; }
+}
+.lg-button.sb-design-export[data-design-mode="design"] {
+  --lg-within: transparent;
+  --lg-glass: transparent;
+  --lg-glass-active: transparent;
+  background: transparent;
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}

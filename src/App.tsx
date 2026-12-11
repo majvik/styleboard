@@ -15,7 +15,8 @@ import { remoteLoad, remotePoll, remoteSave, remoteSaveNow, remoteSetupStatus, u
   type ArtboardDimensions, type RemoteSaveError, type RemoteSavedResult, type RemoteSaveOptions } from './remote';
 import { BoardStorageDialog } from './BoardStorageDialog';
 import { mergeBoardItems } from './collaboration';
-import { collectStyleboardExport, hasApprovedStyleboardReferences, requestStyleboardZipDownload } from './design-export';
+import { collectStyleboardExport, hasApprovedStyleboardReferences, requestStyleboardZipDownload, styleboardArchiveEntries } from './design-export';
+import { designAiRequest, designAuthDestination, designButtonMode, prepareDesignPreviews, type DesignStatus } from './styleboard-ai';
 import { makeExportZip } from './export-zip';
 import { Check, ChevronDown, ClipboardPaste, Combine, Copy, Download, Hand, ImagePlus, Link2, Minus, Move, Plus, RotateCcw, Settings2, Shuffle, Trash2, X, ZoomIn, ZoomOut } from 'lucide-react';
 import { Button, Glass, Input, Progress, SegmentedControl, Spinner, Toolbar } from 'glisse';
@@ -792,14 +793,14 @@ function useTileHandler<A extends unknown[], R>(handler: (...args: A) => R) {
 }
 
 function AppInner() {
-  const [board, setBoard] = useState<BoardKey>("moodboard");
-  const [items, setItems] = useState<SBItem[]>(() => loadBoard("moodboard"));
+  const [board, setBoard] = useState<BoardKey>(() => new URLSearchParams(location.search).has('styleboardAi') ? 'styleboard' : 'moodboard');
+  const [items, setItems] = useState<SBItem[]>(() => loadBoard(board));
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [activeMediaId, setActiveMediaId] = useState<string | null>(null);
   const onActiveMediaChange = React.useCallback((id: string, active: boolean) => {
     setActiveMediaId(current => active ? id : current === id ? null : current);
   }, []);
-  const [itemsBoard, setItemsBoard] = useState<BoardKey>("moodboard");
+  const [itemsBoard, setItemsBoard] = useState<BoardKey>(board);
   const [setupGuideOpen, setSetupGuideOpen] = useState(false);
   const [collaborationConflict, setCollaborationConflict] = useState<{ board: BoardKey; items: SBItem[] | null; revision: number; message: string;
     artboard?: ArtboardDimensions; metadataVersion?: 1 } | null>(null);
@@ -1126,7 +1127,40 @@ function AppInner() {
   const boardLoadRevisionRef = useRef(0);
   const [savingBoard, setSavingBoard] = useState(false);
   const [exportingBoard, setExportingBoard] = useState(false);
+  const [designStatus, setDesignStatus] = useState<DesignStatus>({ state: 'unavailable' });
   const exportTaskRef = useRef({ epoch: 0, busy: false });
+  const designMode = items.some(item => item.approved && effectiveMediaKind(item) !== 'site')
+    ? designButtonMode(designStatus) : 'archive';
+  useEffect(() => {
+    const url = new URL(location.href);
+    const returned = url.searchParams.get('styleboardAi');
+    if (!returned) return;
+    url.searchParams.delete('styleboardAi');
+    window.history.replaceState(window.history.state, '', url.pathname + url.search + url.hash);
+    showToast(returned === 'connected'
+      ? 'OpenRouter connected. Click design.md to review sending previews.'
+      : 'OpenRouter was not connected. You can still export a ZIP.', returned === 'connected' ? 'ok' : 'err');
+  }, []);
+  useEffect(() => {
+    if (board !== 'styleboard') return;
+    let active = true;
+    const refresh = () => {
+      if (exportTaskRef.current.busy) return;
+      void designAiRequest('status').then(status => {
+        if (active && !exportTaskRef.current.busy) setDesignStatus(status);
+      }).catch(() => { if (active && !exportTaskRef.current.busy) setDesignStatus({ state: 'unavailable' }); });
+    };
+    refresh();
+    window.addEventListener('focus', refresh);
+    return () => { active = false; window.removeEventListener('focus', refresh); };
+  }, [board]);
+  useEffect(() => {
+    if (board !== 'styleboard' || !designStatus.retryAt) return;
+    const timer = window.setTimeout(() => {
+      void designAiRequest('status').then(setDesignStatus).catch(() => setDesignStatus({ state: 'unavailable' }));
+    }, Math.max(1000, designStatus.retryAt - Date.now() + 200));
+    return () => window.clearTimeout(timer);
+  }, [board, designStatus.retryAt]);
   const exportFileRef = useRef<{ items: SBItem[]; size: CanvasSize; href: string; missing: number; retry: boolean; expires: number } | null>(null);
   useEffect(() => () => {
     exportTaskRef.current.epoch++;
@@ -1599,48 +1633,87 @@ function AppInner() {
     if (task.busy || !hasApprovedStyleboardReferences(target, items)) return;
     const size = canvasByBoardRef.current.styleboard;
     const previous = exportFileRef.current;
-    const request = (href: string, missing: number, retry: boolean) => {
-      try {
-        requestStyleboardZipDownload(href);
-        const summary = missing
-          ? `ZIP ready. ${missing} ${missing === 1 ? 'reference' : 'references'} unavailable; see design.md.`
-          : 'Styleboard ZIP ready.';
-        showToast(summary + (retry ? '' : ' If saving does not start, choose Export again.'), missing ? 'err' : 'ok');
-      } catch {
-        showToast('ZIP ready. Choose Export again to save it.', 'err');
-      }
-    };
-    if (previous?.items === items && previous.size === size && !previous.retry) {
-      // A second direct click also works where browsers block an asynchronous download.
+    if (designMode === 'archive' && previous?.items === items && previous.size === size && !previous.retry) {
       previous.retry = true;
-      request(previous.href, previous.missing, true);
+      try { requestStyleboardZipDownload(previous.href); }
+      catch { showToast('The browser blocked the ZIP download.', 'err'); }
       return;
     }
-
     task.busy = true;
     const epoch = ++task.epoch;
     setExportingBoard(true);
-    showToast('Preparing Styleboard ZIP…', 'ok');
     try {
-      const prepared = await collectStyleboardExport(target, items, { width: size.w, height: size.h, cell: GRID }, {
-        getKind: effectiveMediaKind,
-        resolveLocalBlob: url => idbGetBlob(idFromIdbUrl(url)),
+      let consent = false;
+      if (designMode === 'design') {
+        const status = await designAiRequest('status').catch(() => ({ state: 'unavailable' } as const));
+        if (epoch !== task.epoch) return;
+        setDesignStatus(status);
+        if (status.state === 'connect' && window.confirm(
+          'Connect your personal OpenRouter account? Only a free route is used. No images are sent while connecting. Cancel exports media and links only.'
+        )) {
+          const start = await designAiRequest('start').catch(() => null);
+          const auth = designAuthDestination(start?.authorizing);
+          if (epoch !== task.epoch) return;
+          if (auth) { window.location.assign(auth); return; }
+          setDesignStatus({ state: 'unavailable', retryAt: Date.now() + 60_000 });
+          showToast('Could not connect OpenRouter. Preparing media and links only.', 'err');
+        } else if (status.state === 'ready') {
+          consent = window.confirm('Send up to 24 small approved-media previews to OpenRouter and '
+            + (status.provider ?? 'its model provider') + '? Proceed only if all materials are public, non-confidential and contain no personal data. '
+            + 'No originals or site links are sent. Cancel exports media and links only.');
+        }
+      }
+      showToast(consent ? 'Preparing approved previews…' : 'Preparing Styleboard ZIP…', 'ok');
+      const prepared = await collectStyleboardExport(target, items, {
+        getKind: effectiveMediaKind, resolveLocalBlob: url => idbGetBlob(idFromIdbUrl(url)),
       });
-      if (!prepared) return;
-      const zip = await makeExportZip(prepared.entries);
+      if (!prepared || epoch !== task.epoch) return;
+      if (!prepared.entries.length) { showToast('No approved media or public links were available to archive.', 'err'); return; }
+      let markdown: string | undefined;
+      let notice = '';
+      if (consent) {
+        const { previews, available } = await prepareDesignPreviews(prepared.entries);
+        if (epoch !== task.epoch) return;
+        if (!previews.length) notice = 'No usable media previews. ';
+        else {
+          const result: DesignStatus = await designAiRequest('generate', { previews })
+            .catch(() => ({ state: 'unavailable' } as const));
+          if (epoch !== task.epoch) return;
+          if (result.state === 'generated' && result.markdown) {
+            markdown = result.markdown;
+            setDesignStatus({ state: 'daily', retryAt: result.retryAt });
+            if (previews.length < available) notice = `Design used ${previews.length} of ${available} available previews. `;
+          } else {
+            setDesignStatus({ ...result, retryAt: result.retryAt ?? Date.now() + 60_000 });
+            notice = result.state === 'daily' ? 'Daily design already used. '
+              : result.state === 'rate' ? 'OpenRouter free quota or rate limit reached. '
+              : result.state === 'busy' ? 'A design generation is already running. '
+              : 'AI generation temporarily unavailable. ';
+          }
+        }
+      }
+      const zip = await makeExportZip(styleboardArchiveEntries(prepared.entries, markdown));
       if (epoch !== task.epoch) return;
       const href = URL.createObjectURL(zip);
       if (previous) {
         window.clearTimeout(previous.expires);
         URL.revokeObjectURL(previous.href);
+        exportFileRef.current = null;
       }
       const expires = window.setTimeout(() => {
-        if (exportFileRef.current?.href !== href) return;
         URL.revokeObjectURL(href);
-        exportFileRef.current = null;
+        if (exportFileRef.current?.href === href) exportFileRef.current = null;
       }, 60_000);
-      exportFileRef.current = { items, size, href, missing: prepared.missing, retry: false, expires };
-      request(href, prepared.missing, false);
+      // The completed daily design is never reachable from a later .zip click.
+      if (!markdown) exportFileRef.current = { items, size, href, missing: prepared.missing, retry: false, expires };
+      const missing = prepared.missing ? ` ${prepared.missing} approved references were unavailable.` : '';
+      try {
+        requestStyleboardZipDownload(href);
+        showToast(notice + (markdown ? 'Design ZIP ready.' : 'Media and links ZIP ready.') + missing,
+          notice || prepared.missing ? 'err' : 'ok');
+      } catch {
+        showToast(markdown ? 'The browser blocked the design ZIP download.' : 'ZIP ready. Click .zip again to save it.', 'err');
+      }
     } catch {
       if (epoch === task.epoch) showToast('Could not prepare the Styleboard ZIP.', 'err');
     } finally {
@@ -2425,7 +2498,14 @@ function AppInner() {
             <input type="text" inputMode="numeric" aria-label="Shuffle intensity value" value={intensityDraft ?? String(moodShuffleIntensity)} onChange={event => setIntensityDraft(event.currentTarget.value)} onBlur={event => { if (intensityDraft !== null) commitIntensityDraft(event.currentTarget.value); }} onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); event.currentTarget.blur(); } }} />
             <button type="button" aria-label="Increase shuffle intensity by 10" disabled={moodShuffleIntensity === 100} onClick={() => { setIntensityDraft(null); setMoodShuffleIntensity(value => Math.min(100, value + 10)); }}><StyleboardIcon name="plus" /></button>
           </Glass>,
-          ...(board === 'styleboard' ? [[{ label: 'Export approved Styleboard references', icon: <StyleboardIcon name="download" />, disabled: exportingBoard || !hasApprovedStyleboardReferences(board, items), onSelect: exportApprovedDesign }]] : []),
+          board === 'styleboard' && <Button size="sm" icon={<StyleboardIcon name="download" />}
+            data-design-mode={designMode} data-glisse-refraction={designMode === 'design' ? 'off' : undefined}
+            tint={designMode === 'archive' ? '#f4cb65' : undefined}
+            className={designMode === 'archive' ? 'sb-recalc-button sb-design-export' : 'sb-design-export'}
+            disabled={exportingBoard || !hasApprovedStyleboardReferences(board, items)}
+            aria-busy={exportingBoard} aria-label={designMode === 'design' ? 'Generate design.md from approved media' : 'Download ZIP of approved media and links'}
+            title={designStatus.state === 'daily' ? 'Design generation resets at midnight UTC' : undefined}
+            onClick={exportApprovedDesign}>{designMode === 'design' ? 'design.md' : '.zip'}</Button>,
           <Button size="sm" className="sb-reset-button" onClick={resetView}>Reset view</Button>,
           <Button className="sb-glisse-save" aria-label={savingBoard ? 'Saving board to database' : 'Save board to database'} title={savingBoard ? 'Saving board' : 'Save board to database'} disabled={savingBoard} aria-busy={savingBoard} onClick={saveBoardToCloud} tint="#30d158" loading={savingBoard}>Save</Button>,
         ]}

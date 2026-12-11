@@ -26,15 +26,27 @@ Vite проксирует запросы `/api` к локальным Netlify Fu
 
 Перед релизом запусти `npm test`, `npm run typecheck` и `npm run build`.
 
-## Экспорт Styleboard
+## Styleboard export
 
-Отметь карточки **Approve** и выбери **Export approved Styleboard references**. ZIP охватывает все одобренные карточки, включая те, что за пределами экрана:
+Approve the cards you want, then use the download button. It covers the whole board, not just the viewport.
 
-- `design.md`: раскладка, состав доски, относительные ссылки и статус каждого референса. Структура опирается на [спецификацию Google Labs DESIGN.md](https://github.com/google-labs-code/design.md/blob/main/docs/spec.md). Референсы не выдаются за утверждённые цвета, шрифты или токены.
-- `media/`: доступные оригиналы поддерживаемых растровых изображений и видео без перекодирования. Локальные файлы берутся из хранилища браузера.
-- `links.md`: публичные сайты и источники, если есть. Пароли, параметры доступа и фрагменты не переносятся.
+- **`design.md`** (transparent button): connect your own OpenRouter account and explicitly consent to sending up to 24 representative approved thumbnails/video stills. Use only public, non-confidential media without personal data. No original file bytes, site URLs or editor coordinates go to OpenRouter. One validated design per browser visitor session per UTC day. The AI ZIP contains its synthesized guidance, source IDs/relative references and the available original media.
+- **`.zip`** (yellow, like Recalc): available when AI is unconfigured, limited or temporarily unavailable. The ZIP contains available originals and, only if there are approved site/link cards with public URLs, `links.md`. It never contains an old, cached or sample `design.md`. No AI calls are made in this mode.
+- Original media keeps its bytes; inaccessible CORS/redirected resources, unsupported active formats such as SVG, and out-of-budget files are counted as unavailable. Limits: 96 MiB per media file, 384 MiB total. Links omit credentials, query parameters and fragments except a valid public YouTube video ID. No media provenance URLs are exported.
 
-Если файл недоступен или хост запрещает CORS, экспорт всё равно создаёт архив и указывает причину в `design.md`. Сайты и SVG не включаются как исполняемые документы. Медиа: не более 96 МиБ на файл, 384 МиБ в сумме. Если скачивание не началось, выбери Export ещё раз: готовый ZIP доступен минуту.
+### Enable the optional AI route
+
+ZIP export works without setup. No production-safe free provider is preselected. Enable only after verifying public commercial use, input handling and availability for your audience with the exact provider. Trial-only NVIDIA and Google AI Studio free routes are not supported here. Set these **server-only** Netlify variables:
+
+- `STYLEBOARD_AI_ORIGIN`: the exact deployed HTTPS origin, without a trailing slash.
+- `STYLEBOARD_AI_SESSION_SECRET`: a random 32-byte secret encoded as base64url (43 characters).
+- `STYLEBOARD_OPENROUTER_MODEL`: exact image-input/text-output `:free` model ID.
+- `STYLEBOARD_OPENROUTER_PROVIDER`: approved OpenRouter provider slug.
+- `STYLEBOARD_AI_PUBLIC_USE_VERIFIED=true`: only after reviewing the provider and model terms.
+
+The existing D1 settings are required. The flag does not enable any paid model. Each request verifies zero advertised cost and enforces zero price caps, single provider, no fallbacks and privacy filters. If the route cannot meet these requirements it fails closed to ZIP. The visitor key is in an encrypted, HttpOnly cookie expiring within a day, not the database or browser storage; OpenRouter prefills one-day expiry for its own key. Clearing browser cookies or switching browsers changes the visitor identity, not OpenRouter’s account limit. Revoke a key in the OpenRouter dashboard if desired.
+
+[OpenRouter PKCE](https://openrouter.ai/docs/guides/overview/auth/oauth) · [Provider routing](https://openrouter.ai/docs/guides/routing/provider-selection) · [Google Labs DESIGN.md reference](https://github.com/google-labs-code/design.md/blob/main/docs/spec.md).
 
 ## Cloudflare storage setup
 

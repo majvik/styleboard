@@ -47,5 +47,5 @@ test('Styleboard and Moodboard use the same approval styling, not an extra outli
   assert.match(app, /useVisibleTiles\(displayItems,[^)]*displayEdge, true\)/);
   assert.doesNotMatch(app, /ring-emerald-500|>APPROVED</);
   assert.match(app, /disabled=\{item\.approved\} aria-label="Delete item"/);
-  assert.match(app, /label: 'Export approved Styleboard references'/);
+  assert.match(app, /onClick=\{exportApprovedDesign\}/);
 });

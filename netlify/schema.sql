@@ -31,3 +31,10 @@ CREATE TABLE IF NOT EXISTS sb_board_artboards (
   CHECK ((board = 'moodboard' AND width * 9 = height * 16)
       OR (board = 'styleboard' AND width = height AND width >= 1920))
 );
+
+CREATE TABLE IF NOT EXISTS sb_ai_export_daily (
+  visitor TEXT NOT NULL, day TEXT NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('pending','done','rate')),
+  lease TEXT NOT NULL, until_ms INTEGER NOT NULL,
+  PRIMARY KEY(visitor, day)
+);

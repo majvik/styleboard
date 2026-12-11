@@ -1,5 +1,6 @@
 // netlify/functions/api.ts
 import type { Handler } from '@netlify/functions';
+import { handleStyleboardAi } from '../lib/styleboard-ai.ts';
 
 // AWS SDK signs browser uploads to Cloudflare R2.
 import { S3Client, PutObjectCommand, ListObjectsV2Command } from '@aws-sdk/client-s3';
@@ -153,6 +154,12 @@ function cryptoRandom() {
 export const handler: Handler = async (event) => {
   const url = new URL(event.rawUrl);
   const op = url.searchParams.get('op') || 'list';
+  if (op.startsWith('design-')) {
+    return handleStyleboardAi(op, event, {
+      env: process.env, db: CF_ACCOUNT_ID && CF_API_TOKEN && D1_DATABASE_ID ? d1Query : undefined,
+    });
+  }
+
 
   // CORS
   if (event.httpMethod === 'OPTIONS') {
