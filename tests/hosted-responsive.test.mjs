@@ -23,27 +23,39 @@ function declarations(sheet, condition, selector) {
   return result;
 }
 
-test('Editor and Review give only the phone layout a dedicated full-width Save row', () => {
-  const dock = '.sb-editor-chrome > .sb-mobile-board-controls.lg-glass';
-  const tablet = declarations(authorCss,mobile,dock);
+test('only the lower Glass Save panel widens on phones; the separate top stays intrinsic', () => {
+  const editorChrome = '.sb-editor-chrome > .sb-mobile-board-controls.lg-glass';
+  const editorTop = '.sb-editor-chrome > .sb-mobile-board-top.lg-glass';
+  const editorSave = '.sb-editor-chrome > .sb-mobile-board-bottom.lg-glass';
+  const reviewTop = '.sb-review-top .sb-review-chrome.lg-glass';
+  const reviewSave = '.sb-review-page > .sb-review-mobile-save.lg-glass';
+  const tablet = declarations(authorCss,mobile,editorChrome);
   assert.equal(tablet.get('width'),'max-content');
   assert.match(tablet.get('max-inline-size'),/var\(--sb-mobile-inset-start\).*var\(--sb-mobile-inset-end\)/);
-  assert.match(tablet.get('inset-block-end'),/safe-area-inset-bottom/);
   assert.equal(tablet.get('--sb-mobile-inset-start'),'calc(env(safe-area-inset-left, 0px) + .5rem)');
   assert.equal(tablet.get('--sb-mobile-inset-end'),'calc(env(safe-area-inset-right, 0px) + .5rem)');
-  assert.equal(tablet.get('flex-wrap'),undefined);
-  assert.equal(declarations(authorCss,phone,dock).get('flex-wrap'),'wrap');
-  for (const [sheet, button] of [
-    [authorCss,'.sb-editor-chrome > .sb-mobile-board-controls .sb-mobile-board-save'],
-    [reviewCss,'.sb-review-toolbar .sb-review-save'],
-  ]) {
-    assert.equal(declarations(sheet,mobile,button).get('flex'),undefined);
-    assert.equal(declarations(sheet,phone,button).get('flex'),'0 0 100%');
-    assert.equal(declarations(sheet,phone,button).get('inline-size'),'100%');
-  }
-  assert.equal(declarations(reviewCss,null,'.sb-review-top .sb-review-chrome.lg-glass').get('width'),'fit-content');
-  assert.equal(declarations(reviewCss,phone,'.sb-review-toolbar').get('flex-wrap'),'wrap');
+  assert.match(declarations(authorCss,mobile,editorTop).get('inset-block-start'),/safe-area-inset-top/);
+  assert.equal(declarations(authorCss,mobile,editorTop).get('flex-wrap'),'wrap');
+  assert.match(declarations(authorCss,mobile,editorSave).get('inset-block-end'),/safe-area-inset-bottom/);
+  assert.equal(declarations(authorCss,phone,editorChrome).get('width'),undefined);
+  assert.equal(declarations(authorCss,phone,editorTop).get('width'),undefined);
+  assert.match(declarations(authorCss,phone,editorSave).get('width'),/^calc\(100%/);
+  assert.equal(declarations(authorCss,phone,'.sb-editor-chrome > .sb-mobile-board-bottom .sb-mobile-board-save').get('inline-size'),'100%');
+  assert.equal(declarations(reviewCss,null,reviewTop).get('width'),'fit-content');
+  assert.equal(declarations(reviewCss,phone,reviewTop).get('width'),undefined);
+  assert.match(declarations(reviewCss,mobile,'.sb-review-top').get('top'),/safe-area-inset-top/);
+  assert.equal(declarations(reviewCss,mobile,reviewSave).get('position'),'fixed');
+  assert.match(declarations(reviewCss,mobile,reviewSave).get('inset-block-end'),/safe-area-inset-bottom/);
+  assert.equal(declarations(reviewCss,mobile,reviewSave).get('width'),'max-content');
+  assert.match(declarations(reviewCss,phone,reviewSave).get('width'),/^calc\(100%/);
+  assert.equal(declarations(reviewCss,phone,'.sb-review-mobile-save .sb-review-mobile-save-button').get('inline-size'),'100%');
+  assert.equal(declarations(reviewCss,null,'.sb-review-mobile-save').get('display'),'none');
+  assert.equal(declarations(reviewCss,null,'.sb-review-toolbar .sb-review-save').get('display'),undefined);
+  assert.equal(declarations(reviewCss,mobile,'.sb-review-toolbar .sb-review-save').get('display'),'none');
   assert.equal(declarations(reviewCss,mobile,'.sb-review-toolbar button').get('min-block-size'),'44px');
+  assert.equal(declarations(reviewCss,mobile,'.sb-review-page').get('padding-block-end'),'var(--sb-review-bottom-reserve)');
+  assert.equal(declarations(reviewCss,mobile,'.sb-review-cards :is(button, a, video)').get('scroll-margin-block-end'),
+    'var(--sb-review-bottom-reserve)');
 });
 
 test('small screens replace shortcut hints without adding editor controls or changing their authority', () => {
@@ -54,17 +66,23 @@ test('small screens replace shortcut hints without adding editor controls or cha
   assert.equal(declarations(authorCss,null,'.sb-mobile-board-controls, .sb-empty > .sb-empty-touch').get('display'),'none');
   assert.match(app,/className="sb-board-empty-overlay pointer-events-none[^"]*"/);
   assert.match(app,/className="sb-empty-title sb-empty-touch">This board is empty/);
-  const bar=app.match(/className="sb-toolbar-material sb-mobile-board-controls"[\s\S]+?<\/Glass>/)?.[0];
-  assert.match(bar,/Moodboard[\s\S]+Styleboard[\s\S]+aria-label="Reset artboard view" onClick=\{resetView\}/);
-  assert.match(bar,/className="sb-mobile-board-save"[\s\S]+?onClick=\{saveExplicit\}/);
+  const top=app.match(/<Glass ref=\{mobileTopChromeRef\}[^>]+>[\s\S]+?<\/Glass>/)?.[0];
+  const bottom=app.match(/<Glass ref=\{mobileBottomChromeRef\}[^>]+>[\s\S]+?<\/Glass>/)?.[0];
+  assert.match(top,/Moodboard[\s\S]+Styleboard[\s\S]+aria-label="Reset artboard view" onClick=\{resetView\}/);
+  assert.doesNotMatch(top,/saveExplicit|sb-mobile-board-save/);
+  assert.match(bottom,/className="sb-mobile-board-save"[\s\S]+?onClick=\{saveExplicit\}/);
+  assert.doesNotMatch(bottom,/Moodboard|Styleboard|resetView/);
   assert.match(app,/const saveExplicit = hosted\?\(\)=>void saveHostedWorkspace\(\):saveBoardOnDevice/);
   assert.match(app,/onApprove=\{approveTile\}/);
   assert.match(review,/data-tooltip="Reset requires editor access" aria-label="Reset" onClick=\{requestEditor\}/);
-  assert.match(review,/onClick=\{\(\) => void perform\('review-save'\)\}/);
+  assert.match(review,/const saveApprovals = \(\) => void perform\('review-save'\)/);
+  const mobileSave=review.match(/<Glass[^>]*sb-review-mobile-save[^>]*>[\s\S]+?<\/Glass>/)?.[0];
+  assert.match(mobileSave,/onClick=\{saveApprovals\}/);
+  assert.doesNotMatch(mobileSave,/requestEditor|Approve.*Unapprove/);
   assert.match(review,/className="sb-review-approve"[\s\S]+?onClick=\{\(\) => toggle\(card\)\}/);
 });
 
-test('actual frame selector keeps compact Approve above the visible phone dock, and ignores its hidden desktop node', () => {
+test('both visible compact plates are measured, including a wrapped top, without changing desktop HUD bounds', () => {
   const source=ts.createSourceFile('App.tsx',app,ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
   let functionText;
   function visit(node) {
@@ -76,18 +94,26 @@ test('actual frame selector keeps compact Approve above the visible phone dock, 
   const code=ts.transpileModule('('+functionText+')()', {compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
   const stage={left:0,top:0,right:390,bottom:844};
   const node=(bounds,visible=true)=>({getClientRects:()=>visible?[bounds]:[],getBoundingClientRect:()=>bounds});
-  const getFrame=(mobileVisible)=>runInNewContext(code, {
+  const getFrame=(compact, wrapped = false)=>runInNewContext(code, {
     frameBetweenChrome,
     containerRef:{current:node(stage)},
-    topChromeRef:{current:null},
+    topChromeRef:{current:node({left:70,right:320,top:20,bottom:76})},
     bottomChromeRef:{current:node({left:70,right:320,top:773,bottom:820})},
-    mobileChromeRef:{current:node({left:8,right:382,top:697,bottom:798},mobileVisible)},
+    mobileTopChromeRef:{current:node({left:60,right:330,top:47,bottom:wrapped?151:103},compact)},
+    mobileBottomChromeRef:{current:node({left:8,right:382,top:750,bottom:806},compact)},
   });
-  const phoneFrame=getFrame(true), desktop=getFrame(false);
-  assert.equal(phoneFrame.y+phoneFrame.height,685);
+  const phoneFrame=getFrame(true), wrapFrame=getFrame(true,true), desktop=getFrame(false);
+  assert.equal(phoneFrame.y,115);
+  assert.equal(wrapFrame.y,163);
+  assert.equal(phoneFrame.y+phoneFrame.height,738);
+  assert.equal(wrapFrame.y+wrapFrame.height,738);
+  assert.equal(desktop.y,88);
   assert.equal(desktop.y+desktop.height,761);
   assert.equal(phoneFrame.x,12,'retain the compact HUD safety gutter');
-  const anchor=placeCompactTileControls({x:210,y:661,width:18,height:10},phoneFrame);
-  assert.ok(anchor.y+anchor.height<=685);
-  assert.match(app,/new ResizeObserver\(measure\)[\s\S]+?mobileChromeRef\.current/);
+  const anchor=placeCompactTileControls({x:210,y:725,width:18,height:10},wrapFrame);
+  assert.ok(anchor.y>=163 && anchor.y+anchor.height<=738);
+  assert.match(app,/new ResizeObserver\(measure\)[\s\S]+?mobileTopChromeRef\.current, mobileBottomChromeRef\.current/);
+  const empty=declarations(authorCss,mobile,'.sb-app .sb-board-empty-overlay');
+  assert.match(empty.get('inset-block-start'),/--sb-frame-top/);
+  assert.match(empty.get('inset-block-end'),/--sb-frame-bottom-edge/);
 });

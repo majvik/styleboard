@@ -26,6 +26,7 @@ import { ViewportOverview } from './ViewportOverview';
 import { screenToWorld, worldToScreen, zoomAtScreenPoint } from './viewport-engine';
 import { computeResizeDraft, type Dir } from './resize';
 import { isStageControl, wantsStagePan } from './stage-pointer';
+import { compactEditorMatches, placeCompactApproval, subscribeCompactEditor } from './compact-editor';
 import { BOARD_CARD_LIMIT, MAX_LOCAL_MEDIA_BYTES, boardExternalUrl, boardPasteTarget, localMediaKind,
   makeBoardAddLimiter, makeWorkspaceWriteGuard, parseSavedBackupBoard, type AddLease, type LocalWriteResult } from './board-beta';
 import React, { useEffect, useRef, useState, useLayoutEffect } from "react";
@@ -835,6 +836,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     window.addEventListener('storage',onStorage);
     return () => window.removeEventListener('storage',onStorage);
   },[board,projectId,workspaceDisk,mediaScope]);
+  const compactEditor = React.useSyncExternalStore(subscribeCompactEditor, compactEditorMatches, () => false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [activeMediaId, setActiveMediaId] = useState<string | null>(null);
   const onActiveMediaChange = React.useCallback((id: string, active: boolean) => {
@@ -1365,15 +1367,18 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   const containerRef = useRef<HTMLDivElement | null>(null);
   const topChromeRef = useRef<HTMLDivElement | null>(null);
   const bottomChromeRef = useRef<HTMLDivElement | null>(null);
-  const mobileChromeRef = useRef<HTMLDivElement | null>(null);
+  const mobileTopChromeRef = useRef<HTMLDivElement | null>(null);
+  const mobileBottomChromeRef = useRef<HTMLDivElement | null>(null);
   const compactHudHostRef = useRef<HTMLDivElement | null>(null);
   const [chromeFrame, setChromeFrame] = useState<StageFrame | null>(null);
   const measureChromeFrame = () => {
     const stage = containerRef.current;
-    const mobileDock = mobileChromeRef.current;
-    const bottomPanel = mobileDock?.getClientRects().length ? mobileDock : bottomChromeRef.current;
+    const mobileTop = mobileTopChromeRef.current;
+    const mobileBottom = mobileBottomChromeRef.current;
+    const topPanel = mobileTop?.getClientRects().length ? mobileTop : topChromeRef.current;
+    const bottomPanel = mobileBottom?.getClientRects().length ? mobileBottom : bottomChromeRef.current;
     return stage ? frameBetweenChrome(stage.getBoundingClientRect(),
-      topChromeRef.current?.getBoundingClientRect(), bottomPanel?.getBoundingClientRect()) : null;
+      topPanel?.getBoundingClientRect(), bottomPanel?.getBoundingClientRect()) : null;
   };
   useLayoutEffect(() => {
     const measure = () => {
@@ -1383,7 +1388,8 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     };
     measure();
     const observer = new ResizeObserver(measure);
-    for (const element of [containerRef.current, topChromeRef.current, bottomChromeRef.current, mobileChromeRef.current]) {
+    for (const element of [containerRef.current, topChromeRef.current, bottomChromeRef.current,
+      mobileTopChromeRef.current, mobileBottomChromeRef.current]) {
       if (element) observer.observe(element);
     }
     window.addEventListener('resize', measure);
@@ -1409,6 +1415,9 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   const touchMovedRef = useRef(false);
   const mouseGestureRef = useRef<{ pointer: number; kind: 'pan' | 'inspect'; start: StagePoint; camera: BoardCamera } | null>(null);
   const editGestureRef = useRef<StageEdit | null>(null);
+  useLayoutEffect(() => {
+    if (compactEditor && editGestureRef.current) clearStageGestures();
+  }, [compactEditor]);
   useEffect(() => () => {
     const edit = editGestureRef.current;
     if (edit?.kind === 'resize') cancelResizeFrame(edit);
@@ -1839,7 +1848,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     }
     if (e.key === 'Delete' || e.key === 'Backspace') {
       e.preventDefault();
-      if (e.repeat) return;
+      if (compactEditor || e.repeat) return;
       const item = current.find(tile => tile.id === selectedId) ?? current[current.length - 1];
       if (item) deleteTile(item.id);
     }
@@ -2284,7 +2293,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     event: React.PointerEvent<HTMLElement>, id: string, horizontal?: 'left' | 'right', vertical?: 'up' | 'down',
   ) => {
     const stage = containerRef.current;
-    if (!stage || event.button !== 0 || !event.isPrimary || modifiersRef.current.space
+    if (compactEditor || !stage || event.button !== 0 || !event.isPrimary || modifiersRef.current.space
       || event.ctrlKey || editGestureRef.current || touchPointersRef.current.size) return;
     event.preventDefault();
     event.stopPropagation();
@@ -2305,7 +2314,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     event: React.PointerEvent<HTMLElement>, id: string, fromButton: boolean, onMode: (moving: boolean) => void,
   ) => {
     const stage = containerRef.current;
-    if (!stage || event.button !== 0 || !event.isPrimary
+    if (compactEditor || !stage || event.button !== 0 || !event.isPrimary
       || (!fromButton && (modifiersRef.current.space || event.ctrlKey)) || editGestureRef.current || touchPointersRef.current.size) return;
     event.preventDefault();
     event.stopPropagation();
@@ -2542,13 +2551,18 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
 
   return (
     <div className="sb-app bg-black text-neutral-200 select-none" data-theme="dark"
-      style={chromeFrame ? { '--sb-frame-top': `${chromeFrame.y}px` } as React.CSSProperties : undefined}>
+      style={chromeFrame ? { '--sb-frame-top': `${chromeFrame.y}px`,
+        '--sb-frame-bottom-edge': `${chromeFrame.y + chromeFrame.height}px` } as React.CSSProperties : undefined}>
       <div className="sb-editor-chrome">
-        <Glass ref={mobileChromeRef} variant="clear" className="sb-toolbar-material sb-mobile-board-controls" role="toolbar" aria-label="Board controls">
+        <Glass ref={mobileTopChromeRef} variant="clear" className="sb-toolbar-material sb-mobile-board-controls sb-mobile-board-top"
+          role="toolbar" aria-label="Board controls">
           <SegmentedControl className="sb-tabs" aria-label="Boards"
             items={[{value:'moodboard',label:'Moodboard'},{value:'styleboard',label:'Styleboard'}]}
             value={board} onValueChange={value=>switchBoard(value as BoardKey)} size="sm" />
           <Button size="sm" icon={<StyleboardIcon name="reset"/>} aria-label="Reset artboard view" onClick={resetView} />
+        </Glass>
+        <Glass ref={mobileBottomChromeRef} variant="clear" className="sb-toolbar-material sb-mobile-board-controls sb-mobile-board-bottom"
+          role="group" aria-label="Save board">
           <Button className="sb-mobile-board-save" size="sm" disabled={hostedBusy} aria-label={saveLabel}
             onClick={saveExplicit} tint="#30d158">Save</Button>
         </Glass>
@@ -2689,6 +2703,13 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
           } as React.CSSProperties}>
             {visibleTiles.map(it => {
               const { width, height } = getTileDisplayExtent(it);
+              const isSelected = selectedId === it.id;
+              const screenTile = chromeFrame && (compactEditor || isSelected)
+                ? { ...worldToScreen(itemWorldRect(it), cam), width: width * scale, height: height * scale }
+                : null;
+              const approval = compactEditor && screenTile && chromeFrame
+                ? placeCompactApproval(screenTile, chromeFrame, board === 'styleboard' ? scale : 0)
+                : null;
               return <Tile
                 key={it.id}
                 item={it}
@@ -2702,13 +2723,16 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
                 onDelete={deleteTile}
                 onApprove={approveTile}
                 onMediaView={updateMediaView}
-                selected={selectedId === it.id}
-                swapTarget={swapTargetId === it.id}
+                selected={isSelected}
+                swapTarget={!compactEditor && swapTargetId === it.id}
+                compactEditor={compactEditor}
+                inlineApproval={approval?.inline === true}
+                approvalX={approval?.anchor?.x}
+                approvalY={approval?.anchor?.y}
                 compactHud={!tileHudFits(width * scale, height * scale, board === 'styleboard' ? scale : 0)}
                 canResize={Math.min(width, height) * scale >= TILE_RESIZE_MIN_SIDE}
-                compactHudAnchor={selectedId === it.id && chromeFrame ? placeCompactTileControls({
-                  ...worldToScreen(itemWorldRect(it), cam), width: width * scale, height: height * scale,
-                }, chromeFrame) : undefined}
+                compactHudAnchor={!compactEditor && isSelected && screenTile && chromeFrame
+                  ? placeCompactTileControls(screenTile, chromeFrame) : undefined}
                 compactHudHostRef={compactHudHostRef}
                 notify={notifyTileAction}
                 mediaAllowed={mediaTileIds.has(it.id)}
@@ -2879,7 +2903,8 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
 
 const Tile = React.memo(function Tile({
   item, mediaScope, tileStorage, displayWidth, displayHeight, onDelete, onApprove, onMediaView, spaceHeld, ctrlHeld, isMoodboard,
-  selected, swapTarget, compactHud, canResize, compactHudAnchor, compactHudHostRef, notify,
+  selected, swapTarget, compactEditor, inlineApproval, approvalX, approvalY,
+  compactHud, canResize, compactHudAnchor, compactHudHostRef, notify,
   mediaAllowed, mediaActive, onActiveMediaChange, onSelect, onStartResize, onStartSwap
 }: {
   item: SBItem; mediaScope?:string; tileStorage:WorkspaceStorage;
@@ -2893,6 +2918,10 @@ const Tile = React.memo(function Tile({
   isMoodboard: boolean;
   selected: boolean;
   swapTarget: boolean;
+  compactEditor: boolean;
+  inlineApproval: boolean;
+  approvalX?: number;
+  approvalY?: number;
   compactHud: boolean;
   canResize: boolean;
   compactHudAnchor?: StageFrame;
@@ -2929,9 +2958,15 @@ const Tile = React.memo(function Tile({
   const iframeScrollCleanupRef = useRef<(() => void) | null>(null);
 
   const [dragMode, setDragMode] = useState<'move' | 'pan' | null>(null);
-  const moveMode = selected && dragMode === 'move';
-  const panMode = selected && dragMode === 'pan';
-  useEffect(() => { if (!selected) setDragMode(null); }, [selected]);
+  const moveMode = selected && dragMode === 'move' && !compactEditor;
+  const panMode = selected && dragMode === 'pan' && !compactEditor;
+  useEffect(() => {
+    if (!selected || compactEditor) setDragMode(null);
+    if (compactEditor && mediaDrag.current) {
+      mediaDrag.current = null;
+      setMediaDraft(undefined);
+    }
+  }, [selected, compactEditor]);
 
   function startTileSwap(event: React.PointerEvent<HTMLElement>, fromButton: boolean) {
     onStartSwap(event, item.id, fromButton, moving => {
@@ -3075,7 +3110,7 @@ const Tile = React.memo(function Tile({
 
   const mediaPanHandlers: React.HTMLAttributes<HTMLElement> = {
     onPointerDown(event) {
-      if (!selected || event.button !== 0 || spaceHeld || ctrlHeld || mediaDrag.current) return;
+      if (compactEditor || !selected || event.button !== 0 || spaceHeld || ctrlHeld || mediaDrag.current) return;
       event.preventDefault();
       event.stopPropagation();
       event.currentTarget.setPointerCapture(event.pointerId);
@@ -3098,7 +3133,7 @@ const Tile = React.memo(function Tile({
       if (!session || event.pointerId !== session.pointer) return;
       mediaDrag.current = null;
       setMediaDraft(undefined);
-      if (session.next && (session.next.x !== session.view.x || session.next.y !== session.view.y)) onMediaView(item.id, session.next);
+      if (!compactEditor && session.next && (session.next.x !== session.view.x || session.next.y !== session.view.y)) onMediaView(item.id, session.next);
     },
     onPointerCancel() {
       mediaDrag.current = null;
@@ -3112,6 +3147,29 @@ const Tile = React.memo(function Tile({
       onPointerDown={event => onStartResize(event, item.id, horizontal, vertical)}
     />;
   }
+
+  const approvalButton = <Button className="sb-tile-hud-button sb-tile-approve" tint="#30d158"
+    size="md" icon={<StyleboardIcon name="check" />} aria-label={item.approved ? 'Unapprove item' : 'Approve item'}
+    aria-pressed={item.approved} data-tooltip={item.approved ? 'Unapprove' : 'Approve'} onClick={() => onApprove(item.id)} />;
+  const approvalPortal = compactEditor && !inlineApproval && selected && approvalX !== undefined && approvalY !== undefined;
+  const portalKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    const buttons = event.currentTarget.querySelectorAll('button:not(:disabled)');
+    if (event.key === 'Tab' && event.shiftKey && event.target === buttons[0]) {
+      event.preventDefault();
+      rootRef.current?.focus({ preventScroll: true });
+    } else if (event.key === 'Tab' && !event.shiftKey && event.target === buttons[buttons.length - 1]) {
+      const next = rootRef.current?.nextElementSibling;
+      if (next instanceof HTMLElement && next.matches('[data-tile-id]')) {
+        event.preventDefault();
+        next.focus({ preventScroll: true });
+      }
+    }
+    if (event.key === 'Escape') rootRef.current?.focus({ preventScroll: true });
+  };
+  // An external link can be the media itself, never an extra toolbar action on touch.
+  const contentLink = compactEditor && externalHref ? <a className="sb-tile-content-link"
+    href={externalHref} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer"
+    onPointerDown={event => event.stopPropagation()}>Open original ↗</a> : null;
 
   const hudControls = ( <>
         <div className="sb-tile-hud sb-tile-hud-top-left" role="group" aria-label="Media zoom"
@@ -3135,7 +3193,7 @@ const Tile = React.memo(function Tile({
         <div className="sb-tile-hud sb-tile-hud-bottom-right" role="group" aria-label="Media actions"
           style={{ transform: 'scale(var(--tile-inverse-scale))', transformOrigin: 'bottom right' }}>
           <Button className="sb-tile-hud-button" size="md" icon={<StyleboardIcon name="copy" />} aria-label="Copy media or link" data-tooltip="Copy media or link" onClick={() => void copyMedia()} />
-          <Button className="sb-tile-hud-button sb-tile-approve" tint="#30d158" size="md" icon={<StyleboardIcon name="check" />} aria-label={item.approved ? 'Unapprove item' : 'Approve item'} aria-pressed={item.approved} data-tooltip={item.approved ? 'Unapprove' : 'Approve'} onClick={() => onApprove(item.id)} />
+          {approvalButton}
           <Button className="sb-tile-hud-button sb-tile-delete" size="md" icon={<StyleboardIcon name="trash" />} tint="#ff453a" disabled={item.approved} aria-label="Delete item" data-tooltip={item.approved ? 'Unapprove before deleting' : 'Delete'} onClick={() => onDelete(item.id)} />
         </div>
       </> );
@@ -3156,7 +3214,7 @@ const Tile = React.memo(function Tile({
       onPointerDownCapture={event => { if (event.pointerType !== 'touch' && event.button === 0 && !spaceHeld && !ctrlHeld) onSelect(item.id); }}
       onDoubleClick={event => { if (!moveMode && !panMode && kind === "site" && !(event.target as Element).closest('.sb-tile-hud')) onActiveMediaChange(item.id, !iframeActive); }}
       onKeyDown={event => {
-        if (event.key === 'Tab' && !event.shiftKey && event.target === event.currentTarget && compactHud && selected) {
+        if (event.key === 'Tab' && !event.shiftKey && event.target === event.currentTarget && (approvalPortal || (!compactEditor && compactHud && selected))) {
           const first = compactControlsRef.current?.querySelector<HTMLButtonElement>('button:not(:disabled)');
           if (first) { event.preventDefault(); first.focus({ preventScroll: true }); }
         }
@@ -3173,26 +3231,24 @@ const Tile = React.memo(function Tile({
           : "sb-tile rounded-xl border border-neutral-800 bg-neutral-900 shadow-lg")
       }
     >
-      {compactHud
+      {compactEditor
+        ? inlineApproval
+          ? <div className="sb-tile-hud sb-tile-hud-top-right sb-tile-approval-only"
+              style={{ transform: 'scale(var(--tile-inverse-scale))', transformOrigin: 'top right' }}>
+              {approvalButton}
+            </div>
+          : approvalPortal && compactHudHostRef.current && createPortal(
+            <div className="sb-compact-tile-hud sb-tile-approval-portal" ref={compactControlsRef}
+              style={{ left: approvalX, top: approvalY }} data-tile-id={item.id} onKeyDown={portalKeyDown}>
+              <div className="sb-tile-hud sb-tile-approval-only">{approvalButton}</div>
+            </div>, compactHudHostRef.current, item.id)
+        : compactHud
         ? selected && compactHudAnchor && compactHudHostRef.current && createPortal(
           <div className="sb-compact-tile-hud" ref={compactControlsRef}
             style={{ left: compactHudAnchor.x, top: compactHudAnchor.y, width: compactHudAnchor.width,
               maxHeight: compactHudAnchor.height }}
             role="group" aria-label="Selected tile controls" data-tile-id={item.id}
-            onKeyDown={event => {
-              const buttons = event.currentTarget.querySelectorAll('button:not(:disabled)');
-              if (event.key === 'Tab' && event.shiftKey && event.target === buttons[0]) {
-                event.preventDefault();
-                rootRef.current?.focus({ preventScroll: true });
-              } else if (event.key === 'Tab' && !event.shiftKey && event.target === buttons[buttons.length - 1]) {
-                const next = rootRef.current?.nextElementSibling;
-                if (next instanceof HTMLElement && next.matches('[data-tile-id]')) {
-                  event.preventDefault();
-                  next.focus({ preventScroll: true });
-                }
-              }
-              if (event.key === 'Escape') rootRef.current?.focus({ preventScroll: true });
-            }}>
+            onKeyDown={portalKeyDown}>
             {hudControls}
           </div>, compactHudHostRef.current, item.id)
         : (selected || hovered) && hudControls }
@@ -3200,14 +3256,14 @@ const Tile = React.memo(function Tile({
       <div className="w-full h-full relative">
         {!mediaAllowed ? (
           <div className="sb-media-placeholder h-full w-full grid place-items-center overflow-hidden bg-neutral-900 px-2 text-center text-sm text-neutral-300">
-            {kind === 'site' ? 'Double-click or press Enter to open' : kind === 'video' ? 'Select to load video' : 'Select to load image'}
+            {kind === 'site' ? contentLink || 'Double-click or press Enter to open' : kind === 'video' ? 'Select to load video' : 'Select to load image'}
           </div>
         ) : <>
         {!loaded && (kind === 'image' || (kind === 'site' && iframeActive && externalHref)) && !imageUnavailable && <Skeleton />}
         <div className={`sb-tile-media ${loaded || kind === 'video' || imageUnavailable || (kind === 'site' && (!iframeActive || !externalHref)) ? "opacity-100" : "opacity-0"} transition-opacity duration-300 w-full h-full`}>
           {kind === "image" ? (
             imageUnavailable ? (
-              <div className="sb-media-placeholder h-full w-full grid place-items-center bg-neutral-900 text-neutral-300">Image unavailable</div>
+              <div className="sb-media-placeholder h-full w-full grid place-items-center bg-neutral-900 text-neutral-300">{contentLink || 'Image unavailable'}</div>
             ) : resolvedSrc && <img
               key={resolvedSrc}
               src={resolvedSrc}
@@ -3222,7 +3278,7 @@ const Tile = React.memo(function Tile({
             />
           ) : kind === "video" ? (
             <div className="relative h-full w-full bg-black">
-              {mediaUnavailable || videoFailed ? <div className="sb-media-placeholder h-full grid place-items-center">Video unavailable</div>
+              {mediaUnavailable || videoFailed ? <div className="sb-media-placeholder h-full grid place-items-center">{contentLink || 'Video unavailable'}</div>
                 : resolvedSrc && <video key={resolvedSrc} src={resolvedSrc} controls autoPlay={false} playsInline preload="none" className="h-full w-full object-contain" style={mediaTransform}
                 onPlay={() => onActiveMediaChange(item.id, true)}
                 onPause={() => onActiveMediaChange(item.id, false)}
@@ -3251,7 +3307,7 @@ const Tile = React.memo(function Tile({
                   iframeScrollCleanupRef.current = tryAttachScrollHandlers();
                 }}
               /> : <div className="sb-media-placeholder h-full grid place-items-center px-2 text-center">
-                {externalHref ? 'Double-click or press Enter to preview this site.' : 'Site link unavailable.'}
+                {contentLink || (externalHref ? 'Double-click or press Enter to preview this site.' : 'Site link unavailable.')}
               </div>}
             </div>
           )}
@@ -3259,7 +3315,7 @@ const Tile = React.memo(function Tile({
         </>}
       </div>
 
-      {mediaFallback && <a className="sb-tile-open-original" href={mediaFallback} target="_blank"
+      {!compactEditor && mediaFallback && <a className="sb-tile-open-original" href={mediaFallback} target="_blank"
         rel="noopener noreferrer" referrerPolicy="no-referrer" onPointerDown={event => event.stopPropagation()}
         data-tooltip="Open original in a new tab">Open original ↗</a>}
 
@@ -3269,7 +3325,7 @@ const Tile = React.memo(function Tile({
       {moveMode && !spaceHeld && !ctrlHeld && (
         <div className="sb-tile-swap-overlay" aria-hidden="true" onPointerDown={event => startTileSwap(event, false)} />
       )}
-      {selected && canResize && !moveMode && !panMode && <>
+      {selected && canResize && !moveMode && !panMode && !compactEditor && <>
         {resizeHandle('left')}{resizeHandle('right')}
         {resizeHandle(undefined, 'up')}{resizeHandle(undefined, 'down')}
         {resizeHandle('left', 'up')}{resizeHandle('right', 'up')}

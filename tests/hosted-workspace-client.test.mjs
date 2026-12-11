@@ -51,9 +51,12 @@ test('key only in fragment; responsive tools are board tabs, icon Reset and text
   assert.equal(makeHostedReviewUrl('https://styleboard.example/?secret=x',key),'https://styleboard.example/#review='+key);
   const app=readFileSync(new URL('../src/App.tsx',import.meta.url),'utf8');
   const css=readFileSync(new URL('../src/hosted-access.css',import.meta.url),'utf8');
-  const block=app.match(/className="sb-toolbar-material sb-mobile-board-controls"[\s\S]+?<\/Glass>/)?.[0];
-  assert.match(block,/Moodboard[\s\S]+Styleboard[\s\S]+aria-label="Reset artboard view"[\s\S]+>Save<\/Button>/);
-  assert.doesNotMatch(block,/Add media|Projects|Settings|Recalc/);
+  const top=app.match(/className="sb-toolbar-material sb-mobile-board-controls sb-mobile-board-top"[\s\S]+?<\/Glass>/)?.[0];
+  const bottom=app.match(/className="sb-toolbar-material sb-mobile-board-controls sb-mobile-board-bottom"[\s\S]+?<\/Glass>/)?.[0];
+  assert.match(top,/Moodboard[\s\S]+Styleboard[\s\S]+aria-label="Reset artboard view"/);
+  assert.doesNotMatch(top,/Add media|Projects|Settings|Recalc|>Save<\/Button>/);
+  assert.match(bottom,/>Save<\/Button>/);
+  assert.doesNotMatch(bottom,/Moodboard|Styleboard|Reset artboard view/);
   assert.match(css,/1024px[\s\S]+sb-editor-top[\s\S]+width:max-content/);
   assert.match(css,/600px[\s\S]+width:calc\(100%/);
   assert.match(app,/onApprove=\{approveTile\}/);

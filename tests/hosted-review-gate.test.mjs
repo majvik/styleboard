@@ -236,11 +236,31 @@ test('media policy, icon Reset, touch targets and phone-width chrome remain scop
   assert.equal(ui.media({card:{kind:'site',url:'javascript:alert(1)'}}).type,'span');
   const menu=ui.all().find(n=>n.props?.['aria-label']==='Review controls');
   assert.deepEqual(menu.props.children.flat(Infinity).map(x=>x.props['aria-label']||x.props.children).join('|'),'Moodboard|Styleboard|Reset|Save');
-  assert.match(css,/width: fit-content/);assert.match(css,/@media \(max-width: 640px\)[\s\S]*?width: 100%/);
+  const bottom=ui.all().find(n=>n.props?.['aria-label']==='Save review');
+  assert.equal(bottom.type,'Glass');
+  assert.equal(bottom.props.children.props['aria-label'],'Save review approvals');
+  assert.equal(bottom.props.children.props.disabled,true);
+  assert.equal(bottom.props.children.props.onClick,ui.action('Save').props.onClick);
+  assert.match(css,/width: fit-content/);
+  assert.match(css,/@media \(max-width: 600px\)[\s\S]*?sb-review-mobile-save\s+\.sb-review-mobile-save-button \{ inline-size: 100%/);
   assert.match(css,/sb-review-approve \{[\s\S]*?inline-size: 2\.625rem/);
   assert.doesNotMatch(source,/localStorage|sessionStorage|indexedDB|\.innerHTML|<iframe/);
 });
 
+
+test('the separate compact Save uses the same scoped Review approval route', async () => {
+  const ui=mount({'review-save':body=>({revision:4,approved:body.approvals,alreadyApproved:[],skipped:[]})});
+  await ui.flush(); await ui.click('Review'); await ui.click('Approve ·');
+  const compact=ui.find('Button','Save review approvals');
+  assert.ok(compact);
+  assert.equal(compact.props.disabled,false);
+  assert.equal(compact.props.onClick,ui.action('Save').props.onClick);
+  await ui.click('Save review approvals');
+  assert.deepEqual(ui.calls.at(-1),{action:'review-save',payload:{approvals:[
+    {board:'moodboard',id:'first',version:'first-immutable-version'},
+  ]}});
+  assert.equal(ui.find('Button','Save review approvals').props.disabled,true);
+});
 
 test('only a scoped Editor response for the expected workspace starts a hard editor navigation',async()=>{
   const success={scope:'editor',workspaceId:'one'};

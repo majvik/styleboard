@@ -313,6 +313,8 @@ function ScopedReview({ readKey, request }: Props) {
   }
 
   const sheet = review.snapshot[board];
+  const saveApprovals = () => void perform('review-save');
+  const canSaveApprovals = !busy && pending.length > 0;
   const external = sheet.items.some(card => !card.privateMedia && !!publicShareMediaUrl(card.url));
   return <main className="sb-review-page" data-theme="dark">
     <EditorTooltips/>
@@ -325,8 +327,8 @@ function ScopedReview({ readKey, request }: Props) {
           <button type="button" data-tooltip="Reset requires editor access" aria-label="Reset" onClick={requestEditor}>
             <RotateCcw size={16} strokeWidth={1.5} aria-hidden="true"/>
           </button>
-          <button type="button" className="sb-review-save" disabled={busy || !pending.length}
-            onClick={() => void perform('review-save')}>Save</button>
+          <button type="button" className="sb-review-save" disabled={!canSaveApprovals}
+            onClick={saveApprovals}>Save</button>
         </div>
       </Glass>
     </div>
@@ -352,6 +354,11 @@ function ScopedReview({ readKey, request }: Props) {
         </article>;
       })}
     </section>
+    <Glass variant="clear" className="sb-toolbar-material sb-review-mobile-save" role="group"
+      aria-label="Save review" data-glisse-refraction="off">
+      <Button type="button" className="sb-review-mobile-save-button" aria-label="Save review approvals"
+        disabled={!canSaveApprovals} onClick={saveApprovals} tint="var(--lg-on)">Save</Button>
+    </Glass>
     {/* Mount this form only when open. No idle rehearse pass, and no marked
         backdrop in the active review canvas for the modal to filter. */}
     {prompt && <Modal open onOpenChange={open => { if (!open) dismiss(); }}

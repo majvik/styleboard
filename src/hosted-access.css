@@ -48,34 +48,40 @@
     display: flex; align-items: center; justify-content: center; gap: .45rem;
     position: absolute; z-index: 4;
     inset-inline: var(--sb-mobile-inset-start) var(--sb-mobile-inset-end);
-    inset-block-end: calc(env(safe-area-inset-bottom, 0px) + .75rem);
     margin-inline: auto;
     width:max-content; max-inline-size: calc(100% - var(--sb-mobile-inset-start) - var(--sb-mobile-inset-end));
     max-block-size: none;
     padding: .5rem; pointer-events: auto;
+  }
+  .sb-editor-chrome > .sb-mobile-board-top.lg-glass {
+    inset-block-start: calc(env(safe-area-inset-top, 0px) + .5rem);
+    flex-wrap: wrap;
+  }
+  .sb-editor-chrome > .sb-mobile-board-bottom.lg-glass {
+    inset-block-end: calc(env(safe-area-inset-bottom, 0px) + .75rem);
   }
   .sb-editor-chrome > .sb-mobile-board-controls :is(.sb-tabs.lg-segmented, .lg-button) { --lg-control-size: 44px; }
   .sb-editor-chrome > .sb-mobile-board-controls .sb-tabs.lg-segmented { --lg-tab-width: 85px; min-inline-size: 0; }
   .sb-editor-chrome > .sb-mobile-board-controls .lg-button { flex: none; }
   .sb-empty > :is(.sb-empty-keyboard, span) { display: none; }
   .sb-empty > .sb-empty-touch { display: block; padding: 0; margin: 0; text-align: center; }
-  .sb-app .sb-board-empty-overlay { inset-block-end: calc(env(safe-area-inset-bottom, 0px) + 4.5rem); }
+  .sb-app .sb-board-empty-overlay {
+    inset-block-start: var(--sb-frame-top, calc(env(safe-area-inset-top, 0px) + 4.5rem));
+    inset-block-end: max(0px, calc(100% - var(--sb-frame-bottom-edge, calc(100% - env(safe-area-inset-bottom, 0px) - 4.5rem))));
+  }
   .sb-hosted-banner { inset-block-end: calc(env(safe-area-inset-bottom, 0px) + 5.5rem); }
 }
 @media (max-width: 600px) {
-  .sb-editor-chrome > .sb-mobile-board-controls.lg-glass {
-    flex-wrap: wrap;
+  .sb-editor-chrome > .sb-mobile-board-bottom.lg-glass {
     width:calc(100% - var(--sb-mobile-inset-start) - var(--sb-mobile-inset-end));
   }
-  .sb-editor-chrome > .sb-mobile-board-controls .sb-mobile-board-save {
-    flex: 0 0 100%;
+  .sb-editor-chrome > .sb-mobile-board-bottom .sb-mobile-board-save {
     inline-size: 100%;
     min-inline-size: 0;
   }
-  .sb-app .sb-board-empty-overlay { inset-block-end: calc(env(safe-area-inset-bottom, 0px) + 7.5rem); }
   .sb-hosted-banner {
     inset-inline: calc(env(safe-area-inset-left, 0px) + .5rem) calc(env(safe-area-inset-right, 0px) + .5rem);
-    inset-block-end: calc(env(safe-area-inset-bottom, 0px) + 8rem);
+    inset-block-end: calc(env(safe-area-inset-bottom, 0px) + 5.5rem);
     inline-size: max-content; max-inline-size: calc(100% - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px) - 1rem);
     margin-inline: auto; transform: none;
   }

@@ -671,6 +671,11 @@ button:focus-visible, label:has(input[type="file"]:focus-visible) {
   color: white;
   --lg-control-size: var(--sb-hud-button-size, 32px);
 }
+.sb-tile-hud.sb-tile-approval-only { --sb-hud-button-size: 44px; visibility: visible; }
+.sb-compact-tile-hud.sb-tile-approval-portal {
+  padding: 0; border-radius: 50%; background: none; box-shadow: none; overflow: visible;
+}
+.sb-tile-content-link { color: inherit; text-decoration: underline; text-underline-offset: .2em; }
 .sb-tile-hud .sb-tile-hud-button[data-tint] { color: var(--lg-tint); }
 .sb-tile-hud .sb-tile-hud-button:is(.sb-tile-approve, .sb-tile-delete)[data-tint] {
   --lg-within: color-mix(in srgb, var(--lg-tint) var(--sb-action-tint, 14%), transparent);
