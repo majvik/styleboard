@@ -26,6 +26,12 @@ Vite проксирует запросы `/api` к локальным Netlify Fu
 
 Перед релизом запусти `npm test`, `npm run typecheck` и `npm run build`.
 
+## Projects and Settings
+
+The round folder button at top left opens the project list. New projects, with both board tabs and their artboard sizes, are stored on this device. Pin, rename, and archive them; archived projects can be restored. Permanently deleting a local project removes its local board snapshots and sizes, not cloud data or the shared media cache. The protected Shared workspace still uses the original cloud boards.
+
+Open the round Settings button at top right to connect or disconnect your OpenRouter account and find the owner’s Netlify environment-variable setup. Sign-in itself does not send media.
+
 ## Styleboard export
 
 Approve the cards you want, then use the download button. It covers the whole board, not just the viewport.

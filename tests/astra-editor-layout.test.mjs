@@ -52,7 +52,7 @@ test('toolbar and dock preserve original controls and order, with keyboard Reset
   const toolbar = app.slice(app.indexOf('aria-label="Workspace controls"'), app.indexOf('aria-label="Board tools"'));
   const dock = app.slice(app.indexOf('aria-label="Board tools"'), app.indexOf('ref={containerRef}', app.indexOf('aria-label="Board tools"')));
   for (const [section, labels] of [
-    [toolbar, ['aria-label="Boards"', 'aria-label="Canvas width"', 'aria-label="Recalc canvas size"', 'aria-label="Canvas zoom"', "label: 'Board storage'"]],
+    [toolbar, ['aria-label="Boards"', 'aria-label="Canvas width"', 'aria-label="Recalc canvas size"', 'aria-label="Canvas zoom"']],
     [dock, ['Add media', 'Paste link from clipboard', "'Collect'", "'Shuffle'", 'Shuffle intensity', 'onClick={exportApprovedDesign}', '>Reset view<', '>Save<']],
   ]) {
     let last = -1;
@@ -63,6 +63,8 @@ test('toolbar and dock preserve original controls and order, with keyboard Reset
     }
   }
   assert.doesNotMatch(dock, /Fit board|Fit selection|Swap selected/);
+  assert.doesNotMatch(toolbar, /label: 'Board storage'/);
+  assert.match(app, /sb-shell-corner-right[\s\S]*?aria-label="Settings"/);
   assert.match(app, /e\.key === '0'[\s\S]{0,80}resetView\(\)/);
 });
 

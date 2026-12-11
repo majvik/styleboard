@@ -180,6 +180,7 @@ export async function handleStyleboardAi(op: string, event: HandlerEvent, deps: 
   const visitor = unseal<{ id: string }>(cfg, event, VISITOR, now)?.id;
   const session = unseal<{ id: string; key: string }>(cfg, event, SESSION, now);
   const key = session?.id === visitor ? session?.key : undefined;
+  const connected = Boolean(key);
   const visitorHash = visitor ? digest(cfg.key.toString('base64url') + ':' + visitor) : undefined;
   const clearFlow = cookie(FLOW, '', 0);
   if (op === 'design-disconnect') return response(200, { state: 'connect' }, [cookie(SESSION, '', 0), clearFlow]);
@@ -227,10 +228,10 @@ export async function handleStyleboardAi(op: string, event: HandlerEvent, deps: 
     await db(schema);
     // Only the daily accounting marker reaches D1. No credential, preview or output is written.
     const [row] = await db(readSql, [visitorHash, day]);
-    if (row?.state === 'done') return response(200, { state: 'daily', retryAt: reset });
-    if (row?.state === 'rate' && Number(row.until_ms) > now) return response(200, { state: 'rate', retryAt: Math.min(reset, Number(row.until_ms)) });
-    if (row?.state === 'pending' && Number(row.until_ms) > now) return response(200, { state: 'busy', retryAt: Number(row.until_ms) });
-    if (op === 'design-status') return response(200, { state: key ? 'ready' : 'connect', provider: cfg.provider });
+    if (row?.state === 'done') return response(200, { state: 'daily', connected, retryAt: reset });
+    if (row?.state === 'rate' && Number(row.until_ms) > now) return response(200, { state: 'rate', connected, retryAt: Math.min(reset, Number(row.until_ms)) });
+    if (row?.state === 'pending' && Number(row.until_ms) > now) return response(200, { state: 'busy', connected, retryAt: Number(row.until_ms) });
+    if (op === 'design-status') return response(200, { state: key ? 'ready' : 'connect', connected, provider: cfg.provider });
     if (!key) return response(200, { state: 'connect', provider: cfg.provider });
     const previews = parsePreviews(readBody(event));
     if (!previews) return response(400, { state: 'invalid' });
@@ -239,13 +240,13 @@ export async function handleStyleboardAi(op: string, event: HandlerEvent, deps: 
     if (claimed?.state !== 'pending') {
       const [current] = await db(readSql, [visitorHash, day]);
       return current?.state === 'done'
-        ? response(200, { state: 'daily', retryAt: reset })
+        ? response(200, { state: 'daily', connected, retryAt: reset })
         : response(200, { state: current?.state === 'rate' ? 'rate' : 'busy', retryAt: Number(current?.until_ms) || now + 5000 });
     }
     let finalized = false;
     try {
       const providers = await verifiedProvider(cfg, key, fetcher);
-      if (!providers) return response(200, { state: 'unavailable' });
+      if (!providers) return response(200, { state: 'unavailable', connected });
       const media = previews.flatMap(p => [
         { type: 'text', text: 'Reference ' + p.id },
         { type: 'image_url', image_url: { url: p.data } },
@@ -269,24 +270,24 @@ export async function handleStyleboardAi(op: string, event: HandlerEvent, deps: 
         finalized = marked?.state === 'rate';
         return response(200, { state: 'rate', retryAt });
       }
-      if (!upstream.ok) return response(200, { state: 'unavailable' });
+      if (!upstream.ok) return response(200, { state: 'unavailable', connected });
       const result = await upstream.json() as { model?: string; provider?: string; usage?: { cost?: unknown };
         choices?: Array<{ finish_reason?: string; message?: { content?: unknown } }> };
       const choice = result.choices?.[0];
       if (result.model !== cfg.model || !providers.has(result.provider) || !zero(result.usage?.cost) || choice?.finish_reason !== 'stop') {
-        return response(200, { state: 'unavailable' });
+        return response(200, { state: 'unavailable', connected });
       }
       const markdown = renderDesign(choice.message?.content, previews);
-      if (!markdown) return response(200, { state: 'unavailable' });
+      if (!markdown) return response(200, { state: 'unavailable', connected });
       const [marked] = await db(updateSql, ['done', reset, visitorHash, day, lease]);
       finalized = marked?.state === 'done';
-      if (!finalized) return response(200, { state: 'unavailable' });
+      if (!finalized) return response(200, { state: 'unavailable', connected });
       await db('DELETE FROM sb_ai_export_daily WHERE day < ?', [utcDay(now - 7 * SESSION_MS)]).catch(() => {});
       return response(200, { state: 'generated', markdown, retryAt: reset });
     } finally {
       if (!finalized) await db(releaseSql, [visitorHash, day, lease]).catch(() => {});
     }
   } catch {
-    return response(200, { state: 'unavailable' });
+    return response(200, { state: 'unavailable', connected });
   }
 }
