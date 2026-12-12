@@ -163,7 +163,7 @@ class OpenGSDTests(unittest.TestCase):
                          ["result"]["structuredContent"]["backend"]["version"],"1.24.0")
         self.assertFalse((self.workspace / ".planning").exists())
 
-    def test_pinned_backend_real_project_to_verified_phase_and_archive(self):
+    def test_planning_only_may_not_self_attest_or_close(self):
         runtime = self.build()
         marker = self.workspace / "fixture.txt"
         marker.write_text("UNRELATED SYNTHETIC BYTES\n")
@@ -187,19 +187,17 @@ class OpenGSDTests(unittest.TestCase):
         malformed = invoke("write","put_plan",phase="01",plan=1,content="Not a plan",revision=added["revision"],dry_run=False)
         self.assertEqual(malformed["error"]["code"],"OPENGSD_PLAN")
         approved = write("put_plan",added,phase="01",plan=1,content=PLAN)
-        summarized = write("put_summary",approved,phase="01",plan=1,content=SUMMARY)
-        verified = write("put_verification",summarized,phase="01",content=VERIFICATION)
-        gate = invoke("read","phase",phase="01")["result"]
-        self.assertTrue(gate["ready_for_phase_close"], gate)
-        done = write("complete_phase",verified,phase="01",confirm="01")
-        preflight=invoke("read","milestone_preview",version="v1.0")
-        self.assertTrue(preflight["result"]["ready"], preflight)
-        refused = invoke("write","archive_milestone",version="v1.0",confirm="v2.0",revision=done["revision"],dry_run=False)
-        self.assertEqual(refused["error"]["code"],"OPENGSD_GATE")
-        archive = write("archive_milestone",done,version="v1.0",confirm="v1.0")
-        self.assertTrue(archive["applied"])
-        self.assertTrue((self.workspace / ".planning/MILESTONES.md").is_file())
-        self.assertTrue(any((self.workspace / ".planning/milestones").rglob("*SUMMARY.md")))
+        for action,args in (
+            ("put_summary", dict(phase="01", plan=1, content=SUMMARY)),
+            ("put_verification", dict(phase="01", content=VERIFICATION)),
+            ("complete_phase", dict(phase="01", confirm="01")),
+            ("archive_milestone", dict(version="v1.0", confirm="v1.0")),
+        ):
+            with self.subTest(action=action):
+                declined = invoke("write", action, revision=approved["revision"], dry_run=False, **args)
+                self.assertEqual(declined["error"]["code"], "OPENGSD_GATE")
+        self.assertFalse(invoke("read", "phase", phase="01")["result"]["ready_for_phase_close"])
+        self.assertFalse((self.workspace / ".planning/MILESTONES.md").exists())
         self.assertEqual(marker.read_text(), "UNRELATED SYNTHETIC BYTES\n")
         self.assertFalse((self.workspace/".git").exists())
 

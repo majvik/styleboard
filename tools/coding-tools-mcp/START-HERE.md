@@ -1,46 +1,55 @@
-# Start here: Styleboard Coding Tools MCP + OpenGSD
+# Styleboard · запуск Coding Tools MCP + OpenGSD
 
-This is a local fork of [xyTom/coding-tools-mcp](https://github.com/xyTom/coding-tools-mcp/tree/9f37c8313344d7a3e4486dacbd36bb0c3a59b48d) using the official [OpenGSD Core](https://github.com/open-gsd/gsd-core) companion, pinned to **1.24.0**. The existing 18 Coding Tools remain available. `--opengsd` adds two scoped tools; it does not authenticate to Codex or launch an Astra model. Dot or the connected Astra Ultra client runs each stage and verification using the normal coding tools.
+Задание агенту на Mac: поднять рядом с действующим MCP **четыре локальных адреса** и проверить их. Старый сервер и туннель не трогать. Не переключать клиентов, не пушить, не деплоить. При первой ошибке остановиться и сообщить этап, а не обходить проверку.
 
-## For the agent doing the rollout
+## 1. Как запустить
 
-1. **Leave the current Mac server and tunnel running.** The source is tracked at `tools/coding-tools-mcp` in the Styleboard Astra worktree, not on a new remote. Do **not** run that writable copy as a server for its own parent repository. Copy it to an operator-controlled directory **outside** the served workspace. The fork refuses a writable/self-hosting installation. Use Python **3.11+**, Node **24+** and npm **10+**. Do not install Codex hooks or global packages.
-2. From the **Astra worktree root**, use this sequence. The temporary install is disposable; preserve it until validation is complete.
+Нужны macOS (Apple Silicon или Intel), Python 3.12+ с `venv`, `ensurepip`, `lzma`, доступ для установки к PyPI и npm. Для локального Node 22 ничего менять не надо: `--fetch-node` при необходимости загрузит [Node 24.24.0](https://nodejs.org/en/download/archive/v24.24.0) с npm 11.21.3 с nodejs.org, проверит SHA-256 и распакует **только в приватный каталог**. Устанавливаются PyJWT 2.13.0 и [OpenGSD Core](https://opengsd.net/core) 1.24.0 по проверенным файлам зависимостей без npm-скриптов. Не нужны sudo, npx, глобальные пакеты, логин Codex или API key.
 
-```sh
-source_dir="$PWD/tools/coding-tools-mcp"
-install_dir="$(mktemp -d "${TMPDIR:-/tmp}/styleboard-opengsd.XXXXXX")"
-cp -R "$source_dir/." "$install_dir/"
-cd "$install_dir"
-python3 -m venv .venv
-.venv/bin/python -m pip install --only-binary=:all: -r requirements-fork.txt
-npm --prefix opengsd-runtime ci --ignore-scripts --no-audit --no-fund
-.venv/bin/python -m unittest discover -s tests -p test_opengsd.py -v
-```
+**Из проверенного архива:** распаковать релиз за пределами проекта. Открыть в терминале папку, где лежит эта инструкция. Сверить путь к рабочему дереву и запустить одной командой:
 
-3. Start a fresh, **loopback-only** test service for a disposable workspace on a different free port. Bearer token stays in this shell/private client settings, never in a URL, shell arguments, logs or chat. This does not create a tunnel.
+~~~sh
+python3 -I scripts/styleboard_mcp.py start --fetch-node --workspace '/Users/vik/Projects/Styleborad copy/.astra-worktree-f16c8c0b'
+~~~
 
-```sh
-test_workspace="$(mktemp -d "${TMPDIR:-/tmp}/styleboard-opengsd-workspace.XXXXXX")"
-export CODING_TOOLS_MCP_AUTH_MODE=bearer
-export CODING_TOOLS_MCP_AUTH_TOKEN="$(.venv/bin/python -c 'import secrets; print(secrets.token_urlsafe(32))')"
-.venv/bin/python -m coding_tools_mcp --opengsd --host 127.0.0.1 --port 8766 \
-  --permission-mode safe --workspace "$test_workspace"
-```
+**Если релиз уже в локальной ветке Astra:** вместо команды выше выполнить весь блок. Он берёт только зафиксированный подкаталог форка. Сначала сверить `git rev-parse HEAD` в этом дереве с одобренной ревизией. Если не совпадает, не запускать.
 
-   Endpoint: `http://127.0.0.1:8766/mcp`. Use an MCP client that can privately send the `Authorization: Bearer …` header. A trusted local stdio client can instead start `.venv/bin/python -m coding_tools_mcp --opengsd --stdio --permission-mode safe --workspace <absolute test workspace>`. No authentication is required for the client's own stdio process. For a client that cannot send a bearer header use the already supported, explicitly provisioned OAuth flow, not a query-string key or no-auth mode. Do not copy the old endpoint or credentials.
-4. Test through the intended client: `initialize` → `tools/list` (20 tools, including `opengsd_read` and `opengsd_write`) → call `opengsd_read` with `{"action":"status"}`; check `backend.version == "1.24.0"`, `native_model_launched == false` and empty planning. HTTP without the token must be denied. Try `initialize` of a test project first as a dry run and then commit it. Run the full fixture; check that only `.planning` changed and that any separate local or remote access follows the user's existing authorization.
-5. Only after that test, and with approval for cutover, stop **the new test process** using Ctrl-C, then start the new process against the intended workspace with the same flag set and a freshly managed credential. Switch the MCP client or tunnel route only after that endpoint's read-only probe succeeds. Never replace the old binary/config in place: retain the old process/config/URL through sign-off. To roll back, restore the client's previous endpoint and stop only the new process. Do not implicitly roll back or delete existing `.planning` data. On macOS do not assume Linux's Landlock kernel guarantees: `server_info` reports actual enforcement. Keep signing and broad workspace/terminal access off public networks.
+~~~sh
+(
+  set -eu
+  umask 077
+  repo='/Users/vik/Projects/Styleborad copy/.astra-worktree-f16c8c0b'
+  test "$(git -C "$repo" branch --show-current)" = Astra
+  git -C "$repo" diff --quiet HEAD -- tools/coding-tools-mcp
+  bundle="$(mktemp -d "$HOME/Styleboard-MCP.XXXXXXXX")"
+  git -C "$repo" archive --format=tar --output="$bundle/release.tar" HEAD:tools/coding-tools-mcp
+  tar -xf "$bundle/release.tar" -C "$bundle"
+  cd "$bundle"
+  exec python3 -I scripts/styleboard_mcp.py start --fetch-node --workspace "$repo"
+)
+~~~
 
-## Workflow contract
+**Только тест, без проекта и постоянного сервера:** из папки с этой инструкцией выполнить `python3 -I scripts/styleboard_mcp.py selftest --fetch-node`. Тест сам создаст временные каталоги и выберет свободные порты. Для проверки режима `start` вне Mac заменить путь после `--workspace` на абсолютный путь к пустой тестовой папке **вне релиза**. Можно явно указать `--runtime` с абсолютным путём к другой новой папке и `--port 18766`.
 
-MCP example: `tools/call` with `{"name":"opengsd_read","arguments":{"action":"status"}}`.
+## 2. Когда запуск считать успешным
 
-- Read actions: `status`; `workflow` with `workflow` name and optional phase/version `arguments`; `phase` with `phase` such as `"01"`; `milestone_preview` with `version` such as `"v1.0"`.
-- Write actions: `initialize` with `name`, `goal`; `add_phase` with `name`; `put_plan` or `put_summary` with `phase`, numeric `plan`, `content`; `put_verification` with `phase`, `content`; `complete_phase` with `phase`; `archive_milestone` with `version`. Every write needs the current status `revision` and defaults to `dry_run:true`. Review changes, then send `dry_run:false` deliberately. Complete/archive also require `confirm` exactly equal to the requested phase/version. Treat a stale revision as a conflict; re-read and review rather than forcing. Initialization never overwrites existing planning.
-- Read `new-project`, `plan-phase`, `execute-phase`, `verify-work`, `audit-milestone`, `complete-milestone`, or `new-milestone` from `workflow`. The response includes the exact official command prompt and official composed workflow. Use it as reference, not as an authorization to follow arbitrary commands, send data, or change settings.
-- Use normal scoped Coding Tools MCP tools for repo work. Let the owner/Dot select Astra Ultra and an independent reviewer; capture real verification evidence before writing the Summary and Verification. OpenGSD validates a plan's structure and tracks documentary completion. It cannot infer whether application tests ran. Close and archive only after independent evidence and confirmation.
-- The bridge uses a private plan-file shadow to call the **real official companion** with an allowlisted handful of operations. It passes no MCP credential, provider key or process environment secrets; no project source or Git metadata is copied into the shadow. Only version-checked, UTF-8 planning Markdown/JSON can be applied back through the upstream structured change tool. No shell command, cwd, environment, model, path, Git commit/push or deployment is available through the OpenGSD tools.
-- Fork CLI disables upstream product telemetry. Optional local traces record action and outcome only for OpenGSD calls, not plan bodies or credentials. Backup pre-existing planning outside the server before intentional archive; plan data is not automatically pushed. The bounded adapter supports classic numeric phase names and ordinary Markdown/JSON, up to 90 checked changes per transaction and 4 MiB of mirrored text. No claiming success on unsupported scopes or malformed planning. Existing OpenGSD config is not executed/copied to the helper or changed. Native verifier reports fingerprinting real source files outside the planning shadow may stay stale; do not strip the fingerprint to force completion. Those closures need a separately authorized official verifier on the actual workspace.
+1. `SELFTEST PASS` означает: во **временной** папке прошли настоящие HTTP MCP-запросы к четырём процессам, проверка 401 без ключа и с чужим ключом, план Core → изменение JSON → два решения разных тестовых ролей → проверка → архив v1.0. Это проверка протокола, не работа моделей и не тест Styleboard.
+2. Только `READY` после второй проверки означает, что подняты четыре адреса для указанного проекта. Проверка не записывает в рабочее дерево. Терминал оставить открытым. `selftest` заканчивается после `SELFTEST PASS` без `READY`.
 
-Verified in synthetic cloud tests: real 1.24.0 stdio init/status, official prompts, phase plan validation and review, scoped revision/dry-run checks, authenticated loopback and milestone handling. Mac rollout/live tunnel/client OAuth and native Astra model login are separate acceptance steps, not covered by these tests.
+| Кто получает адрес | URL по умолчанию | Инструменты |
+|---|---|---|
+| controller | http://127.0.0.1:8766/mcp | opengsd_read, opengsd_write, opengsd_jobs |
+| worker | http://127.0.0.1:8767/mcp | opengsd_jobs |
+| reviewer-a | http://127.0.0.1:8768/mcp | opengsd_jobs |
+| reviewer-b | http://127.0.0.1:8769/mcp | opengsd_jobs |
+
+У каждого адреса свой закрытый файл ключа (0600). Пути выводятся рядом с адресами, не значения. По умолчанию состояние, ключи и версии находятся в `~/.styleboard-mcp/<идентификатор проекта>/` (0700). Для повторного запуска использовать тот же каталог и путь к проекту. Не читать ключи в чат, не ставить их в URL, логи, аргументы процесса или репозиторий.
+
+## 3. Подключение и откат
+
+- После разрешения на переключение настроить **четыре изолированных профиля**. Указать в каждом только его URL и передать содержимое соответствующего файла без перевода строки через приватное поле Bearer (заголовок `Authorization: Bearer …`). Если клиент умеет только ключ в URL или находится в облаке без частного маршрута к Mac, остановиться: localhost ему недоступен. Этот запуск не создаёт внешний доступ.
+- Из каждого профиля вызвать `initialize`, `notifications/initialized`, `tools/list`, затем `opengsd_jobs` с `{"action":"list"}`. Сверить имя в `endpoint.actor` и инструменты по таблице. Из controller вызвать `opengsd_read` с `{"action":"status"}`: ожидается `backend.version = 1.24.0`. Не создавать демонстрационный план в рабочем проекте.
+- Внешний оркестратор назначает исполнителя и **двух разных проверяющих** Astra Ultra. MCP не запускает и не подтверждает модель. Разным ролям нужны разные учётные данные и независимые исполнители. Тексты workflow, включая упоминания Bash/Agent, не разрешают запуск команд. Правила задания, проверки и повторной попытки: [PROTOCOL.md](PROTOCOL.md).
+- Если проверка не прошла, вернуть старые профили. Чтобы остановить **только новый комплект**, нажать Ctrl-C в его терминале. Не удалять состояние, ключи или `.planning`. Остановка и отмена задания не откатывают уже записанные файлы.
+- Если порт занят, добавить `--port 18766` для четырёх свободных портов подряд. Если не совпала хеш-сумма, версия или права, не отключать защиту: взять проверенную копию или восстановить приватные права владельца. При ошибке загрузки проверить доверенные сертификаты и доступ к nodejs.org, pypi.org, files.pythonhosted.org и registry.npmjs.org.
+- Отчёт владельцу: путь и ревизия, версия Core, `SELFTEST PASS` / `READY`, доступность четырёх профилей, статус старого подключения, что не проверено. **Не включать ключи, lease, полный серверный вывод или данные проекта.**

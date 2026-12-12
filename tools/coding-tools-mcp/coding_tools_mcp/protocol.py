@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .errors import JsonRpcError
+from . import catalog  # Styleboard: authenticated public Core catalogs
 
 
 # The two eras negotiate their version through different channels and must not
@@ -434,6 +435,8 @@ def _dispatch_modern(
     here. Returns None for a notification.
     """
 
+    if method in catalog.METHODS:
+        return catalog.dispatch(runtime, method, params)
     if method not in MODERN_METHODS:
         raise JsonRpcError(-32601, f"Unknown method: {method}")
     if method == "notifications/cancelled":
@@ -468,6 +471,8 @@ def _dispatch_legacy(
     working path rather than a failure. Returns None for a notification.
     """
 
+    if method in catalog.METHODS:
+        return catalog.dispatch(runtime, method, params)
     if method == "initialize":
         validate_initialize_request(request)
         negotiated_version = validate_initialize_params(params)

@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import hashlib
+import functools
 import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
@@ -17,7 +19,7 @@ from .errors import ToolFailure
 
 VERSION = "1.24.0"
 PROTOCOL = "2024-11-05"
-READ = ("status", "workflow", "phase", "milestone_preview")
+READ = ("status", "workflow", "phase", "milestone_preview", "catalog", "prompt", "resource", "artifacts", "artifact", "roadmap")
 WRITE = ("initialize", "add_phase", "put_plan", "put_summary", "put_verification",
          "complete_phase", "archive_milestone")
 WORKFLOWS = ("new-project", "new-milestone", "plan-phase", "execute-phase", "verify-work",
@@ -34,6 +36,8 @@ CONFIG = ".planning/config.json"
 ISOLATED_CONFIG = b'{"commit_docs":false,"branching_strategy":"none"}\n'
 RUNTIME = Path(__file__).resolve().parent.parent / "opengsd-runtime"
 WORKFLOW = {
+    "catalog": {"cursor"}, "prompt": {"name"}, "resource": {"uri"},
+    "artifacts": set(), "artifact": {"artifact"}, "roadmap": set(),
     "status": set(), "workflow": {"workflow", "arguments"}, "phase": {"phase"},
     "milestone_preview": {"version"}, "initialize": {"name", "goal", "revision", "dry_run"},
     "add_phase": {"name", "revision", "dry_run"},
@@ -44,6 +48,7 @@ WORKFLOW = {
     "archive_milestone": {"version", "revision", "dry_run", "confirm"},
 }
 REQUIRED = {
+    "prompt": {"name"}, "resource": {"uri"}, "artifact": {"artifact"},
     "workflow": {"workflow"}, "phase": {"phase"}, "milestone_preview": {"version"},
     "initialize": {"name", "goal", "revision"}, "add_phase": {"name", "revision"},
     "put_plan": {"phase", "plan", "content", "revision"},
@@ -61,6 +66,8 @@ def fail(code: str, message: str, category: str = "validation") -> ToolFailure:
 def input_properties(actions: tuple[str, ...]) -> dict[str, Any]:
     props = {
         "action": {"type": "string", "enum": list(actions)},
+        "cursor": {"type": "string", "maxLength": 256}, "uri": {"type": "string", "maxLength": 512},
+        "artifact": {"type": "string", "maxLength": 1024},
         "workflow": {"type": "string", "enum": list(WORKFLOWS)},
         "arguments": {"type": "string", "maxLength": 200}, "phase": {"type": "string", "maxLength": 7},
         "plan": {"type": "integer", "minimum": 1, "maximum": 99},
@@ -189,6 +196,52 @@ def phase_path(files: dict[str, bytes], phase: str) -> tuple[str, str]:
     return (paths.pop(), normalized)
 
 
+@functools.lru_cache(maxsize=8)
+def require_node(node: str) -> None:
+    try:
+        version = subprocess.run([node, "--version"], env={"PATH": "/usr/bin:/bin"}, cwd=os.path.sep,
+                                 text=True, capture_output=True, timeout=3, check=True).stdout.strip()
+        major = re.fullmatch(r"v([0-9]+)[.][0-9]+[.][0-9]+", version)
+        if not major or int(major.group(1)) < 24:
+            raise ValueError
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise fail("UNAVAILABLE", "OpenGSD requires a supported Node 24+ runtime.", "runtime") from None
+
+
+def _companion_output(node: str, entry: Path, *, cwd: Path, home: Path,
+                      env: dict[str, str], requests: list[dict[str, Any]]) -> str:
+    """Contain the official stdio adapter and its own gsd-tools subprocess.
+
+    POSIX only, like the dir_fd/openat planning guard. Neither command nor
+    timeout is supplied by the MCP caller. The spool is private and unlinked.
+    """
+    wire = "".join(json.dumps(req) + "\n" for req in requests).encode("utf-8")
+    with tempfile.TemporaryFile(dir=home) as spool:
+        with subprocess.Popen([node, str(entry)], cwd=cwd, env=env, stdin=subprocess.PIPE,
+                              stdout=spool, stderr=subprocess.DEVNULL,
+                              start_new_session=True) as proc:
+            try:
+                proc.communicate(input=wire, timeout=12)
+            except BaseException:
+                # The companion delegates to a second Node process with a
+                # longer timeout. Stop only our private process group, then
+                # reap the direct child before releasing the shadow/lock.
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                finally:
+                    proc.wait()
+                raise
+            if proc.returncode:
+                raise ValueError("companion failed")
+        spool.seek(0)
+        data = spool.read(2 * MAX_TOTAL + 1)
+        if len(data) > 2 * MAX_TOTAL:
+            raise ValueError("companion output")
+        return data.decode("utf-8")
+
+
 class Official:
     """Same stdio protocol as the pinned standalone companion; no command strings."""
     def __init__(self, home: Path, cwd: Path) -> None:
@@ -204,6 +257,7 @@ class Official:
             raise fail("UNAVAILABLE", f"Install pinned OpenGSD {VERSION} via START-HERE.md.", "runtime") from None
         if package.get("name") != "@opengsd/gsd-core" or package.get("version") != VERSION or not self.entry.is_file() or not self.node:
             raise fail("UNAVAILABLE", f"Expected Node 24+ and OpenGSD Core {VERSION}.", "runtime")
+        require_node(self.node)
 
     def raw(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         requests = [{"jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -219,12 +273,9 @@ class Official:
                "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0",
                "GIT_CEILING_DIRECTORIES": str(self.cwd.parent), "GIT_OPTIONAL_LOCKS": "0"}
         try:
-            proc = subprocess.run([node, str(self.entry)], cwd=self.cwd, env=env, text=True,
-                                  input="".join(json.dumps(req) + "\n" for req in requests),
-                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=12, check=False)
-            if proc.returncode or len(proc.stdout) > 2 * MAX_TOTAL:
-                raise ValueError("companion output")
-            messages = {x["id"]: x for line in proc.stdout.splitlines() if line
+            stdout = _companion_output(node, self.entry, cwd=self.cwd, home=self.home,
+                                       env=env, requests=requests)
+            messages = {x["id"]: x for line in stdout.splitlines() if line
                         for x in [json.loads(line)] if x.get("id") in (1, 2)}
             if messages[1]["result"]["serverInfo"] != {"name": "gsd-core", "version": VERSION}:
                 raise ValueError("companion version")
@@ -286,12 +337,51 @@ def phase_details(api: Official, path: str, phase: str, verification: bytes | No
             "gates_are_document_checks_not_executed_tests": True}
 
 
+GATED_ACTIONS = frozenset({"put_summary", "put_verification", "complete_phase", "archive_milestone"})
+
+
+def job_gates(runtime: Any, args: dict[str, Any]) -> dict[str, Any]:
+    """Combine authoritative job records with, never in place of, upstream checks."""
+    from . import workflow
+    if runtime.job_store is None:
+        raise fail("GATE", "Closure requires a stateful controller with independent job evidence.")
+    return workflow.validate_closure(runtime.workspace.root, args, runtime.job_store)
+
+
+def read_gates(runtime: Any, args: dict[str, Any], result: dict[str, Any]) -> None:
+    from . import workflow
+    action = args["action"]
+    phase = action == "phase"
+    close = ({"action": "complete_phase", "phase": args["phase"]} if phase else
+             {"action": "archive_milestone", "version": args["version"]})
+    key = "ready_for_phase_close" if phase else "ready"
+    result["documents_ready"] = result[key]
+    result[key] = False
+    result["gates_are_document_checks_not_executed_tests"] = True
+    result["job_evidence_required"] = True
+    if runtime.job_store is None:
+        result["job_gate"] = {"ready": False, "blockers": ["Stateful controller required."]}
+        return
+    root = runtime.workspace.root
+    try:
+        if phase:
+            result["tasks"] = workflow.discover_tasks(root, args["phase"], runtime.job_store)
+        report = workflow.closure_status(root, close, runtime.job_store)
+        result["job_gate"] = report
+        result[key] = bool(result["documents_ready"] and report["ready"])
+    except ToolFailure as e:
+        result["job_gate"] = {"ready": False, "blockers": [e.message]}
+
+
 class Bridge:
     def __init__(self) -> None:
         self.lock = threading.Lock()
 
     def act(self, runtime: Any, args: dict[str, Any], write: bool) -> dict[str, Any]:
         action = verify_args(args, WRITE if write else READ)
+        if action in ("catalog", "prompt", "resource", "artifacts", "artifact", "roadmap"):
+            if runtime.endpoint is None or runtime.endpoint.role != "controller":
+                raise fail("AUTH", "This read requires a dedicated controller.", "permission")
         with self.lock, tempfile.TemporaryDirectory(prefix="coding-tools-opengsd-") as dirname:
             outer = Path(dirname)
             cwd, home = outer / "work", outer / "home"
@@ -312,11 +402,42 @@ class Bridge:
                 # make an old summary appear newer than its verifier report.
                 os.utime(dest, ns=(times[rel], times[rel]))
             api = Official(home, cwd)
+            report = None
+            requested = args
+            if action in GATED_ACTIONS:
+                report = job_gates(runtime, requested)
+                if action in ("put_summary", "put_verification"):
+                    from .workflow import stamp_content
+                    args = {**requested, "content": stamp_content(requested, report)}
             result = self.workflow(api, action, args, before)
+            if action == "put_plan" and runtime.job_store is not None:
+                from .workflow import discover_tasks
+                tasks = discover_tasks(cwd, args["phase"], runtime.job_store)
+                result["tasks"] = [t for t in tasks if t["plan"] == str(args["plan"]).zfill(2)]
+                if not result["tasks"]:
+                    raise fail("PLAN", "New plan is not present in the official index.")
+            if action in ("phase", "milestone_preview"):
+                read_gates(runtime, args, result)
+            if action == "status":
+                result["jobs_enabled"] = runtime.job_store is not None
+                result["native_codex"] = "not_configured_no_fallback"
+                result["closure_requires_independent_reviews"] = True
+            if report is not None:
+                if action == "complete_phase":
+                    if "closure_artifact" not in report:
+                        raise fail("GATE", "Missing signed closure receipt.")
+                    artifact = report["closure_artifact"]
+                    api.write(artifact["path"], artifact["content"])
+                result["job_gate"] = report
             payload = {"ok": True, "action": action, "backend": {"name": "gsd-core", "version": VERSION,
                        "protocol": PROTOCOL}, "revision": token, "result": result,
                        "executor": "external_agent_only", "native_model_launched": False}
+            if runtime.endpoint:
+                payload["endpoint"] = runtime.endpoint.info()
+                payload["executor"] = "external_host_jobs"
             if not write:
+                if action in ("phase", "milestone_preview") and snapshot(runtime.workspace.root) != before:
+                    raise fail("CONFLICT", "Planning changed during review. Read status again.", "conflict")
                 return payload
             after = snapshot(cwd)
             if CONFIG in before:
@@ -345,6 +466,8 @@ class Bridge:
             current_times: dict[str,int] = {}
             if snapshot(runtime.workspace.root, current_times) != before or current_times != times:
                 raise fail("CONFLICT", "Planning changed. No changes were applied.", "conflict")
+            if report is not None and job_gates(runtime, requested) != report:
+                raise fail("CONFLICT", "Job evidence changed before closure. Review again.", "conflict")
             if edits:
                 receipt = runtime.apply_changes({"changes": edits + unchanged, "dry_run": dry_run})
                 payload["_workspace_mutated"] = receipt["_workspace_mutated"]
@@ -354,6 +477,33 @@ class Bridge:
 
     def workflow(self, api: Official, action: str, args: dict[str, Any],
                  before: dict[str, bytes]) -> dict[str, Any]:
+        if action in ("catalog", "prompt", "resource"):
+            from .catalog import query
+            if action == "resource":
+                return query(api, "resources/read", {"uri": args["uri"]})
+            if action == "prompt":
+                return query(api, "prompts/get", {"name": args["name"]})
+            page = query(api, "resources/list", {"cursor": args["cursor"]} if "cursor" in args else {})
+            if "cursor" not in args:
+                page["prompts"] = query(api, "prompts/list", {})["prompts"]
+                page["core_tools"] = [row["name"] for row in api.raw("tools/list", {})["tools"]]
+                page["read_actions"] = list(READ)
+                page["write_actions"] = list(WRITE)
+                page["command_policy"] = "typed_actions_only"
+            return page
+        if action == "roadmap":
+            return api.command("roadmap", "analyze")
+        if action in ("artifacts", "artifact"):
+            available = {k: text_digest(v) for k, v in before.items() if k.endswith(".md")}
+            if action == "artifacts":
+                return {"artifacts": available}
+            path = args["artifact"]
+            if path not in available:
+                raise fail("SCOPE", "Use an indexed planning Markdown document.")
+            value = api.call("gsd_read_state", {"path": str(api.cwd / path)})
+            if text_digest(value.encode()) != available[path]:
+                raise fail("UPSTREAM", "OpenGSD returned different artifact bytes.")
+            return {"artifact": path, "sha256": available[path], "content": value}
         if action == "status":
             initial = api.command("init", "new-project")
             return {"planning_initialized": bool(initial.get("project_exists")), **overview(api)}
@@ -418,7 +568,9 @@ class Bridge:
                 raise fail("GATE", "Close requires summaries, a passed verification and exact phase confirmation.")
             api.invoke("phase", "complete", (phase,))
             if snapshot(api.cwd).get(".planning/ROADMAP.md") == before.get(".planning/ROADMAP.md"):
-                raise fail("UPSTREAM", "OpenGSD did not update the roadmap when closing this phase.", "runtime")
+                already_closed = api.command("roadmap", "analyze").get("roadmap_record", {}).get(str(int(phase)))
+                if already_closed is not True or f"{path}/{phase}-RELAY-CLOSED.md" not in before:
+                    raise fail("UPSTREAM", "OpenGSD did not update the roadmap when closing this phase.", "runtime")
             return details
         if action == "put_verification":
             existing = before.get(verify, b"").decode()
@@ -431,6 +583,9 @@ class Bridge:
             return {"artifact": verify}
         plan = f"{path}/{phase}-{args['plan']:02}-PLAN.md"
         if action == "put_plan":
+            if (plan.replace("-PLAN.md", "-SUMMARY.md") in before
+                    or f"{path}/{phase}-RELAY-CLOSED.md" in before):
+                raise fail("GATE", "Preserve summarized plans and closed phases. Use a new plan or phase.")
             api.write(plan, args["content"])
             try:
                 valid = api.invoke("verify", "plan-structure", (plan,)).strip() == "valid"

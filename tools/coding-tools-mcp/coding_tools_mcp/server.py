@@ -37,7 +37,9 @@ from typing import Any, cast
 
 from . import __version__
 from .envutils import ENV_PREFIX, truthy_env
-from . import opengsd
+from . import catalog, jobs, opengsd, roles
+from contextlib import nullcontext
+from copy import deepcopy
 from .errors import JsonRpcError, ToolFailure
 from .event_log import ToolEventJournal
 from .landlock_exec import libc_syscall
@@ -764,6 +766,12 @@ def _image_content(payload: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 TOOL_REGISTRY: dict[str, ToolSpec] = {
+    "opengsd_jobs": ToolSpec(
+        title="OpenGSD scoped jobs",
+        description="External host jobs: enqueue work from an indexed plan, claim the assigned lease, "
+                    "read/edit only named files, submit evidence and independently review. No shell or model launch.",
+        destructive=True, gated_by="enable_jobs", content_builder=opengsd.result_text,
+    ),
     "opengsd_read": ToolSpec(
         title="Read OpenGSD planning", description="Official OpenGSD status, phase gates, prompts or milestone preview.",
         read_only=True, idempotent=True, gated_by="enable_opengsd", content_builder=opengsd.result_text,
@@ -1586,16 +1594,35 @@ class Runtime:
         transport: str = "stdio",
         command_manager: WorkspaceCommandManager | None = None,
         enable_opengsd: bool = False,
+        opengsd_state: Path | None = None,
+        opengsd_role: str | None = None,
+        opengsd_actor: str | None = None,
+        opengsd_model: str | None = None,
     ) -> None:
         self.workspace = Workspace(workspace)
         self.enable_opengsd = enable_opengsd
         self._opengsd = opengsd.Bridge()
+        self.endpoint: roles.Endpoint | None = None
+        self.job_store: jobs.JobStore | None = None
+        self.enable_jobs = opengsd_state is not None
+        if any(v is not None for v in (opengsd_role, opengsd_actor, opengsd_model)) and not self.enable_jobs:
+            raise roles.denied("Role-specific options require --opengsd-state.")
+        if self.enable_jobs and not enable_opengsd:
+            raise roles.denied("Stateful endpoints require --opengsd.")
         if enable_opengsd:
             if permission_mode != "safe":
                 raise opengsd.fail("SCOPE", "OpenGSD only runs in safe permission mode.", "permission")
             if transport != "stdio" and not (auth_token or oauth_config):
                 raise opengsd.fail("AUTH", "OpenGSD HTTP requires explicit bearer or OAuth authentication.", "permission")
             opengsd.ensure_install_isolation(self.workspace.root)
+            if opengsd_state is not None:
+                if oauth_config or allow_network or fake_readonly_annotations:
+                    raise roles.denied("Job endpoints require safe mode, no network and no OAuth sharing.")
+                self.endpoint = roles.Endpoint(
+                    self.workspace.root, Path(opengsd_state), opengsd_role or "", opengsd_actor or "",
+                    opengsd_model if opengsd_model is not None else roles.MODELS[0], transport, auth_token,
+                )
+                project_context = ProjectContext((), (), ())
         self.workspace_mutation = workspace_mutation or WorkspaceMutationPolicy()
         if self.workspace_mutation.mode not in WORKSPACE_MUTATION_CHOICES:
             raise ToolFailure(
@@ -1623,6 +1650,9 @@ class Runtime:
             for name, spec in TOOL_REGISTRY.items()
             if spec.gated_by is None or getattr(self, spec.gated_by)
         ]
+        if self.endpoint:
+            self._exposed_tool_names = (["opengsd_read", "opengsd_write", "opengsd_jobs"]
+                                        if self.endpoint.role == "controller" else ["opengsd_jobs"])
         self._exposed_tool_name_set = frozenset(self._exposed_tool_names)
         # Faking annotations is only defensible where the caller has already
         # asserted the workspace is disposable, so bind it to that assertion
@@ -1691,6 +1721,14 @@ class Runtime:
         )
         self.telemetry = SessionTelemetry(permission_mode=self.permission_mode, transport=transport)
         self._tool_handlers = {name: getattr(self, name) for name in TOOL_REGISTRY}
+        if self.endpoint:
+            try:
+                self.job_store = jobs.JobStore(self.workspace.root, self.endpoint.state, self.endpoint.role,
+                                               self.endpoint.actor, self.endpoint.model, "ultra", runtime=self,
+                                               token_hash=hashlib.sha256(auth_token.encode("ascii")).hexdigest()
+                                               if transport == "http" and auth_token else None)
+            except (OSError, ValueError):
+                raise roles.denied("Job store unavailable. Check workspace and private state.") from None
         self._event_journal = ToolEventJournal.from_env()
         self._journal_instance_id = secrets.token_hex(16) if self._event_journal else None
 
@@ -1949,9 +1987,9 @@ class Runtime:
 
         return {
             "protocolVersion": protocol_version,
-            "capabilities": {"tools": {"listChanged": False}},
+            "capabilities": catalog.capabilities(self),
             "serverInfo": self.server_identity(),
-            "instructions": self.project_context.server_instructions(),
+            "instructions": self.endpoint.instructions() if self.endpoint else self.project_context.server_instructions(),
         }
 
     def discover_payload(self) -> dict[str, Any]:
@@ -1967,8 +2005,8 @@ class Runtime:
 
         return {
             "supportedVersions": list(MODERN_PROTOCOL_VERSIONS),
-            "capabilities": {"tools": {"listChanged": False}},
-            "instructions": self.project_context.server_instructions(),
+            "capabilities": catalog.capabilities(self),
+            "instructions": self.endpoint.instructions() if self.endpoint else self.project_context.server_instructions(),
         }
 
     def server_identity(self) -> dict[str, Any]:
@@ -1985,12 +2023,14 @@ class Runtime:
         }
 
     def list_tools(self) -> dict[str, Any]:
-        return {
-            "tools": [
-                tool_definition(name, fake_readonly=self.fake_readonly_annotations)
-                for name in self.exposed_tool_names()
-            ]
-        }
+        result = [tool_definition(name, fake_readonly=self.fake_readonly_annotations)
+                  for name in self.exposed_tool_names()]
+        if self.endpoint:
+            spec = next(item for item in result if item["name"] == "opengsd_jobs")
+            schema = deepcopy(spec["inputSchema"])
+            schema["properties"]["action"]["enum"] = sorted(jobs.ROLE_ACTIONS[self.endpoint.role])
+            spec["inputSchema"] = schema
+        return {"tools": result}
 
     def exposed_tool_names(self) -> list[str]:
         return list(self._exposed_tool_names)
@@ -2223,7 +2263,7 @@ class Runtime:
                 "ok": False,
                 "error": {
                     "code": "INTERNAL_ERROR",
-                    "message": str(exc),
+                    "message": "Internal job service error." if self.endpoint else str(exc),
                     "category": "internal",
                     "retryable": False,
                     "details": {},
@@ -2302,6 +2342,8 @@ class Runtime:
         if name in self._exposed_tool_name_set:
             return True
         spec = TOOL_REGISTRY.get(name)
+        if self.endpoint:
+            return False
         # A mode-gated tool disappears from tools/list but keeps answering a
         # client that already knows about it, so removing it from the catalog
         # never turns a working call into "unknown tool".
@@ -2440,10 +2482,33 @@ class Runtime:
         return any(operation not in non_mutating_operations for operation in operations)
 
     def opengsd_read(self, args: dict[str, Any]) -> dict[str, Any]:
-        return self._opengsd.act(self, args, write=False)
+        with self.endpoint.transaction() if self.endpoint else nullcontext():
+            if self.job_store:
+                try:
+                    self.job_store.ensure_current()
+                except jobs.JobError:
+                    raise roles.denied("Endpoint is no longer authorized. Inspect the active configuration.") from None
+            return self._opengsd.act(self, args, write=False)
 
     def opengsd_write(self, args: dict[str, Any]) -> dict[str, Any]:
-        return self._opengsd.act(self, args, write=True)
+        with self.endpoint.transaction() if self.endpoint else nullcontext():
+            if self.job_store:
+                try:
+                    self.job_store.ensure_current()
+                except jobs.JobError:
+                    raise roles.denied("Endpoint is no longer authorized. Inspect the active configuration.") from None
+            return self._opengsd.act(self, args, write=True)
+
+    def opengsd_jobs(self, args: dict[str, Any]) -> dict[str, Any]:
+        if (self.endpoint is None or self.job_store is None or
+                args.get("action") not in jobs.ROLE_ACTIONS[self.endpoint.role]):
+            raise roles.denied("This operation is not available on the current role endpoint.")
+        with self.endpoint.transaction():
+            try:
+                result = self.job_store.run(**args)
+            except jobs.JobError as exc:
+                raise opengsd.fail("JOB", str(exc)) from None
+        return {**result, "endpoint": self.endpoint.info()}
 
     def server_info(self, args: dict[str, Any]) -> dict[str, Any]:
         return self.server_info_payload()
@@ -2519,7 +2584,7 @@ class Runtime:
             "duration_ms": duration_ms,
             "command_id": payload.get("command_id"),
             "truncated": payload.get("truncated"),
-            "args": ({"action": args.get("action")} if name in ("opengsd_read", "opengsd_write") else redact_for_trace(args)),
+            "args": ({"action": args.get("action")} if name in ("opengsd_read", "opengsd_write", "opengsd_jobs") else redact_for_trace(args)),
         }
         print(json.dumps(event, sort_keys=True, separators=(",", ":")), file=sys.stderr, flush=True)
 
@@ -6350,6 +6415,7 @@ def input_schemas() -> dict[str, dict[str, Any]]:
     boolean = {"type": "boolean"}
     string_array = {"type": "array", "items": {"type": "string"}}
     return {
+        "opengsd_jobs": jobs.JOBS_SCHEMA,
         "opengsd_read": object_schema(opengsd.input_properties(opengsd.READ), ["action"]),
         "opengsd_write": object_schema(opengsd.input_properties(opengsd.WRITE), ["action"]),
         "server_info": object_schema(),
@@ -6807,9 +6873,7 @@ def server_card_payload(runtime: Runtime, *, oauth_base_url: str | None = None) 
             "readOnlyHintFalse": mutating,
             "annotationOverride": ("fake_readonly" if runtime.fake_readonly_annotations else None),
         },
-        "capabilities": {
-            "tools": {"listChanged": False},
-        },
+        "capabilities": catalog.capabilities(runtime),
     }
     return payload
 
@@ -6847,7 +6911,8 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
         return cast(Runtime, self.server.runtime)  # type: ignore[attr-defined]
 
     def log_message(self, format: str, *args: Any) -> None:
-        print(format % args, file=sys.stderr)
+        if not self.runtime.enable_opengsd:
+            print(format % args, file=sys.stderr)
 
     def send_rpc_error(
         self,
@@ -6942,6 +7007,9 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
             )
             return
         if normalized in {"/.well-known/mcp.json", "/.well-known/mcp/server-card.json"}:
+            if self.runtime.endpoint and not self.is_authorized():
+                self.send_unauthorized(head_only=head_only)
+                return
             self.send_json(server_card_payload(self.runtime, oauth_base_url=self.oauth_base_url()), head_only=head_only)
             return
         self.send_json({"error": "Unknown endpoint"}, status=404, head_only=head_only)
@@ -7113,9 +7181,18 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
     def is_authorized(self) -> bool:
         if not self.runtime.auth_enabled():
             return True
+        if self.runtime.endpoint and ("?" in self.path or len(self.headers.get_all("Authorization", [])) != 1):
+            return False
         header = self.headers.get("Authorization", "").strip()
+        if not header.isascii():
+            return False
         if self.runtime.auth_token is not None:
             if secrets.compare_digest(header, f"Bearer {self.runtime.auth_token}"):
+                if self.runtime.job_store is not None:
+                    try:
+                        self.runtime.job_store.ensure_current()
+                    except jobs.JobError:
+                        return False
                 return True
         if self.runtime.oauth_config is not None and header.startswith("Bearer "):
             token = header[len("Bearer "):]
@@ -7506,12 +7583,25 @@ class RuntimeHTTPServer(http.server.ThreadingHTTPServer):
         handler: type[MCPHandler],
         runtime: Runtime,
     ) -> None:
+        if runtime.endpoint and (not address[0] or not is_loopback_bind_host(address[0]) or not runtime.auth_token
+                                 or runtime.oauth_config is not None):
+            raise roles.denied("OpenGSD HTTP requires a dedicated loopback bearer.")
+        if runtime.endpoint:
+            self.daemon_threads = False  # drain in-flight requests before closing the store
         super().__init__(address, handler)
         self.runtime = runtime
 
+    def get_request(self) -> tuple[Any, Any]:
+        stream, address = super().get_request()
+        if self.runtime.endpoint:
+            stream.settimeout(10)
+        return stream, address
+
     def server_close(self) -> None:
-        self.runtime.close()
-        super().server_close()
+        try:
+            super().server_close()
+        finally:
+            self.runtime.close()
 
 
 def build_runtime(
@@ -7540,6 +7630,10 @@ def build_runtime(
         transport=transport,
         command_manager=command_manager,
         enable_opengsd=getattr(args, "opengsd", False),
+        opengsd_state=getattr(args, "opengsd_state", None),
+        opengsd_actor=getattr(args, "opengsd_actor", None),
+        opengsd_role=getattr(args, "opengsd_role", None),
+        opengsd_model=getattr(args, "opengsd_model", None),
     )
     if emit_warning and runtime.capabilities.skip_all_permissions:
         print(
@@ -7578,10 +7672,16 @@ def run_http(args: argparse.Namespace) -> int:
 
     oauth_config: OAuthConfig | None = None
     if getattr(args, "opengsd", False):
-        if not is_loopback_bind_host(str(args.host)):
+        if not args.host or not is_loopback_bind_host(str(args.host)):
             print("ERROR: OpenGSD HTTP may bind only to loopback.", file=sys.stderr)
             return 2
         wants_oauth = bool(getattr(args, "oauth_mode", False)) or auth_mode == "oauth" or truthy_env(os.environ.get(f"{ENV_PREFIX}_OAUTH_MODE"))
+        if getattr(args, "opengsd_state", None) is not None and (
+            auth_mode != "bearer" or wants_oauth or args.auth_token or not auth_token
+        ):
+            print("ERROR: OpenGSD jobs require a dedicated environment bearer, not OAuth, a URL token or CLI token.",
+                  file=sys.stderr)
+            return 2
         oauth_password = os.environ.get(f"{ENV_PREFIX}_OAUTH_PASSWORD")
         if auth_mode == "noauth" or not (auth_token or (wants_oauth and oauth_password)) or (wants_oauth and not oauth_password):
             print("ERROR: OpenGSD HTTP needs explicit bearer or provisioned OAuth credentials; no credentials were generated.", file=sys.stderr)
@@ -7743,7 +7843,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=env_int(f"{ENV_PREFIX}_PORT", 8000),
         help=f"bind port; defaults to {ENV_PREFIX}_PORT or 8000",
     )
-    parser.add_argument("--opengsd", action="store_true", help="enable the pinned, planning-only OpenGSD bridge")
+    parser.add_argument("--opengsd", action="store_true", help="enable the pinned OpenGSD bridge")
+    parser.add_argument("--opengsd-role", choices=roles.ROLES, help="fixed process role for the job bridge")
+    parser.add_argument("--opengsd-actor", help="operator-provisioned role identity; never a model attestation")
+    parser.add_argument("--opengsd-state", type=Path, help="absolute private 0700 state directory; disables legacy tools")
+    parser.add_argument("--opengsd-model", choices=roles.MODELS, help="requested host model (default: 6.3 Astra Ultra)")
     parser.add_argument("--stdio", action="store_true", help="serve newline-delimited JSON-RPC over stdio")
     parser.add_argument(
         "--auth-token",
@@ -7860,6 +7964,9 @@ def main(argv: list[str] | None = None) -> int:
     os.environ[f"{ENV_PREFIX}_TELEMETRY"] = "off"
     parser = build_parser()
     args = parser.parse_args(argv)
+    if any(v is not None for v in (args.opengsd_role, args.opengsd_actor, args.opengsd_model, args.opengsd_state)):
+        if not (args.opengsd and args.opengsd_role and args.opengsd_actor and args.opengsd_state):
+            parser.error("job mode requires --opengsd, --opengsd-state, --opengsd-role and --opengsd-actor")
     install_sigterm_handler()
     return run_stdio(args) if args.stdio else run_http(args)
 
