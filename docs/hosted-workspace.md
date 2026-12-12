@@ -26,7 +26,7 @@ Loopback dev remains the existing stand-alone local editor.
      use a separately provisioned private R2 bucket with bucket-scoped keys.
      Keep r2.dev/public/custom domain access off. Never reuse the legacy
      **R2_BUCKET** or **R2_PUBLIC_URL**. R2 CORS must allow the exact hosted
-     origin, PUT and Content-Type. CORS is not authentication.
+     origin, GET, PUT and Content-Type. CORS is not authentication.
 2. Against the verified intended D1 only, apply the [full schema](sql/hosted-workspace.sql)
    for a new instance. An existing hosted instance must explicitly apply the
    [additive catalog migration](sql/hosted-catalog.sql) before serving this
@@ -61,6 +61,22 @@ check prevents stale overwrite; a failed save retains the local draft.
 Sessions are host-only Secure, HttpOnly and SameSite. Login abuse counters
 are not board edits. An interrupted Save can leave unattached staged objects;
 define an operator retention policy for orphan uploads before release.
+
+## Approved ZIP export
+
+The owner editor can include original private R2 files for Approved
+Styleboard cards. For previously uploaded media, save approval changes
+first. The server authorizes the current saved Approved occurrence, and the
+browser downloads each original directly from the private bucket using a
+short-lived URL and the bucket's exact-origin GET CORS rule. The archive
+contains original bytes, not those URLs or the owner's session. Unavailable,
+changed, or oversize originals are skipped and counted. Never grant a
+public R2 policy to make export work.
+
+Private R2 originals are available only for the owner ZIP, not for
+OpenRouter previews. Approved public website links go to `links.md` only
+when present. At the design generation limit, ZIP export still works
+without `design.md`.
 
 ## Review links
 

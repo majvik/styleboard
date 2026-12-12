@@ -1,3 +1,4 @@
+import * as HOSTED from '../src/hosted-workspace.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -8,7 +9,7 @@ import * as ART from '../src/editor-artboard.ts';
 import * as PROJECTS from '../src/projects.ts';
 
 const fakeRequire = name => ({
-  './export-zip': ZIP, './editor-artboard': ART, './projects': PROJECTS,
+  './export-zip': ZIP, './editor-artboard': ART, './projects': PROJECTS, './hosted-workspace.ts': HOSTED,
 })[name] ?? assert.fail('Unexpected module: ' + name);
 const source = readFileSync(new URL('../src/project-backup.ts', import.meta.url), 'utf8');
 const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } });
@@ -197,4 +198,62 @@ test('failed staging or concurrent catalog decision rolls back fresh data and ne
   await assert.rejects(restoreProjectBackup(valid, damaged.opts), assertCode('storage'));
   assert.equal(damaged.storage.getItem(PROJECTS.PROJECT_CATALOG_KEY), '{broken existing catalog');
   assert.equal(damaged.files.size, 0);
+});
+
+
+test('detached owner recovery preserves the whole pair, local originals and missing private placements without a credential',async()=>{
+  const source=project();
+  const board=source.workspaces[0].boards.styleboard;
+  board.items=HOSTED.hostedBackupReferences([...board.items,
+    {...tile('old-private','', 'image',{gx:26,approved:true}),mediaKey:'hosted/known/secret-storage-marker',version:'old-occurrence-version'},
+    {...tile('live-private','/.netlify/functions/hosted-workspace?op=media&id=live-private','video',{gx:40}),mediaKey:'hosted/known/another-marker',version:'live-occurrence-version'},
+  ]);
+  const packed=await createProjectBackup(source,readLocal);
+  assert.equal(packed.unavailableMedia,2);
+  const raw=(await bytes(packed.blob)).toString();
+  assert.doesNotMatch(raw,/secret-storage-marker|another-marker|\.netlify|occurrence-version/);
+  const parsed=await readProjectBackup(packed.blob);
+  assert.equal(parsed.unavailableMedia,2);
+  const dest=target(), next=await restoreProjectBackup(parsed,dest.opts);
+  const fresh=next.workspaces.find(x=>x.name===source.workspaces[0].name).id;
+  const get=board=>JSON.parse(dest.storage.getItem(PROJECTS.projectStorageKey(fresh,'styleboard:'+board)));
+  assert.equal(get('moodboard').length,source.workspaces[0].boards.moodboard.items.length);
+  const missing=get('styleboard').filter(card=>card.url===HOSTED.UNAVAILABLE_PROJECT_MEDIA);
+  assert.deepEqual(missing.map(card=>[card.gx,card.approved]),[[26,true],[40,false]]);
+  assert.ok(dest.files.size>0);
+});
+
+test('a restore which published before throwing retains its board bytes and media',async()=>{
+  const dest=target(), valid=await archive();
+  const real=dest.opts.commitCatalog;
+  dest.opts.commitCatalog=(raw,next)=>{assert.equal(real(raw,next),true);throw Error('after publication');};
+  await assert.rejects(restoreProjectBackup(valid,dest.opts),/restored files were kept/);
+  assert.equal(dest.rolledBack(),0);
+  assert.ok(dest.files.size>0);
+  assert.ok(PROJECTS.loadProjectCatalog(dest.storage).workspaces.some(x=>x.id!==dest.old&&x.name==='Design desk'));
+});
+
+
+test('partially malformed catalog rows or duplicate IDs stop unrelated writes and Restore before any staging',async()=>{
+  const good='p-'+'1'.repeat(24), other='p-'+'2'.repeat(24);
+  const workspace={id:good,name:'Existing Alpha',projectId:null,pinned:false,archived:false,editedAt:null};
+  const valid=await archive();
+  for(const broken of [
+    {version:2,active:good,projects:[],workspaces:[workspace,{...workspace,id:other,name:'   '}]},
+    {version:2,active:good,projects:[],workspaces:[workspace,{...workspace,name:'Other duplicate row'}]},
+    {version:2,active:good,projects:[null],workspaces:[workspace]},
+    {version:2,active:good,projects:[],workspaces:[{...workspace,projectId:'f-shared'}]},
+    {version:1,active:good,projects:[workspace,{...workspace,id:other,name:''}]},
+  ]){
+    const dest=target(), key=broken.version===2?PROJECTS.PROJECT_CATALOG_KEY:PROJECTS.LEGACY_PROJECT_CATALOG_KEY;
+    if(broken.version===1)dest.storage.removeItem(PROJECTS.PROJECT_CATALOG_KEY);
+    const raw=JSON.stringify(broken);
+    dest.storage.setItem(key,raw);
+    assert.throws(()=>PROJECTS.recordProjectAction(dest.storage,{kind:'pin-workspace',id:good}),/Unreadable project catalog entries/);
+    await assert.rejects(restoreProjectBackup(valid,dest.opts),assertCode('storage'));
+    assert.equal(dest.calls(),0);
+    assert.equal(dest.files.size,0);
+    assert.equal(dest.storage.getItem(key),raw);
+    assert.equal(dest.storage.getItem(PROJECTS.projectStorageKey(dest.old,'styleboard:styleboard')),'[{"old":"untouched"}]');
+  }
 });

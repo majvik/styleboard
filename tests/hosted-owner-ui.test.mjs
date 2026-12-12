@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { authorizedHostedSelection,hostedBackupReferences,hostedRequest,loadHostedOwnerEntry } from '../src/hosted-workspace.ts';
+import { authorizedHostedSelection,hostedBackupReferences,UNAVAILABLE_PROJECT_MEDIA,hostedRequest,loadHostedOwnerEntry } from '../src/hosted-workspace.ts';
 const root = 'anchor-workspace', chosen = 'p-'+'1'.repeat(24), archive = 'p-'+'2'.repeat(24);
 const catalog={anchorId:root,catalog:{version:2,active:root,projects:[],workspaces:[
   {id:root,name:'Shared workspace',projectId:null,pinned:false,archived:false,editedAt:null,revision:4},
@@ -59,7 +59,7 @@ test('catalog failure stops before any workspace read; sharing and stopping use 
 test('the actual App connects owner controls and outside interactions to the protected workspace, not Review',()=>{
   const app=readFileSync(new URL('../src/App.tsx',import.meta.url),'utf8');
   const entry=readFileSync(new URL('../src/HostedAccess.tsx',import.meta.url),'utf8');
-  assert.match(entry,/if\(live\)setState\(\{mode:'editor',owner:resumeReview\(owner\)\}\)/);
+  assert.match(entry,/setState\(\{mode:'editor',owner:resumeReview\(owner\),deadline\}\)/);
   assert.match(app,/onHostedOpen=\{open\} onHostedAction=\{act\}/);
   assert.match(app,/listenForOutsidePanelTap\(document,panelBlankHit,[\s\S]*?onProjectsOpen\(false\)[\s\S]*?setSettingsOpen\(false\)/);
   assert.match(app,/revision:prompt\.revision,includePrivateMedia:hostedSharePrivate\},undefined,prompt\.id/);
@@ -67,11 +67,12 @@ test('the actual App connects owner controls and outside interactions to the pro
   assert.doesNotMatch(app,/review-edit-save|setLinkedEditor/);
 });
 
-test('owner backup turns a generated authenticated preview into a reference without fetching private originals',()=>{
-  const origin='https://styleboard.invalid', id='item', other='outside';
-  const card={id,kind:'image',gx:0,gy:0,gw:12,gh:12,mediaKey:'scoped-private',url:'/.netlify/functions/hosted-workspace?op=media&board=moodboard&id=item&workspace='+chosen};
-  const result=hostedBackupReferences([card],origin,chosen)[0];
-  assert.equal(result.url,origin+card.url);
-  assert.equal(hostedBackupReferences([card],origin,other)[0],card);
-  assert.ok(!result.url.includes('signature'));
+test('owner backup keeps a private card without session URLs, storage keys or occurrence credentials',()=>{
+  const card={id:'item',kind:'image',gx:0,gy:0,gw:12,gh:12,mediaKey:'scoped-private',version:'version-000000000',url:'/.netlify/functions/hosted-workspace?op=media&board=moodboard&id=item&workspace='+chosen};
+  const result=hostedBackupReferences([card])[0];
+  assert.equal(result.url,UNAVAILABLE_PROJECT_MEDIA);
+  assert.equal(result.mediaKey,undefined);
+  assert.equal(result.version,undefined);
+  assert.equal(result.gw,12);
+  assert.doesNotMatch(JSON.stringify(result),/scoped-private|\.netlify|version-000/);
 });

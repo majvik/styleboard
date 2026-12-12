@@ -1,15 +1,17 @@
+import {makeWorkspaceWriteGuard} from '../src/board-beta.ts';
+import { sanitizeHostedSnapshot } from '../netlify/lib/hosted-workspace.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {runInNewContext} from 'node:vm';
 import ts from 'typescript';
-import { HOSTED_BOARDS, HostedRequestError, checkHostedWorkspace, makeHostedDraft, scopedStorage, withHostedDeadline } from '../src/hosted-workspace.ts';
+import { HOSTED_BOARDS, HostedRequestError, checkHostedWorkspace, hostedSaveAcknowledged, makeHostedDraft, scopedStorage, withHostedDeadline } from '../src/hosted-workspace.ts';
 
 function memory() {
   const values=new Map();
   return {values,getItem:k=>values.get(k)??null,setItem:(k,v)=>values.set(k,v),removeItem:k=>values.delete(k)};
 }
-const media={id:'sample',version:'version-sample',kind:'image',url:'https://sample.example/a.jpg',gx:0,gy:0,gw:8,gh:8,approved:false};
+const media={id:'sample',version:'version-sample-123',kind:'image',url:'https://sample.example/a.jpg',gx:0,gy:0,gw:8,gh:8,approved:false};
 const state=(revision=7)=>({workspace:{workspaceId:'known',revision,boards:{
   moodboard:{width:1920,height:1080,items:[media]},styleboard:{width:1920,height:1920,items:[]},
 }}});
@@ -42,13 +44,16 @@ test('older dirty local format is read without overwriting it or upgrading its s
   assert.equal(next.revision(),4);
   assert.equal(next.storage.getItem(board),position(16));
   assert.equal(disk.values.size,3);
-  next.storage.setItem('styleboard:styleboard',JSON.stringify([{...media,mediaKey:'fixture',url:'https://sample.example/a.jpg?signature=fixture'}]));
+  assert.equal(next.hasIncompleteBase(),true);
+  assert.equal(next.isFieldKnown(board),true);
+  assert.equal(next.storage.getItem(canvas),null);
+  assert.throws(()=>next.storage.setItem('styleboard:styleboard',JSON.stringify([{...media,mediaKey:'fixture',url:'https://sample.example/a.jpg?signature=fixture'}])),{code:'local_draft_conflict'});
   assert.equal(legacy.getItem(board),position(16));
   assert.equal([...disk.values.values()].some(v=>v.includes('?signature=')),false);
   const recovered=makeHostedDraft(disk,state(10));
   assert.equal(recovered.revision(),4);
   assert.equal(recovered.storage.getItem(board),position(16));
-  assert.equal(JSON.parse(recovered.storage.getItem('styleboard:styleboard'))[0].url,'');
+  assert.equal(recovered.storage.getItem('styleboard:styleboard'),null);
 });
 
 test('missing legacy revision or damaged envelope fail closed; quota keeps last disk snapshot and stage data',()=>{
@@ -91,7 +96,7 @@ function harness(disk, send){
   const ref=current=>({current});
   const canvasByBoardRef=ref({moodboard:{w:1920,h:1080},styleboard:{w:1920,h:1920}});
   const save=runInNewContext(compiled,{
-    HOSTED_BOARDS,HostedRequestError,checkHostedWorkspace,hosted,hostedDraft,
+    HOSTED_BOARDS,HostedRequestError,checkHostedWorkspace,hostedSaveAcknowledged,hosted,hostedDraft,
     workspaceLive:ref(true),hostedOperation:ref(false),setHostedBusy:()=>{},showToast:(...args)=>capt.push(args),
     boardRef:ref('moodboard'),itemsRef:ref([media]),canvasByBoardRef,
     projectId:'shared',projectStorageKey:(_,key)=>key,localStorage:hostedDraft.storage,mediaScope:hostedDraft.scope,
@@ -119,7 +124,7 @@ test('real Save sends captured CAS revision and preserves later artboard edits f
     assert.equal(op,'save');assert.equal(id,'known');assert.equal(payload.baseRevision,7);
     assert.equal(payload.boards.moodboard.width,1920);
     if(!calls++)throw new HostedRequestError('unavailable',503);
-    return state(8);
+    return {workspace:{...state(8).workspace,boards:payload.boards}};
   });
   const offline=h.save();
   h.hostedDraft.storage.setItem(canvas,size());
@@ -132,7 +137,7 @@ test('real Save sends captured CAS revision and preserves later artboard edits f
   // A user retry from the still-open tab sends its newest explicit geometry, not the failed snapshot.
   const retry=harness(disk,async(op,payload)=>{
     assert.equal(op,'save');assert.equal(payload.baseRevision,7);assert.equal(payload.boards.moodboard.width,2560);
-    return state(8);
+    return {workspace:{...state(8).workspace,boards:payload.boards}};
   });
   retry.canvasByBoardRef.current={...retry.canvasByBoardRef.current,moodboard:{w:2560,h:1440}};
   const work=retry.save();
@@ -183,7 +188,7 @@ test('exact shared write overlap preserves both drafts in each tab through reloa
 });
 test('older deployed app writing legacy keys after migration freezes mixed-version publication but preserves both drafts',()=>{
   const disk=memory(), tab=memory(), legacy=scopedStorage(disk,'editor:known');
-  legacy.setItem('draftDirty','1');legacy.setItem('baseRevision','6');legacy.setItem(board,position(7));
+  legacy.setItem('draftDirty','1');legacy.setItem('baseRevision','7');legacy.setItem(board,position(7));
   const current=makeHostedDraft(disk,state(),tab);
   current.storage.setItem(canvas,size());
   legacy.setItem(board,position(23));
@@ -230,7 +235,7 @@ test('visible hosted recovery makes one ZIP source with active edits and the ina
   const ref=current=>({current});
   const style={...media,id:'active-style'};
   const backup=runInNewContext(code,{
-    hosted:state(),catalog:{projects:[],workspaces:[{id:'known',name:'Hosted sample'}]},
+    hosted:state(),hostedDraft:a,catalog:{projects:[],workspaces:[{id:'known',name:'Hosted sample'}]},
     SHARED_PROJECT:'shared',projectId:'shared',
     location:{origin:'https://sample.example'},hostedBackupReferences:items=>items,
     boardRef:ref('styleboard'),itemsRef:ref([style]),canvasByBoardRef:ref({moodboard:{w:1920,h:1080},styleboard:{w:1920,h:1920}}),
@@ -256,4 +261,89 @@ test('shared quota failure locks older shared writes rather than discard the new
   assert.equal(recovered.storage.getItem(board),position(26));
   assert.equal(recovered.revision(),7);
   assert.equal(recovered.isCurrent(),false);
+});
+
+
+test('real cloud save accepts only canonical whole-board ACK and preserves the draft for every plausible wrong response',async()=>{
+  const sourceStyle={...media,id:'approved-elsewhere',approved:true,mediaView:{zoom:150,x:0,y:5}};
+  for(const mutate of [null,ws=>ws.boards.styleboard.items.pop(),ws=>ws.boards.styleboard.width=4096,
+    ws=>ws.boards.styleboard.items[0].approved=false,ws=>ws.boards.styleboard.items[0].mediaView.x=19,
+    ws=>ws.boards.styleboard.items[0].url='https://sample.example/wrong.jpg']){
+    const disk=memory(),h=harness(disk,async(_,payload)=>{
+      const boards=sanitizeHostedSnapshot(payload.boards,'known').snapshot;
+      const workspace={workspaceId:'known',revision:8,boards};
+      mutate?.(workspace);
+      return {workspace};
+    });
+    h.hostedDraft.storage.setItem('styleboard:styleboard',JSON.stringify([sourceStyle]));
+    const work=h.save();h.unblock();await work;
+    assert.equal(h.hostedDraft.revision(),mutate?7:8);
+    const last=h.capt.at(-1);
+    assert.match(last[0],mutate?/No confirmation arrived/:/Saved to the cloud workspace/);
+    if(mutate)assert.deepEqual(JSON.parse(h.hostedDraft.storage.getItem('styleboard:styleboard')),[sourceStyle]);
+  }
+});
+
+test('first dirty edit freezes both boards and artboards; reopened private duplicate keys use only their own occurrence',()=>{
+  const mediaKey='hosted/known/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+  const privateCard=(id,version='private-card-version')=>({...media,id,version,mediaKey,url:'/.netlify/functions/hosted-workspace?op=media&id='+id});
+  const older=state(), next=state(9);
+  older.workspace.boards.styleboard.items=[privateCard('a'),privateCard('b'),privateCard('old')];
+  next.workspace.boards.styleboard.items=[privateCard('a'),privateCard('b'),privateCard('old','private-replacement')];
+  next.workspace.boards.styleboard.width=4096;
+  const disk=memory(), first=makeHostedDraft(disk,older);
+  first.storage.setItem(board,position(22));
+  const restored=makeHostedDraft(disk,next);
+  assert.equal(restored.revision(),7);
+  assert.equal(restored.storage.getItem(board),position(22));
+  assert.deepEqual(JSON.parse(restored.storage.getItem('sb:canvas:styleboard')),{version:2,w:1920,h:1920});
+  const style=JSON.parse(restored.storage.getItem('styleboard:styleboard'));
+  assert.deepEqual(style.map(x=>[x.id,x.url]),[['a',privateCard('a').url],['b',privateCard('b').url],['old','']]);
+});
+
+
+test('actual editor retains failed local edits across owner gate remount in this tab only; no durable claim or cloud write',()=>{
+  const source=app.slice(app.indexOf('  function saveWorkspaceData('),app.indexOf('  const [items, setItems]'));
+  const compiledSave=ts.transpileModule(source+'\nsaveBoard;',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
+  const shared=memory(), tabA=memory(), tabB=memory(), volatile=new Map();
+  const a=makeHostedDraft(shared,state(),tabA);
+  const b=makeHostedDraft(shared,state(),tabB,volatile);
+  assert.equal(b.rememberVolatileDraft(board,position(0)),true);
+  assert.equal(volatile.size,0,'mere hydration or cleanup makes no recovery record');
+  const workspaceDisk=makeWorkspaceWriteGuard(key=>b.storage.getItem(key),(key,value)=>{b.storage.setItem(key,value);return true;});
+  workspaceDisk.read(board);
+  const phases=[];
+  const save=runInNewContext(compiledSave,{hostedDraft:b,workspaceDisk,projectId:'shared',markLocalSave:(key,status)=>phases.push([key,status])});
+  a.storage.setItem(board,position(5));
+  assert.equal(save('moodboard',JSON.parse(position(8)),'shared'),false);
+  assert.deepEqual(phases,[[board,'conflict']]);
+  assert.equal(b.rememberVolatileDraft(canvas,size(2400,1600)),true);
+  assert.equal(makeHostedDraft(shared,state(9),tabA).storage.getItem(board),position(5));
+  const restoredB=makeHostedDraft(shared,state(9),tabB,volatile);
+  assert.equal(restoredB.isCurrent(),false);
+  assert.equal(restoredB.revision(),7);
+  assert.equal(restoredB.storage.getItem(board),position(8));
+  assert.equal(restoredB.storage.getItem(canvas),size(2400,1600));
+  assert.equal(makeHostedDraft(shared,{workspace:{...state(9).workspace,workspaceId:'other'}},memory(),volatile).storage.getItem(board),position(0));
+  assert.equal(makeHostedDraft(shared,state(9),tabB).storage.getItem(board),position(5),'reload destroys the memory-only journal');
+});
+
+
+test('a failed journal that later succeeds is no longer treated as a conflict after confirmed save and lock',()=>{
+  let blocked=false;
+  const tab=memory(), shared=memory(), volatile=new Map();
+  const tabWithFailure={...tab,setItem(key,value){if(blocked)throw Error('temporary quota');tab.setItem(key,value);}};
+  const ours=makeHostedDraft(shared,state(),tabWithFailure,volatile);
+  blocked=true;
+  assert.throws(()=>ours.storage.setItem(board,position(11)),/temporary quota/);
+  assert.equal(ours.rememberVolatileDraft(board,position(11)),true);
+  assert.equal(volatile.size,1);
+  blocked=false;
+  ours.storage.setItem(board,position(11));
+  assert.equal(ours.setRevision(8,true),true);
+  assert.equal(volatile.size,0);
+  ours.rememberVolatileDraft(board,position(11));
+  assert.equal(volatile.size,0);
+  const newer=state(8);newer.workspace.boards.moodboard.items=JSON.parse(position(11));
+  assert.equal(makeHostedDraft(shared,newer,tab,volatile).isCurrent(),true);
 });

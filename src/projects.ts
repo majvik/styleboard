@@ -189,11 +189,54 @@ export function saveProjectValue(storage: StorageIO, id: string, key: string, va
   } catch { return false; }
 }
 
+/** Keep damaged or concurrently changed catalog bytes out of every mutation. */
+export function readProjectCatalogForWrite(storage: Pick<Storage,'getItem'>) {
+  const raw=storage.getItem(PROJECT_CATALOG_KEY);
+  const legacy=raw===null?storage.getItem(LEGACY_PROJECT_CATALOG_KEY):null;
+  if(raw!==null||legacy!==null) {
+    let stored;
+    try{stored=JSON.parse(raw??legacy!);}catch{throw new Error('Unreadable project catalog');}
+    if(raw!==null
+      ? !stored||stored.version!==2||!Array.isArray(stored.projects)||!Array.isArray(stored.workspaces)
+      : !stored||stored.version!==1||!Array.isArray(stored.projects))throw new Error('Unreadable project catalog');
+    const folderIds=new Set<string>(), workspaceIds=new Set<string>();
+    const validEntry=(value:unknown,belongs:(id:unknown)=>id is string,seen:Set<string>)=>{
+      if(!value||typeof value!=='object')return false;
+      const entry=value as {id?:unknown;name?:unknown};
+      if(!belongs(entry.id)||!cleanName(entry.name)||seen.has(entry.id))return false;
+      seen.add(entry.id);
+      return true;
+    };
+    if(raw!==null) {
+      if(!stored.projects.every((p:unknown)=>validEntry(p,validFolderId,folderIds))
+        ||!stored.workspaces.every((w:{projectId?:unknown})=>validEntry(w,validId,workspaceIds)
+          &&(w.projectId===null||w.projectId===undefined||(typeof w.projectId==='string'&&folderIds.has(w.projectId)))))
+        throw new Error('Unreadable project catalog entries');
+    } else if(!stored.projects.every((w:unknown)=>validEntry(w,validId,workspaceIds))) {
+      throw new Error('Unreadable project catalog entries');
+    }
+  }
+  const matches=()=>storage.getItem(PROJECT_CATALOG_KEY)===raw
+    &&(raw!==null||storage.getItem(LEGACY_PROJECT_CATALOG_KEY)===legacy);
+  const catalog=loadProjectCatalog(storage);
+  if(!matches())throw new Error('Project catalog changed in another tab');
+  return {raw,catalog,matches};
+}
+
+type CatalogLock = { request<T>(name:string,callback:()=>T|Promise<T>):Promise<T> };
+export function withProjectCatalogLock<T>(scope:'local'|'demo',work:()=>T|Promise<T>,locks?:CatalogLock):Promise<T> {
+  // Regular project edits and backup restore use the same exclusive lock.
+  // Do not retry the callback if a lock or mutation throws: it may have committed.
+  return locks?locks.request('styleboard-project-catalog:'+scope,work):Promise.resolve().then(work);
+}
+
 export function recordProjectAction(storage: StorageIO, action: ProjectAction) {
-  const prior = loadProjectCatalog(storage);
+  const state=readProjectCatalogForWrite(storage);
+  const prior=state.catalog;
   if (action.kind === 'new-workspace' && storage.getItem(PROJECT_TOMBSTONE_PREFIX + action.id)) return { catalog: prior, removed: false };
   const next = changeProjects(prior, action);
   if (next === prior) return { catalog: prior, removed: false };
+  if(!state.matches())throw new Error('Project catalog changed in another tab');
   if (action.kind === 'delete-workspace' && action.id !== SHARED_PROJECT) {
     // Separate tombstone survives an outdated catalog update from a different tab.
     storage.setItem(PROJECT_TOMBSTONE_PREFIX + action.id, '1');
@@ -201,6 +244,8 @@ export function recordProjectAction(storage: StorageIO, action: ProjectAction) {
     try { storage.setItem(PROJECT_CATALOG_KEY, JSON.stringify(next)); } catch { /* The tombstone remains authoritative. */ }
     return { catalog: next, removed: true };
   }
-  storage.setItem(PROJECT_CATALOG_KEY, JSON.stringify(next));
+  const encoded=JSON.stringify(next);
+  storage.setItem(PROJECT_CATALOG_KEY, encoded);
+  if(storage.getItem(PROJECT_CATALOG_KEY)!==encoded)throw new Error('Project catalog write was not verified');
   return { catalog: next, removed: false };
 }

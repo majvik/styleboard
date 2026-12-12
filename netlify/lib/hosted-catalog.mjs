@@ -25,7 +25,7 @@ const projectFields = {
   'rename-project':['id','name'], 'pin-project':['id'], 'remove-project':['id'],
   'archive-project-workspaces':['id'], 'rename-workspace':['id','name'],
   'move-workspace':['id','projectId'], 'pin-workspace':['id'],
-  'archive-workspace':['id'], 'restore-workspace':['id'], 'delete-workspace':['id','revision'],
+  'archive-workspace':['id'], 'restore-workspace':['id'], 'delete-workspace':['id','name','revision'],
 };
 
 // A client target is only an identifier, never evidence of authority. Reuse this
@@ -122,11 +122,13 @@ export function createHostedCatalog({db, anchor, now}) {
         args=[value,...target,value];break;
       case 'delete-workspace':
         if(id===anchor)throw problem(409,'protected_workspace');
-        if(input.revision!==undefined&&(!Number.isSafeInteger(input.revision)||input.revision<0))throw invalid();
-        sql=`DELETE FROM ${members}`+member+` AND EXISTS
-          (SELECT 1 FROM ${hosted} w WHERE w.id=${members}.workspace_id AND (? IS NULL OR w.revision=?))
+        if(!Number.isSafeInteger(input.revision)||input.revision<0)throw invalid();
+        // Match the name the editor confirmed and the board revision in
+        // the same statement; a rename or any save defeats a stale dialog.
+        sql=`DELETE FROM ${members}`+member+` AND name=? AND EXISTS
+          (SELECT 1 FROM ${hosted} w WHERE w.id=${members}.workspace_id AND w.revision=?)
           RETURNING workspace_id`;
-        args=[...target,input.revision??null,input.revision??null];break;
+        args=[...target,name,input.revision];break;
     }
     const rows=await db.query(sql,args);
     if(!rows.length)throw stale();

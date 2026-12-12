@@ -14,7 +14,7 @@ const read=name=>readFileSync(new URL('../src/'+name,import.meta.url),'utf8');
 function compile(name,extra={}){
   const exports={};
   const modules={'react':react,'react/jsx-runtime':runtime,'glisse':glisse,'lucide-react':icons,
-    './compact-editor':{subscribeTabletEditor:()=>()=>{},tabletEditorMatches:()=>false}, './hosted-access.css':{}, './hosted-review.css':{}, './hosted-workspace':{}, './hosted-review-handoff':{},...extra};
+    './compact-editor':{subscribeTabletEditor:()=>()=>{},tabletEditorMatches:()=>false}, './hosted-access.css':{}, './hosted-review.css':{}, './hosted-workspace':{}, './hosted-review-handoff':{}, './hosted-owner-lock':{},...extra};
   const {outputText}=ts.transpileModule(read(name),{compilerOptions:{module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX,target:ts.ScriptTarget.ES2022}});
   runInNewContext(outputText,{exports,require:key=>modules[key]??assert.fail('Unexpected import: '+key)});
   return exports;

@@ -1,3 +1,4 @@
+import { exportCardRefs,hostedExportOriginals } from './hosted-export-originals.mjs';
 import { createHash,createHmac,randomUUID,timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
 import { createHostedReview } from './hosted-review.ts';
@@ -6,6 +7,8 @@ import { createHostedCatalog,memberGuard } from './hosted-catalog.mjs';
 export const HOSTED_BOARD_NAMES=['moodboard','styleboard'];
 const idle=1800, maxBody=900_000, maxFile=96*1024*1024;
 const ownerCookie='__Host-sb-hosted-editor';
+const ownerCookiePolicy='; Path=/; HttpOnly; Secure; SameSite=Strict';
+const lockedCookie=ownerCookie+'='+ownerCookiePolicy+'; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT';
 const privateHeaders={'cache-control':'private, no-store, max-age=0','netlify-cdn-cache-control':'no-store',
   'referrer-policy':'no-referrer','x-content-type-options':'nosniff'};
 const supportedMime=/^(?:image\/(?:png|jpeg|gif|webp|avif|bmp|heic|heif)|video\/(?:mp4|webm|ogg|quicktime))$/;
@@ -62,17 +65,18 @@ const exact=(o,keys)=>isObj(o)&&Object.keys(o).every(key=>keys.includes(key));
 const cookieSignature=(config,payload)=>hmac(config.secret,JSON.stringify([config.origin,config.workspaceId,config.password,payload]));
 function issueCookie(config,now){
   const payload=Buffer.from(JSON.stringify({w:config.workspaceId,e:now+idle,t:'owner'})).toString('base64url');
-  return ownerCookie+'='+payload+'.'+cookieSignature(config,payload)+'; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age='+idle;
+  return ownerCookie+'='+payload+'.'+cookieSignature(config,payload)+ownerCookiePolicy+'; Max-Age='+idle;
 }
-function hasSession(config,request,now){
+function ownerDeadline(config,request,now){
   const string=request.headers.get('cookie')?.split(';').map(x=>x.trim()).find(x=>x.startsWith(ownerCookie+'='))?.slice(ownerCookie.length+1);
-  if(!string||string.length>600)return false;
+  if(!string||string.length>600)return null;
   try{
     const [payload,sig,junk]=string.split('.');
-    if(junk!==undefined||!secureEq(sig,cookieSignature(config,payload)))return false;
+    if(junk!==undefined||!secureEq(sig,cookieSignature(config,payload)))return null;
     const parsed=JSON.parse(Buffer.from(payload,'base64url').toString('utf8'));
-    return parsed.w===config.workspaceId&&parsed.t==='owner'&&Number.isSafeInteger(parsed.e)&&parsed.e>now&&parsed.e<=now+idle;
-  }catch{return false;}
+    return parsed.w===config.workspaceId&&parsed.t==='owner'&&Number.isSafeInteger(parsed.e)&&parsed.e>now&&parsed.e<=now+idle
+      ? parsed.e : null;
+  }catch{return null;}
 }
 function bearer(request,regexp){
   const token=request.headers.get('authorization')?.match(/^Bearer ([A-Za-z0-9_-]+)$/)?.[1]||'';
@@ -182,13 +186,20 @@ export function createHostedWorkspace({env,db,r2,r2ForWorkspace,now=nowSec}){
       const url=new URL(request.url), op=url.searchParams.get('op')||'session';
       if(url.origin!==config.origin)throw problem(403,'origin');
       const auth=bearer(request,shareKeyPattern), time=now();
-      const haveSession=hasSession(config,request,time);
+      const ownerExpiry=ownerDeadline(config,request,time),haveSession=ownerExpiry!==null;
       const isGet=request.method==='GET';
       if(!isGet&&request.method!=='POST')throw problem(405,'method');
       const origin=request.headers.get('origin'),site=request.headers.get('sec-fetch-site');
       if((origin!==null&&origin!==config.origin)||(!isGet&&origin!==config.origin)||
         (site!==null&&site!=='same-origin'&&site!=='none'))throw problem(403,'origin');
-      if(op==='session'&&isGet)return safeResponse({status:haveSession?'editor':'gate'});
+      if(op==='session'&&isGet)return safeResponse(haveSession
+        ? {status:'editor',expiresAt:ownerExpiry*1000,serverTime:time*1000} : {status:'gate'});
+      if(op==='lock'&&!isGet){
+        if(!exact(await body(request),[]))throw invalid();
+        // Same-origin and idempotent, even if the browser cookie already expired.
+        // No data deletion or server-side renewal occurs on a browser lock.
+        return safeResponse(null,204,{'set-cookie':lockedCookie});
+      }
       if((op==='unlock'||op==='review-unlock')&&!isGet){
         const parsed=await body(request);
         if(!exact(parsed,['password'])||typeof parsed.password!=='string'||parsed.password.length>1024)throw invalid();
@@ -210,7 +221,7 @@ export function createHostedWorkspace({env,db,r2,r2ForWorkspace,now=nowSec}){
           return safeResponse({scope:'editor',workspaceId:live.workspaceId},200,headers);
         }
         const workspace=ownerView(await loadWorkspace(db,{workspaceId:anchorId,anchorId}));
-        return safeResponse({scope:'editor',workspace},200,headers);
+        return safeResponse({scope:'editor',workspace,expiresAt:(time+idle)*1000,serverTime:time*1000},200,headers);
       }
       if(op==='review-status'&&isGet){
         if(!auth)throw gone();
@@ -268,6 +279,16 @@ export function createHostedWorkspace({env,db,r2,r2ForWorkspace,now=nowSec}){
       }
       if((op==='workspace'||op==='review-workspace')&&isGet){
         return safeResponse({workspace:ownerView(await loadWorkspace(db,scoped))});
+      }
+      if(op==='export-originals'){
+        if(isGet)throw problem(405,'method');
+        if(linked||request.headers.has('authorization'))throw problem(403,'forbidden');
+        if(!requested||url.searchParams.size!==2||url.searchParams.getAll('op').length!==1)throw invalid();
+        const refs=exportCardRefs(await body(request));
+        if(!refs)throw invalid();
+        const originals=await hostedExportOriginals({refs,workspace:workspaceId,media:storage(workspaceId),
+          load:()=>loadWorkspace(db,scoped),env});
+        return safeResponse({originals});
       }
       if(op==='media'&&isGet){
         const board=url.searchParams.get('board'),id=url.searchParams.get('id');

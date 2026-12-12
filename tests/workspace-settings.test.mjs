@@ -59,7 +59,7 @@ test('Hosted owner sees all intended settings disclosures even when AI is unavai
 
 test('Local backup and recovery remain available; descriptive Settings actions reflow without moving focus', () => {
   const local = fixture('local', 'disabled', { backup: { ready: { href:'blob:https://example.invalid/synthetic-test', filename:'my-local.styleboard.zip' } } });
-  for (const text of ['Restore project backup','Download prepared ZIP','my-local.styleboard.zip','Isolated legacy cloud fixture','Cloud and external URLs remain references']) {
+  for (const text of ['Restore project backup','Download prepared ZIP','my-local.styleboard.zip','Isolated legacy cloud fixture','External links may expire']) {
     assert.ok(local.markup.includes(text), text);
   }
   assert.deepEqual(local.calls, []);
@@ -105,7 +105,7 @@ test('actual Settings uses native Glisse header, body and footer and targets onl
   const modal=vm.runInNewContext(code,{
     React,...nativeRequire('glisse'),WorkspaceSettingsContent,
     focusSettingsTitle:settings.focusSettingsTitle,
-    settingsRole:'local',designStatus:{state:'unavailable'},designChecking:false,settingsBusy:false,backupBusy:false,
+    settingsRole:'local',onHostedLock:undefined,designStatus:{state:'unavailable'},designChecking:false,settingsBusy:false,backupBusy:false,
     backupPicker:{current:null},readyBackup:null,
     changeOpenRouterConnection:noop,prepareLocalBackup:noop,importLocalBackup:noop,legacyWorkspace:true,hosted:false,
     cloudEnabled:true,cloudBusy:false,savingBoard:false,reviewLegacyCloud:noop,disconnectLegacyCloud:noop,

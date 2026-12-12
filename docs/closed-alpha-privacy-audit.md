@@ -14,6 +14,8 @@ These findings do not establish that any real information was disclosed.
 | P1 | **Stop sharing and archived workspaces.** The Review read revalidates a link and its saved revision before returning prepared private URLs. A revoked link, absent deployment root, or changed source snapshot cannot release the prepared response. Already issued signed URLs have a separate lifetime below. |
 | P1 | **Review source URLs.** In addition to query strings, fragments, private host patterns and known credential paths, long token-shaped path segments and encoded control characters are now omitted. This is conservative filtering, not proof that a link is public. |
 | P2 | **Routing and cache boundaries.** The hosted API rejects conflicting browser origins/fetch sites, accepts only bounded JSON for writes, and sends explicit no-store instructions to browsers and the Netlify CDN for JSON and owner media redirects. Password attempt buckets and Review publication quotas are separated by instance. |
+| P1 | **Lock on shared devices.** Owner login now reports its absolute deadline. The app closes the owner view at expiration or browser Lock, asks the same-origin API to expire the cookie, and keeps the browser draft. A locked browser won't automatically reopen the editor from a Review link. Rotating the deployment password or signing secret still rejects old cookies. |
+| P1 | **Destructive confirmations.** The server now accepts the name confirmed by the owner UI and atomically compares both that name and the current workspace revision before deletion. A reissued Review link no longer reuses an expiry stamp that an older Stop sharing confirmation can match. |
 | P2 | **Cloud Save latency.** New object metadata checks run with bounded parallelism (eight at a time); a missing or invalid object still prevents the single revision-checked commit. |
 
 The existing tests also cover Demo/gate authorization, catalog isolation even
@@ -39,11 +41,13 @@ writes. SQL access and revision checks stay bound to the specific workspace.
    private originals leaves placeholders, not an empty inventory. For a
    stricter privacy guarantee, make external URL disclosure separately
    opt-in, or share only explicitly selected references.
-3. **P1: Shared device use.** The current owner screen can remain visible
-   after its server session has expired. Local drafts and files are retained
-   in that browser by design and are not encrypted by WRITE_PASSWORD. Add a
-   deliberate Lock/sign-out flow and an inactivity policy; specify whether
-   the retained draft should be kept, exported, or explicitly removed.
+3. **P1: Shared device use.** Lock covers the current browser's owner view
+   and cookie, not retained local data. Browser storage is not encrypted by
+   WRITE_PASSWORD. An offline Lock can close the UI without confirming cookie
+   removal; it does not revoke an already copied cookie or undo an in-flight
+   Save. Verify expiry, cross-tab behavior, a blocked-storage browser and
+   network failure in an approved synthetic deployment. Do not rely on
+   the browser Lock as a disk purge or as a device-wide security boundary.
 4. **P1: Separate deployment identities.** Configure a different explicit
    D1 anchor, password and signing secret per isolated environment. Keep
    the legacy global boards API disabled on the hosted deployment; legacy

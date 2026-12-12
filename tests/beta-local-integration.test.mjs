@@ -1,3 +1,4 @@
+import * as HOSTED from '../src/hosted-workspace.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
@@ -13,7 +14,7 @@ const app=readFileSync(new URL('../src/App.tsx',import.meta.url),'utf8');
 const compile=source=>transpileModule(source,{compilerOptions:{target:ScriptTarget.ES2020}}).outputText;
 const backupApi={};
 const backupSource=readFileSync(new URL('../src/project-backup.ts',import.meta.url),'utf8');
-runInNewContext(transpileModule(backupSource,{compilerOptions:{module:ModuleKind.CommonJS,target:ScriptTarget.ES2022}}).outputText,{exports:backupApi,require:name=>({'./export-zip':ZIP,'./editor-artboard':ART,'./projects':PROJECTS})[name]??assert.fail(`Unknown module ${name}`),Blob,TextDecoder,URL,setTimeout,clearTimeout});
+runInNewContext(transpileModule(backupSource,{compilerOptions:{module:ModuleKind.CommonJS,target:ScriptTarget.ES2022}}).outputText,{exports:backupApi,require:name=>({'./export-zip':ZIP,'./editor-artboard':ART,'./projects':PROJECTS,'./hosted-workspace.ts':HOSTED})[name]??assert.fail(`Unknown module ${name}`),Blob,TextDecoder,URL,setTimeout,clearTimeout});
 const {ProjectBackupError,createProjectBackup,readProjectBackup,restoreProjectBackup}=backupApi;
 const deferred=()=>{let resolve;const promise=new Promise(p=>{resolve=p;});return {resolve,promise};};
 const card=(id='card')=>({id,kind:'image',url:'https://media.example/safe.gif',gx:0,gy:0,gw:4,gh:3,approved:false});
@@ -121,7 +122,16 @@ test('a complete backup never misrepresents unreadable stored data as an empty b
   assert.deepEqual(parseSavedBackupBoard(null),[]);
   assert.throws(()=>parseSavedBackupBoard('bad JSON'));
   assert.throws(()=>parseSavedBackupBoard('{}'));
-  assert.deepEqual(parseSavedBackupBoard('["legacy placeholder"]'),['legacy placeholder']);
+  for(const broken of ['[null]','["legacy placeholder"]',JSON.stringify([{...card(),gw:0}])])
+    assert.throws(()=>parseSavedBackupBoard(broken),/Unreadable saved board/);
+  const legitimate=card('older-tile');
+  assert.deepEqual(parseSavedBackupBoard(JSON.stringify([legitimate])),[legitimate]);
+  const written=[];
+  const guard=makeWorkspaceWriteGuard(()=> '[null]',(...args)=>{written.push(args);return true;});
+  guard.read('board',raw=>{parseSavedBackupBoard(raw);return true;});
+  assert.equal(guard.write('board','[]'),'unavailable');
+  assert.deepEqual(written,[]);
+
   assert.match(app,/const stored=parseSavedBackupBoard\(source\)/);
   assert.match(app,/prepareLocalBackup\(true\)[^>]*>Prepare recovery backup/);
   assert.match(app,/Recovery ZIP prepared for the current board only/);
@@ -129,7 +139,7 @@ test('a complete backup never misrepresents unreadable stored data as an empty b
   storage.setItem(projectStorageKey(id,'styleboard:styleboard'),'not a stored board');
   const code=app.slice(app.indexOf('  function buildLocalBackup('),app.indexOf('  async function prepareLocalBackup('));
   const run=runInNewContext(compile(code+'\nbuildLocalBackup;'),{
-    hosted:undefined,localStorage:storage,loadProjectCatalog:()=>({projects:[],workspaces:[{id,name:'Board',archived:false,pinned:false}]}),
+    hosted:undefined,hostedDraft:undefined,localStorage:storage,loadProjectCatalog:()=>({projects:[],workspaces:[{id,name:'Board',archived:false,pinned:false}]}),
     projectId:id, boardRef:{current:'moodboard'},canvasByBoardRef:{current:{moodboard:{w:3840,h:2160},styleboard:{w:3840,h:3840}}},
     itemsRef:{current:[card()]}, parseSavedBackupBoard, projectStorageKey, ProjectBackupError, MAX_ARTBOARD_SIDE:65536,
     loadWorkspaceView:()=>({board:'moodboard',cameras:{}}), BOARD_KEYS:['moodboard','styleboard'],
@@ -162,7 +172,7 @@ test('actual owner backup and restore handlers keep local bytes and the existing
     idbGetBlob:async id=>{tally.push(id);return new Blob(['video original'],{type:'video/mp4'});},
     fetch:()=>assert.fail('must not fetch external source'), offerBackupDownload:(blob,name)=>{output={blob,name};},
     askEditor:async()=> 'confirmed',localStorage:storage,PROJECT_CATALOG_KEY,
-    navigator:{},idbOpen(){},IDB_STORE:'media',onBackupRestored:value=>{restored=value;},
+    hostedDraft:undefined,demo:false,withProjectCatalogLock:PROJECTS.withProjectCatalogLock,navigator:{},idbOpen(){},IDB_STORE:'media',onBackupRestored:value=>{restored=value;},
     stageProjectBackupMedia:async(_open,_store,assets)=>{
       assert.equal(await [...assets.values()][0].text(),'video original');
       return {urls:new Map([...assets.keys()].map(k=>[k,'idb://fresh-video-id'])),rollback:async()=>{}};

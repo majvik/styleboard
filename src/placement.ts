@@ -129,6 +129,10 @@ export function placeTile(items: Rect[], gw: number, gh: number, width: number, 
   for (const x of xs) {
     if (x < 0 || x > maxX) continue;
     const occupiedWidth = Math.max(right, x + gw) - Math.min(left, x);
+    // No placement at this x can have less area than the wider box times
+    // the larger height. Equal area cannot win without a shorter distance.
+    const minArea = occupiedWidth * Math.max(gh, bottom - top);
+    if (minArea > bestArea || (minArea === bestArea && Math.abs(x - last.gx) >= bestDistance)) continue;
     const consider = (from: number, to: number) => {
       if (from > to) return;
       const y = Math.max(from, Math.min(preferredY, to));

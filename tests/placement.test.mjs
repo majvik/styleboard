@@ -23,3 +23,30 @@ test('sparse placement finds a free position whenever a grid search can', () => 
     }
   }
 });
+
+test('placement pruning agrees with exhaustive ranking and preserves first-candidate ties', () => {
+  let state = 82341;
+  const rand = n => ((state = Math.imul(state, 1664525) + 1013904223 | 0) >>> 0) % n;
+  for (let i=0;i<500;i++) {
+    const w=6+rand(48),h=6+rand(40),gw=1+rand(w),gh=1+rand(h),gap=rand(3);
+    const items=Array.from({length:1+rand(40)},()=>{
+      const gx=rand(w),gy=rand(h);
+      return { gx,gy,gw:1+rand(w-gx),gh:1+rand(h-gy) };
+    });
+    const last=items.at(-1);
+    const left=Math.min(...items.map(r=>r.gx)), right=Math.max(...items.map(r=>r.gx+r.gw));
+    const top=Math.min(...items.map(r=>r.gy)), bottom=Math.max(...items.map(r=>r.gy+r.gh));
+    const xCandidates=new Set([0,w-gw,last.gx,...items.flatMap(r=>[r.gx-gap-gw,r.gx+r.gw+gap]),left,right-gw]);
+    let expected=null,area=Infinity,distance=Infinity;
+    for (const x of xCandidates) {
+      if(x<0||x>w-gw)continue;
+      for (let y=0;y<=h-gh;y++) {
+        if(items.some(r=> x+gw+gap > r.gx && x < r.gx+r.gw+gap && y+gh+gap > r.gy && y < r.gy+r.gh+gap))continue;
+        const a=(Math.max(right,x+gw)-Math.min(left,x))*(Math.max(bottom,y+gh)-Math.min(top,y));
+        const d=Math.abs(x-last.gx)+Math.abs(y-last.gy);
+        if(a<area||(a===area&&d<distance)){expected={gx:x,gy:y};area=a;distance=d;}
+      }
+    }
+    assert.deepEqual(placeTile(items,gw,gh,w,h,gap),expected,{i,w,h,gw,gh,gap});
+  }
+});

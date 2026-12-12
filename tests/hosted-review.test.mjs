@@ -33,7 +33,7 @@ function fixture(t) {
       const callback=beforePersist; beforePersist=undefined;
       await callback();
     }
-    if (sql.startsWith('INSERT INTO sb_hosted_review_links') && beforeIssue) {
+    if (sql.startsWith('WITH RECURSIVE stamp')&&sql.includes('INSERT INTO sb_hosted_review_links') && beforeIssue) {
       const callback=beforeIssue; beforeIssue=undefined;
       await callback();
     }

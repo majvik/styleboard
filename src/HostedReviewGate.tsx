@@ -6,6 +6,7 @@ import { compactEditorMatches, subscribeCompactEditor, subscribeTabletEditor, ta
 import { CompactBoardControls, CompactButton } from './CompactBoardControls';
 import { HostedReviewHandoffError, navigateReviewToEditor, type ReviewBoard as Board, type ReviewCardRef } from './hosted-review-handoff';
 import { publicShareMediaUrl } from './project-share';
+import {hostedBrowserLocked,setHostedBrowserLocked} from './hosted-owner-lock';
 import './hosted-review.css';
 
 export type { ReviewCardRef } from './hosted-review-handoff';
@@ -152,7 +153,7 @@ function ScopedReview({ readKey, request }: Props) {
           if (!Number.isFinite(deadline) || deadline <= Date.now()) { close(); return; }
           expiry.current = deadline;
         }
-        if (initial && status.editor === true) {
+        if (initial && status.editor === true && !hostedBrowserLocked()) {
           // A valid link and an existing instance editor session can open
           // the normal editor without asking for the password again.
           try {
@@ -202,6 +203,7 @@ function ScopedReview({ readKey, request }: Props) {
         const editor = reply as Editor;
         if (editor?.scope !== 'editor' || (review && review.workspaceId !== editor.workspaceId)) throw Error('unavailable');
         navigateReviewToEditor(editor.workspaceId, board, pending);
+        setHostedBrowserLocked(false);
         setGate('redirecting');
       } else if (action === 'review-read') {
         const wire = reply as Review & { boards?: Review['snapshot'] };

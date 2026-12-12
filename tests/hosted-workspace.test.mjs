@@ -11,13 +11,13 @@ const env={STYLEBOARD_HOSTED_ORIGIN:origin,STYLEBOARD_HOSTED_WORKSPACE_ID:'expec
 const card=(id,url='https://images.example/test.jpg',extra={})=>({id,kind:'image',url,gx:0,gy:0,gw:4,gh:2,approved:false,version:'card-version-'+id+'-fixture',...extra});
 const workspace=(cards=[])=>({moodboard:{width:3840,height:2160,items:cards},styleboard:{width:3840,height:3840,items:[]}});
 const schema=readFileSync(new URL('../docs/sql/hosted-workspace.sql',import.meta.url),'utf8');
-function synthetic({seed=true,items=[card('first')],r2}={}){
+function synthetic({seed=true,items=[card('first')],r2,now}={}){
   const sql=new DatabaseSync(':memory:');sql.exec(schema);
   const put=(id,snapshot)=>sql.prepare('INSERT INTO sb_hosted_workspaces_v1 VALUES (?,0,?,0)').run(id,JSON.stringify(snapshot));
   if(seed)put('expected',workspace(items));put('elsewhere',workspace([card('secret')]));
   const all=[];
   const db={query:async(q,params)=>{all.push(q);return sql.prepare(q).all(...params);}};
-  const handler=createHostedWorkspace({env,db,r2});
+  const handler=createHostedWorkspace({env,db,r2,now});
   const ask=(op,{payload,cookie,key,host=origin,source=origin,more='',header={}}={})=>handler(new Request(host+path+'?op='+op+more,{
     method:payload===undefined?'GET':'POST',headers:{
       ...(payload===undefined?{}:{'content-type':'application/json',origin:source}),
@@ -202,7 +202,7 @@ test('owner project actions persist and remain instance-bound; removing a folder
   assert.equal(after.projects.length,0);
   assert.equal(after.workspaces.length,2);
   assert.ok(after.workspaces.every(w=>w.projectId===null));
-  for(const payload of [{kind:'archive-workspace',id:'expected'},{kind:'delete-workspace',id:'expected'},
+  for(const payload of [{kind:'archive-workspace',id:'expected'},{kind:'delete-workspace',id:'expected',name:'Shared workspace',revision:0},
     {kind:'rename-workspace',id:'elsewhere',name:'unavailable'},{kind:'new-workspace',projectId:folder,name:'unavailable'}])
     assert.equal((await s.ask('project-action',{cookie:owner,payload})).status,409);
   for (const payload of [{kind:'new-workspace',id:'elsewhere',name:'x'},{kind:'new-project',name:' '},{kind:'edit',id}])
@@ -210,8 +210,12 @@ test('owner project actions persist and remain instance-bound; removing a folder
   assert.equal((await s.ask('workspace',{cookie:owner,more:query('elsewhere')})).status,404);
   assert.equal((await s.ask('save',{cookie:owner,more:query('elsewhere'),payload:{baseRevision:0,boards:workspace()}})).status,404);
   assert.equal((await s.ask('publish-review',{cookie:owner,more:query('elsewhere'),payload:{revision:0,includePrivateMedia:false}})).status,404);
-  assert.equal((await s.ask('project-action',{cookie:owner,payload:{kind:'delete-workspace',id,revision:99}})).status,409);
-  await command(s,owner,{kind:'delete-workspace',id,revision:0});
+  const remove={kind:'delete-workspace',id,name:'New workspace name',revision:0};
+  assert.equal((await s.ask('project-action',{cookie:owner,payload:{kind:'delete-workspace',id,revision:0}})).status,400);
+  assert.equal((await s.ask('project-action',{cookie:owner,payload:{...remove,revision:99}})).status,409);
+  await command(s,owner,{kind:'rename-workspace',id,name:'Renamed since confirmation'});
+  assert.equal((await s.ask('project-action',{cookie:owner,payload:remove})).status,409);
+  await command(s,owner,{...remove,name:'Renamed since confirmation'});
   assert.equal(s.sql.prepare('SELECT 1 FROM sb_hosted_workspaces_v1 WHERE id=?').get(id),undefined);
   assert.equal((await catalog(s,owner)).catalog.workspaces.length,1);
 });
@@ -378,4 +382,51 @@ test('batch media verification is bounded; invalid metadata never commits a work
   invalidLast=false;
   assert.equal((await s.ask('save',{cookie:owner,payload})).status,200);
   assert.equal((await get(s,owner,'expected')).boards.moodboard.items.length,10);
+});
+
+test('an old Stop sharing confirmation cannot close a link republished in the same second',async t=>{
+  const now=Math.floor(Date.now()/1000),s=synthetic({now:()=>now});t.after(()=>s.sql.close());
+  const owner=await login(s), id='expected';
+  // Legacy deployments wrote exactly seven days at second resolution.
+  const legacyExpiry=now*1000+7*86_400_000-1000;
+  s.sql.prepare(`INSERT INTO sb_hosted_review_links_v1
+    (workspace_id,scope,include_private,created_at,expires_at,revoked_at) VALUES (?,'[]',0,?,?,?)`)
+    .run(id,now*1000-1000,legacyExpiry,now*1000);
+  const old=await issue(s,owner,id);
+  const firstExpiry=Date.parse(old.expiresAt);
+  const stop=expires=>s.ask('owner-revoke-review',{cookie:owner,more:query(id),payload:{shareExpiresAt:expires}});
+  assert.equal((await stop(firstExpiry)).status,204);
+  const next=await issue(s,owner,id),nextExpiry=Date.parse(next.expiresAt);
+  assert.ok(legacyExpiry<firstExpiry&&firstExpiry<nextExpiry&&nextExpiry<=now*1000+7*86_400_000);
+  assert.equal((await catalog(s,owner)).catalog.workspaces[0].shareExpiresAt,nextExpiry);
+  assert.equal((await stop(firstExpiry)).status,409);
+  assert.equal((await s.ask('review-status',{key:next.readKey})).status,200);
+  assert.equal((await stop(nextExpiry)).status,204);
+  assert.equal((await s.ask('review-status',{key:next.readKey})).status,404);
+});
+
+test('owner deadline, browser lock, and rotation do not touch workspace data',async t=>{
+  let clock=Math.floor(Date.now()/1000);
+  const s=synthetic({now:()=>clock});t.after(()=>s.sql.close());
+  const opened=await s.ask('unlock',{payload:{password}}),owner=cookie(opened);
+  const unlocked=await opened.json();
+  assert.equal(unlocked.expiresAt-unlocked.serverTime,30*60_000);
+  const status=await (await s.ask('session',{cookie:owner})).json();
+  assert.deepEqual(status,{status:'editor',expiresAt:unlocked.expiresAt,serverTime:unlocked.serverTime});
+  const link=await issue(s,owner,'expected');
+  const fromOther=await s.ask('lock',{cookie:owner,source:'https://other.example',payload:{}});
+  assert.equal(fromOther.status,403);assert.equal(cookie(fromOther),undefined);
+  const lock=await s.ask('lock',{cookie:owner,payload:{}});
+  assert.equal(lock.status,204);assert.equal(cookie(lock),'__Host-sb-hosted-editor=');
+  assert.match(lock.headers.get('set-cookie'),/Path=\/; HttpOnly; Secure; SameSite=Strict; Max-Age=0/);
+  assert.deepEqual(await (await s.ask('session',{cookie:cookie(lock)})).json(),{status:'gate'});
+  assert.equal((await s.ask('owner-catalog',{cookie:cookie(lock)})).status,401);
+  assert.equal((await s.ask('review-status',{key:link.readKey})).status,200);
+  const rotatedEnv={...env,WRITE_PASSWORD:'rotated synthetic password'};
+  const rotated=createHostedWorkspace({env:rotatedEnv,db:{query:async(q,p)=>s.sql.prepare(q).all(...p)},now:()=>clock});
+  const rotatedStatus=await rotated(new Request(origin+path+'?op=session',{headers:{cookie:owner}}));
+  assert.deepEqual(await rotatedStatus.json(),{status:'gate'});
+  clock=unlocked.expiresAt/1000;
+  assert.equal((await s.ask('workspace',{cookie:owner})).status,401);
+  assert.equal(s.sql.prepare('SELECT revision FROM sb_hosted_workspaces_v1 WHERE id=?').get('expected').revision,0);
 });

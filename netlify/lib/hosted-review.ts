@@ -38,14 +38,19 @@ const hosted = 'sb_hosted_workspaces_v1';
 // Recheck against the database clock inside SQL, not just when a request
 // started. The bound value also covers a server clock ahead of the database.
 const cutoff = "MAX(?, CAST(ROUND((julianday('now') - 2440587.5)*86400000) AS INTEGER))";
-const issue = (guard:string,quotaGuard:string) => `INSERT INTO ${table}
+const issue = (guard:string,quotaGuard:string) => `WITH RECURSIVE stamp(expires,slot) AS (
+    SELECT ?,0 UNION ALL SELECT expires+1,slot+1 FROM stamp WHERE slot<15
+  ) INSERT INTO ${table}
   (workspace_id,read_hash,revoke_hash,scope,include_private,created_at,expires_at)
-  SELECT ?,?,?,?,?,?,? FROM ${hosted} AS w WHERE w.id=? AND w.revision=?
+  SELECT ?,?,?,?,?,?,(SELECT stamp.expires FROM stamp WHERE NOT EXISTS
+    (SELECT 1 FROM ${table} l WHERE l.workspace_id=w.id AND l.expires_at=stamp.expires)
+    ORDER BY stamp.expires LIMIT 1)
+  FROM ${hosted} AS w WHERE w.id=? AND w.revision=?
     AND NOT EXISTS (SELECT 1 FROM ${table} WHERE workspace_id=w.id AND revoked_at IS NULL AND expires_at>${cutoff})
     AND (SELECT COUNT(*) FROM ${table} WHERE workspace_id=w.id AND created_at>?)<8
     AND (SELECT COUNT(*) FROM ${table} AS quota WHERE quota.created_at>? ${quotaGuard})<48
     AND (SELECT COUNT(*) FROM ${table} AS quota WHERE quota.revoked_at IS NULL AND quota.expires_at>${cutoff} ${quotaGuard})<128
-  ${guard} RETURNING id`;
+  ${guard} RETURNING id,expires_at`;
 const load = (guard:string) => `SELECT w.id AS workspace_id,w.revision,w.snapshot,l.scope,l.include_private,l.expires_at
   FROM ${table} AS l JOIN ${hosted} AS w ON w.id=l.workspace_id
   WHERE l.read_hash=? AND (? IS NULL OR w.id=?) AND l.revoked_at IS NULL AND l.expires_at>${cutoff} ${guard}`;
@@ -254,8 +259,12 @@ export function createHostedReview({ query, now = Date.now, anchorId }: { query:
       await run(`DELETE FROM ${table} WHERE (expires_at<=? OR (revoked_at IS NOT NULL AND created_at<=?))`
         + (anchorId ? ` AND workspace_id IN (SELECT workspace_id FROM sb_hosted_members_v1 WHERE anchor_id=?)` : ''),
         bound([at,at-DAY]));
-      const [created] = await run(publishLink,bound([workspaceId,keyHash(readKey),keyHash(revokeKey),JSON.stringify(scope),
-        options.includePrivateMedia ? 1 : 0,at,expiry,workspaceId,options.revision,at,at-DAY,
+      // ExpiresAt also identifies the active generation for Stop sharing.
+      // Keep a small namespace below the true deadline for reissues in the
+      // same second. Avoid earlier persisted deadlines, including legacy
+      // links, without extending the share beyond the seven-day policy.
+      const [created] = await run(publishLink,bound([expiry-1000,workspaceId,keyHash(readKey),keyHash(revokeKey),JSON.stringify(scope),
+        options.includePrivateMedia ? 1 : 0,at,workspaceId,options.revision,at,at-DAY,
         ...bound([at-DAY]),...bound([at])]));
       if (!created) {
         const [current] = await run(`SELECT revision FROM ${hosted} WHERE id=?`+guard(hosted+'.id'),bound([workspaceId]));
@@ -263,7 +272,8 @@ export function createHostedReview({ query, now = Date.now, anchorId }: { query:
         if (readRevision(current.revision) !== options.revision) throw stale();
         throw new ReviewError(429, 'review_limit');
       }
-      return { readKey,revokeKey,expiresAt:new Date(expiry).toISOString() };
+      if(typeof created.expires_at!=='number'||!Number.isSafeInteger(created.expires_at)||created.expires_at>expiry)throw unavailable();
+      return { readKey,revokeKey,expiresAt:new Date(created.expires_at).toISOString() };
     },
     async resolve(readKey: string, workspaceId?: string) {
       const scope = safeScope(workspaceId);

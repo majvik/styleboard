@@ -99,17 +99,13 @@ export function scopedStorage(raw:WorkspaceStorage,scope:string):WorkspaceStorag
   const prefix='sb:hosted-v1:'+scope+':';
   return {getItem:key=>raw.getItem(prefix+key),setItem:(key,val)=>raw.setItem(prefix+key,val),removeItem:key=>raw.removeItem(prefix+key)};
 }
-export function hostedBackupReferences<T extends HostedCard>(items:T[],origin:string,workspaceId:string):T[] {
-  if(!ownerID.test(workspaceId))return items;
-  return items.map(item=>{
-    // An owner-only preview can be a portable reference, but never embed
-    // a presigned capability or fetch an asset while preparing the manifest.
-    if(!item.mediaKey||!item.url.startsWith(API+'?'))return item;
-    const parsed=new URL(item.url,origin);
-    if(parsed.origin!==origin||parsed.pathname!==API||parsed.searchParams.get('op')!=='media'||
-       parsed.searchParams.get('workspace')!==workspaceId||parsed.searchParams.get('id')!==item.id)return item;
-    return {...item,url:parsed.href};
-  });
+// Detached archives must not depend on an owner session or rebind a stable ID
+// to whatever private bytes it happens to reference in a future revision.
+export const UNAVAILABLE_PROJECT_MEDIA = 'styleboard-unavailable-media:';
+export function hostedBackupReferences<T extends HostedCard>(items:T[]):T[] {
+  return items.map(item=>item.mediaKey
+    ? {...item,url:UNAVAILABLE_PROJECT_MEDIA,mediaKey:undefined,version:undefined}
+    : item);
 }
 export function checkHostedWorkspace(value:unknown):value is HostedWorkspace {
   const x=value as HostedWorkspace;
@@ -118,6 +114,38 @@ export function checkHostedWorkspace(value:unknown):value is HostedWorkspace {
     return board&&Number.isSafeInteger(board.width)&&Number.isSafeInteger(board.height)&&Array.isArray(board.items);
   }));
 }
+/** Verify the complete canonical pair before consuming the only dirty recovery copy. */
+export function hostedSaveAcknowledged(result:unknown, workspaceId:string, baseRevision:number,
+  sent:HostedWorkspace['boards']):result is HostedWorkspace {
+  if(!checkHostedWorkspace(result)||result.workspaceId!==workspaceId||result.revision!==baseRevision+1)return false;
+  const version=/^[a-zA-Z0-9_-]{16,96}$/;
+  const geometry=['gx','gy','gw','gh'] as const;
+  const mediaNumbers=['natW','natH','natR'] as const;
+  return HOSTED_BOARDS.every(key=>{
+    const expected=sent[key],actual=result.boards[key];
+    if(actual.width!==expected.width||actual.height!==expected.height||actual.items.length!==expected.items.length)return false;
+    return expected.items.every((item,index)=>{
+      const saved=actual.items[index];
+      if(!saved||saved.id!==item.id||saved.kind!==item.kind||!version.test(saved.version??'')
+        ||saved.approved!==(item.approved===true)||saved.mediaKey!==item.mediaKey
+        ||geometry.some(field=>saved[field]!==item[field]||!Number.isSafeInteger(saved[field]))
+        ||mediaNumbers.some(field=>saved[field]!== (item[field]??undefined)))return false;
+      let canonical='';
+      if(!item.mediaKey){
+        try{
+          const url=new URL(item.url);
+          if(!/^https?:$/.test(url.protocol)||url.username||url.password)return false;
+          canonical=url.href;
+        }catch{return false;}
+      }
+      if(saved.url!==canonical)return false;
+      if(!item.mediaView)return saved.mediaView===undefined;
+      const view=saved.mediaView;
+      return !!view&&view.zoom===item.mediaView.zoom&&view.x===item.mediaView.x&&view.y===item.mediaView.y;
+    });
+  });
+}
+
 type DraftField = `styleboard:${HostedBoardKey}` | `sb:canvas:${HostedBoardKey}`;
 const DRAFT_FIELDS: DraftField[] = HOSTED_BOARDS.flatMap<DraftField>(key => [`styleboard:${key}`,`sb:canvas:${key}`]);
 const DRAFT_SNAPSHOT_KEY = 'draft-snapshot-v2';
@@ -146,7 +174,8 @@ function parseDraftSnapshot(raw:string):DraftSnapshot {
   return snapshot;
 }
 
-export function makeHostedDraft(raw:WorkspaceStorage,state:HostedEditorState,tabStorage?:WorkspaceStorage|null) {
+export type VolatileHostedRecovery = Map<string,string>;
+export function makeHostedDraft(raw:WorkspaceStorage,state:HostedEditorState,tabStorage?:WorkspaceStorage|null,volatile?:VolatileHostedRecovery) {
   const {workspace,pending=[]}=state;
   if(!checkHostedWorkspace(workspace))throw new HostedRequestError('unavailable',503);
   const scope=(state.readKey?'review-editor:':'editor:')+workspace.workspaceId;
@@ -187,10 +216,21 @@ export function makeHostedDraft(raw:WorkspaceStorage,state:HostedEditorState,tab
       }
     }catch{blocked=true;}
   }
+  const stillInThisTab=volatile?.get(scope);
+  if(stillInThisTab) {
+    try {
+      const recovered=parseDraftSnapshot(stillInThisTab);
+      if(recovered.dirty){snapshot=recovered;diverged=true;}
+    } catch { blocked=true; }
+  }
   if(!snapshot.dirty)snapshot={revision:workspace.revision,dirty:false,legacyStamp:snapshot.legacyStamp,values:{}};
+  // Older clients wrote only the edited keys. Once the server has advanced,
+  // absent old parts are unknown; never fill them using another revision.
+  const unknown=new Set<DraftField>(snapshot.dirty&&snapshot.revision!==workspace.revision
+    ?DRAFT_FIELDS.filter(field=>snapshot.values[field]===undefined):[]);
   let editVersion=0;
   const isCurrent=()=>{
-    if(blocked||diverged)return false;
+    if(blocked||diverged||unknown.size)return false;
     try{
       return data.getItem(DRAFT_SNAPSHOT_KEY)===savedRaw
         &&Array.from(legacy).every(([key,value])=>data.getItem(key)===value);
@@ -227,9 +267,13 @@ export function makeHostedDraft(raw:WorkspaceStorage,state:HostedEditorState,tab
     if(stored!==undefined) {
       try {
         const parsed=JSON.parse(stored);
-        const currentByMedia=new Map(items.filter(x=>x.mediaKey).map(x=>[x.mediaKey,x.url]));
+        const currentById=new Map(items.filter(x=>x.mediaKey).map(x=>[x.id,x]));
         if(!Array.isArray(parsed))damaged=stored;
-        else items=parsed.map(item=>currentByMedia.has(item.mediaKey)?{...item,url:currentByMedia.get(item.mediaKey)}:item);
+        else items=parsed.map(item=>{
+          if(!item?.mediaKey)return item;
+          const live=currentById.get(item.id);
+          return {...item,url:live&&live.mediaKey===item.mediaKey&&live.version===item.version?live.url:''};
+        });
       }catch { damaged=stored; }
     }
     if(pending.length){
@@ -242,9 +286,9 @@ export function makeHostedDraft(raw:WorkspaceStorage,state:HostedEditorState,tab
           ? {...item,approved:true}:item;
       });
     }
-    initial.set(cardKey,damaged??JSON.stringify(items));
+    initial.set(cardKey,unknown.has(cardKey)?null:damaged??JSON.stringify(items));
     const canvasKey=`sb:canvas:${key}` as const;
-    initial.set(canvasKey,snapshot.values[canvasKey]??JSON.stringify({version:2,w:board.width,h:board.height}));
+    initial.set(canvasKey,unknown.has(canvasKey)?null:snapshot.values[canvasKey]??JSON.stringify({version:2,w:board.width,h:board.height}));
   }
   if(state.board){
     let view;try{view=JSON.parse(data.getItem('sb:workspace-view')||'null');}catch{}
@@ -256,11 +300,39 @@ export function makeHostedDraft(raw:WorkspaceStorage,state:HostedEditorState,tab
     // Signed R2 capabilities are hydrated only in this tab and never persisted.
     return JSON.stringify(typed.map(item=>item.mediaKey&&!item.url.startsWith('idb://')?{...item,url:''}:item));
   }
+  function completeDirty(changes:Partial<Record<DraftField,string>>={}) {
+    const values:DraftSnapshot['values']={};
+    for(const key of DRAFT_FIELDS){
+      const value=changes[key]??snapshot.values[key]??initial.get(key);
+      if(value===null||value===undefined)
+        throw new HostedRequestError('local_draft_conflict',409);
+      values[key]=encodedField(key,value);
+    }
+    return values;
+  }
+  // Failed writes may exist only in the current window. Retain that exact pair
+  // above the auth gate so expiry doesn't expose it or silently throw it away.
+  // This is deliberately neither durable storage nor a cloud conflict merge.
+  const rememberVolatileDraft=(key:string,value:string)=>{
+    if(!volatile||!isDraftField(key)||unknown.size||(volatile.size>=8&&!volatile.has(scope)))return false;
+    try {
+      const previousRaw=volatile.get(scope);
+      const previous=previousRaw?parseDraftSnapshot(previousRaw):undefined;
+      const latest=encodedField(key,value);
+      if(!previous&&initial.get(key)!==null&&initial.get(key)!==undefined&&encodedField(key,initial.get(key)!)===latest)
+        return true; // Don't invent a volatile edit merely by opening or locking.
+      const next={...snapshot,dirty:true,values:completeDirty({...previous?.values,[key]:latest})};
+      const serialized=JSON.stringify(next);
+      if(serialized.length>4*1024*1024)return false;
+      volatile.set(scope,serialized);
+      return true;
+    }catch{return false;}
+  };
   const storage:WorkspaceStorage={
     getItem:key=>initial.has(key)?initial.get(key)!:data.getItem(key),
     setItem:(key,value)=>{
       if(isDraftField(key)){
-        publish({...snapshot,dirty:true,values:{...snapshot.values,[key]:encodedField(key,value)}});
+        publish({...snapshot,dirty:true,values:completeDirty({[key]:value})});
         editVersion++;initial.set(key,value);
       }else{
         data.setItem(key,value);initial.delete(key);
@@ -268,7 +340,7 @@ export function makeHostedDraft(raw:WorkspaceStorage,state:HostedEditorState,tab
     },
     removeItem:key=>{
       if(isDraftField(key)){
-        const values={...snapshot.values};delete values[key];
+        const values=completeDirty();delete values[key];
         publish({...snapshot,dirty:true,values});editVersion++;initial.set(key,null);
       }else{data.removeItem(key);initial.delete(key);}
     },
@@ -277,20 +349,23 @@ export function makeHostedDraft(raw:WorkspaceStorage,state:HostedEditorState,tab
   // retaining any existing unsaved geometry and preserving the old base revision.
   if(pending.length){
     try {
-      const values={...snapshot.values};
-      for(const board of HOSTED_BOARDS){
-        const key=`styleboard:${board}` as const;
-        values[key]=encodedField(key,initial.get(key)!);
-      }
+      const values=completeDirty(Object.fromEntries(HOSTED_BOARDS.filter(board=>!unknown.has(`styleboard:${board}`))
+        .map(board=>[`styleboard:${board}`,initial.get(`styleboard:${board}`)!])));
       publish({...snapshot,dirty:true,values});editVersion++;
     } catch { /* approvals remain in the in-memory draft */ }
   }
   return {
     storage,scope,storageEventKey,isCurrent,version:()=>editVersion,revision:()=>snapshot.revision,
+    rememberVolatileDraft,
+    isFieldKnown:(field:DraftField)=>!unknown.has(field),hasIncompleteBase:()=>unknown.size>0,
     isRelatedStorageEvent:(key:string|null)=>key===null||key===storageEventKey||legacyKeys.some(field=>key===namespace+field),
     setRevision(next:number,clean:boolean){
       if(!validDraftRevision(next)||next<snapshot.revision)return false;
-      try { publish({revision:next,dirty:!clean,legacyStamp:snapshot.legacyStamp,values:clean?{}:snapshot.values});return true; }
+      try {
+        publish({revision:next,dirty:!clean,legacyStamp:snapshot.legacyStamp,values:clean?{}:completeDirty()});
+        if(clean)volatile?.delete(scope);
+        return true;
+      }
       catch{return false;}
     },
   };

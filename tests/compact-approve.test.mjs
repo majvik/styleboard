@@ -1,3 +1,4 @@
+import {UNAVAILABLE_PROJECT_MEDIA} from '../src/hosted-workspace.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
@@ -22,7 +23,7 @@ const code = ts.transpileModule(statement.getText(file), {
 function harness() {
   const controls = [], compactControls = [];
   const Tile = runInNewContext(code + '\nTile;', {
-    require, React, useState:React.useState, useRef:React.useRef, useEffect:React.useEffect, useLayoutEffect:React.useEffect, GRID:16,
+    require, React, UNAVAILABLE_PROJECT_MEDIA, useState:React.useState, useRef:React.useRef, useEffect:React.useEffect, useLayoutEffect:React.useEffect, GRID:16,
     Button: props => {
       controls.push(props);
       const { tint, size, icon, ...button } = props;

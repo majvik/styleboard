@@ -90,6 +90,9 @@ export function makeWorkspaceWriteGuard(readKey: (key:string)=>string|null, save
 export function parseSavedBackupBoard(raw: string | null): unknown[] {
   if (raw === null) return [];
   const value: unknown = JSON.parse(raw);
-  if (!Array.isArray(value)) throw new Error('Unreadable saved board');
+  if (!Array.isArray(value) || value.some(card=>!card||typeof card!=='object'||typeof card.id!=='string'||!card.id||
+    typeof card.url!=='string'||!['image','video','site'].includes(card.kind)||
+    ![card.gx,card.gy,card.gw,card.gh].every(Number.isFinite)||card.gw<=0||card.gh<=0))
+    throw new Error('Unreadable saved board');
   return value;
 }

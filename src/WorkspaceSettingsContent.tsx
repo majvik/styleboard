@@ -30,7 +30,7 @@ type Backup = {
   fileInput?: ReactNode;
   ready?: { href: string; filename: string; onDownload?: () => void } | null;
 };
-type Props = { role: WorkspaceSettingsRole; design?: Design; backup: Backup; legacy?: ReactNode };
+type Props = { role: WorkspaceSettingsRole; design?: Design; backup: Backup; legacy?: ReactNode; lock?: { busy: boolean; onLock: () => void } };
 
 const noAction = () => {};
 const unavailableDesign: Design = {
@@ -44,7 +44,7 @@ export function focusSettingsTitle(title: HTMLHeadingElement | null) {
   title?.setAttribute('autofocus', '');
 }
 
-export function WorkspaceSettingsContent({ role, design, backup, legacy }: Props) {
+export function WorkspaceSettingsContent({ role, design, backup, legacy, lock }: Props) {
   // A review credential is not an editor session and must never surface owner controls.
   if (role === 'review') return null;
   const restore = role !== 'owner' && !!backup.onRestore;
@@ -58,7 +58,7 @@ export function WorkspaceSettingsContent({ role, design, backup, legacy }: Props
     <section className="sb-workspace-settings-section" aria-label="Board storage">
       <h2>Board storage</h2>
       <p>{role === 'owner' ? 'Edits stay in this browser’s draft until you click Save.' : 'Edits are stored in this browser.'}</p>
-      <p>A full project backup includes both boards and available local originals. Cloud and external URLs remain references and may expire. Keep the ZIP private.</p>
+      <p>A project backup keeps both boards and available local originals. Private hosted cards keep their position without their files. External links may expire. Keep the ZIP private.</p>
       <div className="sb-workspace-settings-actions">
         <Button type="button" size="sm" disabled={backup.busy} loading={backup.busy} onClick={backup.onPrepare}>
           {backup.busy ? 'Preparing backup…' : 'Prepare full project backup'}
@@ -69,6 +69,11 @@ export function WorkspaceSettingsContent({ role, design, backup, legacy }: Props
       </div>
       {restore && backup.fileInput}
     </section>
+    {role === 'owner' && lock && <section className="sb-workspace-settings-section" aria-label="Editor session">
+      <h2>Editor session</h2>
+      <p>Lock closes this editor and keeps your draft on this device. It does not erase local data.</p>
+      <div className="sb-workspace-settings-actions"><Button type="button" size="sm" disabled={lock.busy} onClick={lock.onLock}>Lock project</Button></div>
+    </section>}
     {role === 'local' && legacy}
   </div>;
 }

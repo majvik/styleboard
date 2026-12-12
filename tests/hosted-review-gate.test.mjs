@@ -28,7 +28,7 @@ const fixture = () => {
 const defaults = { 'review-status': () => ({valid:true}), 'review-read': fixture, 'review-unlock': () => reject(401) };
 
 // Exercise the actual handlers and effects without a browser, network or persisted data.
-function mount(answers = {}, key = readKey, { storageDenied = false, compact = false, tablet = false } = {}) {
+function mount(answers = {}, key = readKey, { storageDenied = false, compact = false, tablet = false, browserLocked = false } = {}) {
   const events = new Map(), calls = [], navigations = [], storage = new Map();
   const browser = {
     location:{replace:url=>navigations.push(url)},
@@ -68,6 +68,7 @@ function mount(answers = {}, key = readKey, { storageDenied = false, compact = f
       './CompactBoardControls':{CompactBoardControls:'CompactBoardControls',CompactButton:'CompactButton'},
       './compact-editor':{compactEditorMatches:()=>compact,tabletEditorMatches:()=>tablet,subscribeCompactEditor:()=>{},subscribeTabletEditor:()=>{}},
       './hosted-review-handoff':{HostedReviewHandoffError,navigateReviewToEditor:(...args)=>navigateReviewToEditor(...args,browser)},
+      './hosted-owner-lock':{hostedBrowserLocked:()=>browserLocked,setHostedBrowserLocked:next=>{browserLocked=next;}},
     })[name] ?? assert.fail(name),
   });
   const props = {
@@ -315,4 +316,15 @@ test('storage denial never silently drops pending approvals, but allows a draft-
   await ui.click('Save');await ui.click('Reset');await ui.submit('synthetic-password');
   assert.deepEqual(ui.navigations,['/?workspace=one']);
   assert.equal(ui.storage.size,0);
+});
+
+test('an explicitly locked browser never enters from an existing cookie until the password is entered',async()=>{
+  const ui=mount({'review-status':()=>({valid:true,editor:true}),
+    'review-unlock':({password})=>password==='synthetic-password'?{scope:'editor',workspaceId:'one'}:reject(401)},
+    readKey,{browserLocked:true});
+  await ui.flush();
+  assert.deepEqual(ui.calls.map(call=>call.action),['review-status']);
+  assert.deepEqual(ui.navigations,[]);
+  await ui.click('Review');await ui.click('Reset');await ui.submit('synthetic-password');
+  assert.deepEqual(ui.navigations,['/?workspace=one']);
 });
