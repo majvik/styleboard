@@ -120,7 +120,7 @@ test('actual sidebar delete action requires exact workspace name; no cloud/cache
   assert.match(app, /aria-controls="sb-projects-panel" aria-expanded=\{projectsOpen\}/);
   assert.match(app, /const \[cloudPass,setCloudPass\] = useState<string\|null>\(null\)/);
   assert.doesNotMatch(app, /(?:\bwindow\.)?(?:confirm|prompt|alert)\(/);
-  const fn = app.slice(app.indexOf('async function projectCommand'), app.indexOf('  function switchBoard'));
+  const fn = app.slice(app.indexOf('async function projectCommand'), app.indexOf('  async function switchBoard'));
   const db = workspace();
   add(db, first, 'Editorial');
   saveProjectValue(db, first, board, 'project snapshot');
@@ -128,7 +128,7 @@ test('actual sidebar delete action requires exact workspace name; no cloud/cache
   const stale = db.getItem(PROJECT_CATALOG_KEY);
   let reply, count = 0;
   const context = {
-    hosted:undefined,demo:undefined,projectId: SHARED_PROJECT, savingBoard:false, exportTaskRef:{current:{busy:false}}, heavyBusy:false,
+    syncPlayback:async()=>true,hosted:undefined,demo:undefined,projectId: SHARED_PROJECT, savingBoard:false, exportTaskRef:{current:{busy:false}}, heavyBusy:false,
     workspaceLive:{current:true}, SHARED_PROJECT, loadProjectCatalog, localStorage:db,
     askEditor: async () => { count++; return reply; }, showToast() {},
     onProjectAction: action => { recordProjectAction(db, action); return true; },

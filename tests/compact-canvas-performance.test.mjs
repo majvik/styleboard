@@ -47,7 +47,7 @@ test('large logical artboard keeps visible approval, selection, mixed media and 
       }
     }
     const permissions = collectTileMediaBudget(scene.detail,camera,cell,viewport,item=>item.kind,'tile0');
-    assert.ok(scene.detail.every(item => item.kind!=='video' || item.id==='tile0' || !permissions.has(item.id)));
+    assert.ok(scene.detail.filter(item => item.kind==='video' && permissions.has(item.id)).length <= 2);
     const point = { x:camera.tx+14, y:camera.ty+14 };
     if (point.x >= 0 && point.y >= 0) assert.equal(index.pick(point,options)?.id,'tile0');
   }

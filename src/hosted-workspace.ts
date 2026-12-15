@@ -1,8 +1,10 @@
 import type { ProjectCatalog,Workspace } from './projects';
+import { isLocalFrame,isPlaybackBlob,isPlaybackDigest,playbackDigest,playbackFields,type PlaybackState } from './media-playback.ts';
+export { playbackFields } from './media-playback.ts';
 export type HostedBoardKey = 'moodboard' | 'styleboard';
 export type HostedCard = { id:string; kind:'image'|'video'|'site'; url:string; gx:number; gy:number; gw:number; gh:number;
   version?:string; mediaKey?:string; approved?:boolean; natW?:number; natH?:number; natR?:number;
-  mediaView?:{zoom:number;x:number;y:number} };
+  mediaView?:{zoom:number;x:number;y:number}; playback?:PlaybackState };
 export type HostedBoard = {width:number;height:number;items:HostedCard[]};
 export type HostedWorkspace = {workspaceId:string;revision:number;boards:Record<HostedBoardKey,HostedBoard>};
 export type HostedApproval = {board:HostedBoardKey;id:string;version:string};
@@ -103,9 +105,10 @@ export function scopedStorage(raw:WorkspaceStorage,scope:string):WorkspaceStorag
 // to whatever private bytes it happens to reference in a future revision.
 export const UNAVAILABLE_PROJECT_MEDIA = 'styleboard-unavailable-media:';
 export function hostedBackupReferences<T extends HostedCard>(items:T[]):T[] {
-  return items.map(item=>item.mediaKey
-    ? {...item,url:UNAVAILABLE_PROJECT_MEDIA,mediaKey:undefined,version:undefined}
-    : item);
+  return items.map(item=>{
+    const detached=item.playback?{...item,playback:playbackFields(item.playback)}:item;
+    return item.mediaKey?{...detached,url:UNAVAILABLE_PROJECT_MEDIA,mediaKey:undefined,version:undefined}:detached;
+  });
 }
 export function checkHostedWorkspace(value:unknown):value is HostedWorkspace {
   const x=value as HostedWorkspace;
@@ -139,6 +142,9 @@ export function hostedSaveAcknowledged(result:unknown, workspaceId:string, baseR
         }catch{return false;}
       }
       if(saved.url!==canonical)return false;
+      const a=saved.playback,b=item.playback;
+      if(a?.autoplay!==b?.autoplay||a?.position!==b?.position||a?.x!==b?.x||a?.y!==b?.y||
+        a?.frame?.digest!==b?.frame?.digest||a?.frame?.mediaKey!==b?.frame?.mediaKey||a?.frame?.url)return false;
       if(!item.mediaView)return saved.mediaView===undefined;
       const view=saved.mediaView;
       return !!view&&view.zoom===item.mediaView.zoom&&view.x===item.mediaView.x&&view.y===item.mediaView.y;
@@ -177,6 +183,7 @@ function parseDraftSnapshot(raw:string):DraftSnapshot {
 export type VolatileHostedRecovery = Map<string,string>;
 export function makeHostedDraft(raw:WorkspaceStorage,state:HostedEditorState,tabStorage?:WorkspaceStorage|null,volatile?:VolatileHostedRecovery) {
   const {workspace,pending=[]}=state;
+  let latest=workspace;
   if(!checkHostedWorkspace(workspace))throw new HostedRequestError('unavailable',503);
   const scope=(state.readKey?'review-editor:':'editor:')+workspace.workspaceId;
   const data=scopedStorage(raw,scope);
@@ -267,12 +274,16 @@ export function makeHostedDraft(raw:WorkspaceStorage,state:HostedEditorState,tab
     if(stored!==undefined) {
       try {
         const parsed=JSON.parse(stored);
-        const currentById=new Map(items.filter(x=>x.mediaKey).map(x=>[x.id,x]));
+        const currentById=new Map(items.map(x=>[x.id,x]));
         if(!Array.isArray(parsed))damaged=stored;
         else items=parsed.map(item=>{
-          if(!item?.mediaKey)return item;
+          if(!item)return item;
           const live=currentById.get(item.id);
-          return {...item,url:live&&live.mediaKey===item.mediaKey&&live.version===item.version?live.url:''};
+          const out=item.mediaKey?{...item,url:live&&live.mediaKey===item.mediaKey&&live.version===item.version?live.url:''}:item;
+          const frame=item.playback?.frame,remote=live?.playback?.frame;
+          if(frame?.mediaKey)out.playback={...out.playback,frame:{...frame,url:
+            live?.version===item.version&&remote?.mediaKey===frame.mediaKey&&remote?.digest===frame.digest?remote?.url??'':''}};
+          return out;
         });
       }catch { damaged=stored; }
     }
@@ -298,7 +309,15 @@ export function makeHostedDraft(raw:WorkspaceStorage,state:HostedEditorState,tab
     if(!key.startsWith('styleboard:'))return value;
     const typed=JSON.parse(value) as HostedCard[];
     // Signed R2 capabilities are hydrated only in this tab and never persisted.
-    return JSON.stringify(typed.map(item=>item.mediaKey&&!item.url.startsWith('idb://')?{...item,url:''}:item));
+    return JSON.stringify(typed.map(item=>{
+      const out=item.mediaKey&&!item.url.startsWith('idb://')?{...item,url:''}:item;
+      if(!item.playback)return out;
+      const playback=playbackFields(item.playback)??{};
+      const frame=item.playback.frame;
+      if(frame?.mediaKey&&isPlaybackDigest(frame.digest))playback.frame={mediaKey:frame.mediaKey,digest:frame.digest,url:''};
+      else if(frame&&isLocalFrame(frame))playback.frame={url:frame.url,digest:frame.digest};
+      return {...out,playback};
+    }));
   }
   function completeDirty(changes:Partial<Record<DraftField,string>>={}) {
     const values:DraftSnapshot['values']={};
@@ -359,10 +378,12 @@ export function makeHostedDraft(raw:WorkspaceStorage,state:HostedEditorState,tab
     rememberVolatileDraft,
     isFieldKnown:(field:DraftField)=>!unknown.has(field),hasIncompleteBase:()=>unknown.size>0,
     isRelatedStorageEvent:(key:string|null)=>key===null||key===storageEventKey||legacyKeys.some(field=>key===namespace+field),
-    setRevision(next:number,clean:boolean){
+    latest:()=>latest,
+    setRevision(next:number,clean:boolean,ack?:HostedWorkspace){
       if(!validDraftRevision(next)||next<snapshot.revision)return false;
       try {
         publish({revision:next,dirty:!clean,legacyStamp:snapshot.legacyStamp,values:clean?{}:completeDirty()});
+        if(ack?.workspaceId===workspace.workspaceId&&ack.revision===next)latest=ack;
         if(clean)volatile?.delete(scope);
         return true;
       }
@@ -370,31 +391,65 @@ export function makeHostedDraft(raw:WorkspaceStorage,state:HostedEditorState,tab
     },
   };
 }
-export async function buildHostedSave(boards:Record<HostedBoardKey,HostedBoard>, readLocalMedia:(id:string)=>Promise<Blob|null>, upload:(blob:Blob)=>Promise<string>) {
+export async function buildHostedSave(boards:Record<HostedBoardKey,HostedBoard>, readLocalMedia:(id:string)=>Promise<Blob|null>,
+  upload:(blob:Blob,frameDigest?:string)=>Promise<string>, frameCache=new Map<string,string>(),latest?:HostedWorkspace) {
   const cache=new Map<string,string>();
+  const kept=new Set<string>();
+  const liveFrames=new Set(HOSTED_BOARDS.flatMap(key=>latest?.boards[key].items.map(item=>item.playback?.frame?.mediaKey)??[]));
   const output={} as HostedWorkspace['boards'];
   for(const key of HOSTED_BOARDS){
     const items:HostedCard[]=[];
-    for(const card of boards[key].items){
-      if(!card.url.startsWith('idb://')||card.mediaKey){items.push(card);continue;}
-      const id=card.url.slice(6);
-      let target=cache.get(id);
-      if(!target){
-        const blob=await readLocalMedia(id);if(!blob)throw new HostedRequestError('missing_media',400);
-        target=await upload(blob);cache.set(id,target);
+    const confirmed=new Map(latest?.boards[key].items.map(item=>[item.id,item]));
+    for(const original of boards[key].items){
+      let card=original;
+      if(card.url.startsWith('idb://')&&!card.mediaKey){
+        const id=card.url.slice(6);
+        let target=cache.get(id);
+        if(!target){
+          const blob=await readLocalMedia(id);if(!blob)throw new HostedRequestError('missing_media',400);
+          target=await upload(blob);cache.set(id,target);
+        }
+        card={...card,url:'',mediaKey:target};
       }
-      items.push({...card,url:'',mediaKey:target});
+      if(original.playback){
+        const playback=playbackFields(original.playback)??{};
+        const frame=original.playback.frame;
+        const prior=confirmed.get(card.id);
+        const sameSource=prior?.kind===card.kind&&(card.mediaKey?prior.mediaKey===card.mediaKey:!prior.mediaKey&&prior.url===card.url);
+        const last=sameSource?prior?.playback?.frame:undefined;
+        if(frame?.mediaKey&&isPlaybackDigest(frame.digest)&&(!latest||liveFrames.has(frame.mediaKey)))
+          playback.frame={mediaKey:frame.mediaKey,digest:frame.digest,url:''};
+        else if(frame&&isLocalFrame(frame)){
+          kept.add(frame.url);
+          let mediaKey=last?.digest===frame.digest?last.mediaKey:frameCache.get(frame.url);
+          if(!mediaKey){
+            const blob=await readLocalMedia(frame.url.slice(6));
+            if(blob&&isPlaybackBlob(blob)&&await playbackDigest(blob)===frame.digest){
+              mediaKey=await upload(blob,frame.digest);
+              frameCache.set(frame.url,mediaKey);
+            }
+          }
+          if(mediaKey)playback.frame={mediaKey,digest:frame.digest,url:''};
+        }
+        // Undo or eviction may outlive local preview bytes. Never erase the
+        // acknowledged still for this same source or resurrect a retired key.
+        if(!playback.frame&&last?.mediaKey)playback.frame={mediaKey:last.mediaKey,digest:last.digest,url:''};
+        card={...card,playback:Object.keys(playback).length?playback:undefined};
+      }
+      items.push(card);
     }
     output[key]={...boards[key],items};
   }
+  // A retired preview key must not be used by a later undo: re-stage its local bytes.
+  for(const key of frameCache.keys())if(key.startsWith('idb://frame-')&&!kept.has(key))frameCache.delete(key);
   return output;
 }
-export async function hostedUpload(workspace:HostedEditorState,blob:Blob) {
+export async function hostedUpload(workspace:HostedEditorState,blob:Blob,frameDigest?:string) {
   const {mediaKey,uploadUrl}=await hostedRequest<{mediaKey:string;uploadUrl:string}>('upload',
-    {type:blob.type,bytes:blob.size},undefined,workspace.workspace.workspaceId);
+    {type:blob.type,bytes:blob.size,...(frameDigest?{frameDigest}:{})},undefined,workspace.workspace.workspaceId);
   const url=new URL(uploadUrl);
   if(url.protocol!=='https:'||!/^[a-f0-9]{32}\.r2\.cloudflarestorage\.com$/i.test(url.hostname)||url.username||url.password||
-    !mediaKey?.startsWith('hosted/'+workspace.workspace.workspaceId+'/'))throw new HostedRequestError('unavailable',503);
+    !mediaKey?.startsWith('hosted/'+workspace.workspace.workspaceId+'/'+(frameDigest?'frames/':'')))throw new HostedRequestError('unavailable',503);
   const response=await withHostedDeadline(signal=>fetch(url,{method:'PUT',body:blob,credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',
     signal,headers:{'Content-Type':blob.type}}),90_000);
   if(!response.ok)throw new HostedRequestError('upload_failed',response.status);

@@ -130,3 +130,20 @@
     inline-size: 100%; min-inline-size: 0;
   }
 }
+
+/* The selected media's controls float separately; the bottom Save stays unchanged. */
+.sb-compact-preview-actions {
+  position: absolute;
+  inset-inline-start: max(16px, env(safe-area-inset-left, 0px));
+  inset-block-end: calc(100% - var(--sb-frame-bottom-edge, calc(100% - env(safe-area-inset-bottom, 0px) - 76px)) + 6px);
+  display: flex;
+  gap: 6px;
+  pointer-events: auto;
+}
+.sb-compact-preview-actions .sb-tile-hud-button {
+  --lg-control-size: 44px;
+  min-inline-size: 44px;
+  min-block-size: 44px;
+  padding: 0;
+  border-radius: 50%;
+}

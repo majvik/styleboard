@@ -79,7 +79,7 @@ for (const viewport of [{width: 390, height: 844, top: 0}, {width: 1024, height:
     if (frame >= 50) times.push(performance.now() - start);
     peakDetail = Math.max(peakDetail, detail.length); peakEligible = Math.max(peakEligible, ids.size);
     entries += Array.from(ids).filter(id => !previousMedia.has(id)).length;
-    assert.ok(detail.every(item => item.kind !== 'video' || !ids.has(item.id)));
+    assert.ok(detail.filter(item => item.kind === 'video' && ids.has(item.id)).length <= 2);
     previousDetailIds = new Set(detail.map(x => x.id));
     previousMedia = ids;
   }

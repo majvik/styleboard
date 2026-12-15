@@ -97,6 +97,49 @@ function editorReference(value){
 function mediaKey(value,workspace){
   return typeof value==='string'&&value.startsWith('hosted/'+workspace+'/')&&/^[a-f0-9-]{36}$/.test(value.slice(('hosted/'+workspace+'/').length))?value:null;
 }
+const maxFrame=512*1024;
+const frameMime=/^image\/(?:webp|jpeg)$/;
+const digestPattern=/^[a-f0-9]{64}$/;
+// Preview objects have a disjoint namespace from originals. The issuance revision
+// prevents a retired key from becoming reachable after post-CAS cleanup begins.
+export function frameKeyInfo(key,workspaceId){
+  const prefix='hosted/'+workspaceId+'/frames/';
+  if(typeof key!=='string'||!key.startsWith(prefix))return null;
+  const parts=/^(0|[1-9][0-9]{0,15})-([a-f0-9]{64})-([a-f0-9-]{36})$/.exec(key.slice(prefix.length));
+  return parts&&Number.isSafeInteger(Number(parts[1]))?{revision:Number(parts[1]),digest:parts[2]}:null;
+}
+function previewKeys(boards,workspaceId){
+  const keys=new Set();
+  for(const name of HOSTED_BOARD_NAMES)for(const card of boards?.[name]?.items??[]){
+    const key=card?.playback?.frame?.mediaKey;
+    if(frameKeyInfo(key,workspaceId))keys.add(key);
+  }
+  return keys;
+}
+function playbackState(value,workspaceId,previousFrames,freshMedia,baseRevision){
+  if(!exact(value,['autoplay','position','x','y','frame']))throw invalid();
+  const playback={};
+  if(value.autoplay!==undefined){
+    if(typeof value.autoplay!=='boolean')throw invalid();
+    playback.autoplay=value.autoplay;
+  }
+  for(const field of ['position','x','y']){
+    const n=optionalNumber(value,field,0,100_000_000);
+    if(n!==undefined)playback[field]=n;
+  }
+  if(value.frame!==undefined){
+    const frame=value.frame;
+    if(!exact(frame,['url','digest','mediaKey'])||frame.url!==''||typeof frame.digest!=='string')throw invalid();
+    const info=frameKeyInfo(frame.mediaKey,workspaceId);
+    if(!info||info.digest!==frame.digest)throw invalid();
+    if(!previousFrames.has(frame.mediaKey)){
+      if(info.revision!==baseRevision)throw problem(409,'stale_frame');
+      freshMedia.add(frame.mediaKey);
+    }
+    playback.frame={url:'',mediaKey:frame.mediaKey,digest:frame.digest};
+  }
+  return playback;
+}
 function canvas(board,entry){
   if(!isObj(entry)||!Number.isSafeInteger(entry.width)||!Number.isSafeInteger(entry.height)||entry.width<1000||entry.height<1000||entry.width>65536||entry.height>65536)throw invalid();
   if(board==='moodboard'?entry.width*9!==entry.height*16:entry.width!==entry.height||entry.width<1920)throw invalid();
@@ -106,9 +149,10 @@ function optionalNumber(item,key,min,max){
   if(item[key]===undefined||item[key]===null)return undefined;
   const v=item[key];if(!Number.isFinite(v)||v<min||v>max)throw invalid();return v;
 }
-export function sanitizeHostedSnapshot(snapshot,workspaceId,previous){
+export function sanitizeHostedSnapshot(snapshot,workspaceId,previous,baseRevision=0){
   if(!exact(snapshot,HOSTED_BOARD_NAMES))throw invalid();
   const freshMedia=new Set(), result={};
+  const previousFrames=previewKeys(previous,workspaceId);
   for(const board of HOSTED_BOARD_NAMES){
     const entry=snapshot[board],dimensions=canvas(board,entry);
     if(!Array.isArray(entry.items))throw invalid();
@@ -128,6 +172,8 @@ export function sanitizeHostedSnapshot(snapshot,workspaceId,previous){
       const version=same&&versionPattern.test(prior.version||'')?prior.version:randomUUID();
       const output={id,kind,url,gx,gy,gw,gh,version,approved:item.approved===true};
       if(scoped)output.mediaKey=scoped;
+      if(item.playback!==undefined&&kind!=='image')
+        output.playback=playbackState(item.playback,workspaceId,previousFrames,freshMedia,baseRevision);
       for(const key of ['natW','natH','natR']){
         const val=optionalNumber(item,key,1e-8,1000000);if(val!==undefined)output[key]=val;
       }
@@ -157,9 +203,17 @@ function ownerView(state){
   const boards={};
   for(const board of HOSTED_BOARD_NAMES){
     const items=state.boards[board].items.map(item=>{
-      if(!item.mediaKey)return {...item};
-      return {...item,url:'/.netlify/functions/hosted-workspace?op=media&board='+board+'&id='+encodeURIComponent(item.id)
-        +'&workspace='+encodeURIComponent(state.workspaceId)};
+      const link='/.netlify/functions/hosted-workspace?op=media&board='+board+'&id='+encodeURIComponent(item.id)
+        +'&workspace='+encodeURIComponent(state.workspaceId);
+      const copy={...item};
+      if(item.mediaKey)copy.url=link;
+      const frame=item.playback?.frame;
+      if(frame){
+        const valid=frameKeyInfo(frame.mediaKey,state.workspaceId);
+        copy.playback={...item.playback,frame:valid&&valid.digest===frame.digest
+          ?{mediaKey:frame.mediaKey,digest:frame.digest,url:link+'&frame='+valid.digest}:undefined};
+      }
+      return copy;
     });
     boards[board]={...state.boards[board],items};
   }
@@ -296,13 +350,25 @@ export function createHostedWorkspace({env,db,r2,r2ForWorkspace,now=nowSec}){
         const current=await loadWorkspace(db,scoped);
         const selected=current.boards[board].items.find(x=>x.id===id);
         const media=storage(workspaceId);
+        if(url.searchParams.has('frame')){
+          const frame=selected?.playback?.frame;
+          const info=frameKeyInfo(frame?.mediaKey,workspaceId);
+          if(!media||!info||info.digest!==frame.digest||info.digest!==url.searchParams.get('frame'))throw gone();
+          return new Response(null,{status:302,headers:{location:await media.read(frame.mediaKey),...privateHeaders}});
+        }
         if(!selected?.mediaKey||!media)throw unavailable();
         return new Response(null,{status:302,headers:{location:await media.read(selected.mediaKey),...privateHeaders}});
       }
       if((op==='upload' || op==='review-upload')&&!isGet){
         const input=await body(request), media=storage(workspaceId);
-        if(!media||!exact(input,['type','bytes'])||!supportedMime.test(input.type||'')||!Number.isSafeInteger(input.bytes)||input.bytes<1||input.bytes>maxFile)throw invalid();
-        const key='hosted/'+workspaceId+'/'+randomUUID();
+        if(!media||!exact(input,['type','bytes','frameDigest'])||!supportedMime.test(input.type||'')||!Number.isSafeInteger(input.bytes)||input.bytes<1||input.bytes>maxFile)throw invalid();
+        let prefix='hosted/'+workspaceId+'/';
+        if(input.frameDigest!==undefined){
+          if(!frameMime.test(input.type)||input.bytes>maxFrame||typeof input.frameDigest!=='string'||!digestPattern.test(input.frameDigest))throw invalid();
+          const current=await loadWorkspace(db,scoped);
+          prefix+='frames/'+current.revision+'-'+input.frameDigest+'-';
+        }
+        const key=prefix+randomUUID();
         return safeResponse({mediaKey:key,uploadUrl:await media.write(key,input.type,input.bytes)});
       }
       if((op==='save' || op==='review-edit-save')&&!isGet){
@@ -310,7 +376,7 @@ export function createHostedWorkspace({env,db,r2,r2ForWorkspace,now=nowSec}){
         if(!exact(input,['baseRevision','boards'])||!Number.isSafeInteger(input.baseRevision)||input.baseRevision<0)throw invalid();
         const previous=await loadWorkspace(db,scoped);
         if(previous.revision!==input.baseRevision)throw problem(409,'stale_revision');
-        const updated=sanitizeHostedSnapshot(input.boards,workspaceId,previous.boards);
+        const updated=sanitizeHostedSnapshot(input.boards,workspaceId,previous.boards,previous.revision);
         const media=storage(workspaceId);
         if(updated.freshMedia.length&&!media)throw unavailable();
         // Metadata validation is read-only. Bound concurrency to avoid a
@@ -319,6 +385,7 @@ export function createHostedWorkspace({env,db,r2,r2ForWorkspace,now=nowSec}){
           await Promise.all(updated.freshMedia.slice(offset,offset+8).map(async key=>{
             const metadata=await media.head(key);
             if(!metadata||!supportedMime.test(metadata.type||'')||!Number.isSafeInteger(metadata.bytes)||metadata.bytes<1||metadata.bytes>maxFile)throw invalid();
+            if(frameKeyInfo(key,workspaceId)&&(!frameMime.test(metadata.type)||metadata.bytes>maxFrame))throw invalid();
           }));
         }
         const serialized=JSON.stringify(updated.snapshot);
@@ -327,6 +394,15 @@ export function createHostedWorkspace({env,db,r2,r2ForWorkspace,now=nowSec}){
         const rows=await db.query('UPDATE sb_hosted_workspaces_v1 SET snapshot=?,revision=revision+1,updated_at=? WHERE id=? AND revision=? AND '+memberGuard+(g?' AND '+g.sql:'')+' RETURNING revision',
           [serialized,now()*1000,workspaceId,previous.revision,anchorId,...(g?.params??[])]);
         if(!rows.length){if(linked)await review.resolve(auth,workspaceId);throw problem(409,'stale_revision');}
+        // Removal is best effort, after durable CAS only. A never-committed upload
+        // is not safe to collect here: another editor may still be staging it.
+        if(media?.retireFrames){
+          const live=previewKeys(updated.snapshot,workspaceId);
+          const retired=[...previewKeys(previous.boards,workspaceId)].filter(key=>!live.has(key));
+          if(retired.length){
+            try{await media.retireFrames(retired);}catch{/* The board is already saved. */}
+          }
+        }
         return safeResponse({workspace:{workspaceId,revision:rows[0].revision,boards:updated.snapshot}});
       }
       if(op==='publish-review'&&!isGet){

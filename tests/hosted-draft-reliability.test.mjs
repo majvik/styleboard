@@ -97,7 +97,7 @@ function harness(disk, send){
   const canvasByBoardRef=ref({moodboard:{w:1920,h:1080},styleboard:{w:1920,h:1920}});
   const save=runInNewContext(compiled,{
     HOSTED_BOARDS,HostedRequestError,checkHostedWorkspace,hostedSaveAcknowledged,hosted,hostedDraft,
-    workspaceLive:ref(true),hostedOperation:ref(false),setHostedBusy:()=>{},showToast:(...args)=>capt.push(args),
+    syncPlayback:async()=>true,workspaceLive:ref(true),hostedOperation:ref(false),setHostedBusy:()=>{},showToast:(...args)=>capt.push(args),
     boardRef:ref('moodboard'),itemsRef:ref([media]),canvasByBoardRef,
     projectId:'shared',projectStorageKey:(_,key)=>key,localStorage:hostedDraft.storage,mediaScope:hostedDraft.scope,
     saveBoard:()=>true,saveWorkspaceData:()=>true,parseSavedBackupBoard:raw=>JSON.parse(raw),
@@ -110,7 +110,7 @@ test('real Save logic drops stale pre-upload request if a second tab changes the
   const disk=memory(), second=makeHostedDraft(disk,state());
   let requests=0;
   const h=harness(disk,async()=>{requests++;throw Error('should not send')});
-  const work=h.save();
+  const work=h.save();await new Promise(r=>setImmediate(r));
   assert.ok(h.prepared());
   second.storage.setItem(board,position(9));
   h.unblock();await work;
@@ -126,7 +126,7 @@ test('real Save sends captured CAS revision and preserves later artboard edits f
     if(!calls++)throw new HostedRequestError('unavailable',503);
     return {workspace:{...state(8).workspace,boards:payload.boards}};
   });
-  const offline=h.save();
+  const offline=h.save();await new Promise(r=>setImmediate(r));
   h.hostedDraft.storage.setItem(canvas,size());
   h.canvasByBoardRef.current={...h.canvasByBoardRef.current,moodboard:{w:2560,h:1440}};
   h.unblock();await offline;
@@ -140,7 +140,7 @@ test('real Save sends captured CAS revision and preserves later artboard edits f
     return {workspace:{...state(8).workspace,boards:payload.boards}};
   });
   retry.canvasByBoardRef.current={...retry.canvasByBoardRef.current,moodboard:{w:2560,h:1440}};
-  const work=retry.save();
+  const work=retry.save();await new Promise(r=>setImmediate(r));
   retry.hostedDraft.storage.setItem(canvas,size(3200,1800));
   retry.canvasByBoardRef.current={...retry.canvasByBoardRef.current,moodboard:{w:3200,h:1800}};
   retry.unblock();await work;
@@ -208,7 +208,7 @@ test('unverified or wrong-workspace successful response never clears dirty clien
     const disk=memory();
     const h=harness(disk,async()=>response);
     h.hostedDraft.storage.setItem(board,position(42));
-    const work=h.save();h.unblock();await work;
+    const work=h.save();await new Promise(r=>setImmediate(r));h.unblock();await work;
     assert.match(h.capt.at(-1)[0],/No confirmation arrived/);
     assert.equal(h.hostedDraft.revision(),7);
     assert.equal(makeHostedDraft(disk,state(9)).storage.getItem(board),position(42));
@@ -276,7 +276,7 @@ test('real cloud save accepts only canonical whole-board ACK and preserves the d
       return {workspace};
     });
     h.hostedDraft.storage.setItem('styleboard:styleboard',JSON.stringify([sourceStyle]));
-    const work=h.save();h.unblock();await work;
+    const work=h.save();await new Promise(r=>setImmediate(r));h.unblock();await work;
     assert.equal(h.hostedDraft.revision(),mutate?7:8);
     const last=h.capt.at(-1);
     assert.match(last[0],mutate?/No confirmation arrived/:/Saved to the cloud workspace/);

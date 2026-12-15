@@ -1,6 +1,6 @@
-import { GetObjectCommand,HeadObjectCommand,PutObjectCommand,S3Client } from '@aws-sdk/client-s3';
+import { DeleteObjectsCommand,GetObjectCommand,HeadObjectCommand,PutObjectCommand,S3Client } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
-import { createHostedWorkspace,hostedConfiguration } from '../lib/hosted-workspace.mjs';
+import { createHostedWorkspace,hostedConfiguration,frameKeyInfo } from '../lib/hosted-workspace.mjs';
 
 function database(env){
   const account=env.CLOUDFLARE_ACCOUNT_ID, id=env.D1_DATABASE_ID, token=env.CLOUDFLARE_API_TOKEN;
@@ -21,7 +21,7 @@ function privateR2(env,workspaceId){
   const endpoint='https://'+account+'.r2.cloudflarestorage.com';
   const client=new S3Client({region:'auto',endpoint,forcePathStyle:true,maxAttempts:1,credentials:{accessKeyId:key,secretAccessKey:secret}});
   const args=Key=>{
-    if(!Key?.startsWith('hosted/'+workspaceId+'/')||!/^[a-f0-9-]{36}$/.test(Key.slice(('hosted/'+workspaceId+'/').length)))throw Error('Asset unavailable');
+    if(!frameKeyInfo(Key,workspaceId)&&(!Key?.startsWith('hosted/'+workspaceId+'/')||!/^[a-f0-9-]{36}$/.test(Key.slice(('hosted/'+workspaceId+'/').length))))throw Error('Asset unavailable');
     return {Bucket:bucket,Key};
   };
   return {
@@ -30,6 +30,11 @@ function privateR2(env,workspaceId){
     async head(key){
       const x=await client.send(new HeadObjectCommand(args(key)),{abortSignal:AbortSignal.timeout(6000)});
       return {type:x.ContentType,bytes:x.ContentLength};
+    },
+    async retireFrames(keys){
+      if(!keys.length||keys.length>1000||keys.some(key=>!frameKeyInfo(key,workspaceId)))throw Error('Invalid preview scope');
+      await client.send(new DeleteObjectsCommand({Bucket:bucket,Delete:{Objects:keys.map(Key=>({Key})),Quiet:true}}),
+        {abortSignal:AbortSignal.timeout(2500)});
     },
   };
 }

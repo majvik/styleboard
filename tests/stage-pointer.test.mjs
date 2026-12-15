@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
-import { isStageControl, wantsStagePan } from '../src/stage-pointer.ts';
+import { isStageControl, isStageVideo, wantsStagePan } from '../src/stage-pointer.ts';
 
 const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
 const css = readFileSync(new URL('../src/styles.css', import.meta.url), 'utf8');
@@ -40,6 +40,42 @@ test('actual stage capture/bubble let every tile button win a primary mouse pres
     assert.equal(mouseGestureRef.current, null);
   }
   assert.match(app, /beginTileSwap[\s\S]{0,600}!fromButton && \(modifiersRef.current.space \|\| event.ctrlKey\)/);
+});
+
+test('Space owns both edges over native tile video and starts a pan without consuming ordinary controls', () => {
+  const { click, calls, mouseGestureRef, modifiersRef } = route();
+  modifiersRef.current.space = false;
+  const video = hit('video', '.sb-tile video');
+  const start = app.indexOf('    const onKey = (event: KeyboardEvent)');
+  const source = app.slice(start, app.indexOf('    const reset = () => {', start));
+  let modal = false;
+  const onKey = runInNewContext(source.replace('event: KeyboardEvent', 'event') + '\nonKey', {
+    isStageControl, isStageVideo, modifiersRef, setSpaceHeld() {}, setCtrlHeld() {},
+    document: { querySelector: () => modal },
+  });
+  const space = (type, target) => {
+    let prevented = false;
+    onKey({type, target, code:'Space', ctrlKey:false, preventDefault() { prevented = true; }});
+    return prevented;
+  };
+  click(video, () => calls.push('play'));
+  assert.deepEqual(calls, ['play']);
+  assert.ok(space('keydown', video));
+  assert.ok(space('keydown', video), 'repeats stay on the stage');
+  assert.ok(space('keyup', video));
+  assert.ok(space('keydown', video));
+  click(video);
+  assert.equal(mouseGestureRef.current?.kind, 'pan');
+  assert.ok(space('keyup', hit('.sb-canvas-viewport')));
+  assert.equal(modifiersRef.current.space, false);
+  assert.equal(wantsStagePan({button:0, pointerType:'mouse', target:video, ctrlKey:false}, false), false);
+  for (const control of ['button', 'input', 'textarea', 'select', 'video', 'iframe', '[contenteditable]:not([contenteditable="false"])']) {
+    assert.equal(space('keydown', hit(control)), false, control);
+    assert.equal(space('keyup', hit(control)), false, control);
+  }
+  modal = true;
+  assert.equal(space('keydown', video), false);
+  assert.equal(modifiersRef.current.space, false);
 });
 
 test('native touch controls and the compact HUD do not lose input; background and middle pan still work', () => {

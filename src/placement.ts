@@ -93,15 +93,24 @@ function placeTileSweep(
   return best;
 }
 
-export function placeTile(items: Rect[], gw: number, gh: number, width: number, height: number, gap: number) {
+type PlacementTarget = { x: number; y: number };
+
+export function placeTile(items: Rect[], gw: number, gh: number, width: number, height: number, gap: number,
+  drop?: PlacementTarget) {
   const maxX = width - gw, maxY = height - gh;
   if (maxX < 0 || maxY < 0) return null;
-  if (!items.length) return {
+  const target = drop && { gx: drop.x - gw / 2, gy: drop.y - gh / 2 };
+  const preferred = target && {
+    gx: Math.max(0, Math.min(maxX, Math.round(target.gx))),
+    gy: Math.max(0, Math.min(maxY, Math.round(target.gy))),
+  };
+  if (!items.length) return preferred ?? {
     gx: Math.floor(width / 2) - Math.floor(gw / 2),
     gy: Math.floor(height / 2) - Math.floor(gh / 2),
   };
   const last = items[items.length - 1];
   const xs = new Set([0, maxX, last.gx]);
+  if (preferred) xs.add(preferred.gx);
   let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
   for (const r of items) {
     xs.add(r.gx - gap - gw);
@@ -113,10 +122,10 @@ export function placeTile(items: Rect[], gw: number, gh: number, width: number, 
   }
   xs.add(left);
   xs.add(right - gw);
-  const preferredY = Math.max(Math.min(top, bottom - gh), Math.min(last.gy, Math.max(top, bottom - gh)));
+  const preferredY = preferred?.gy ?? Math.max(Math.min(top, bottom - gh), Math.min(last.gy, Math.max(top, bottom - gh)));
   // Keep the original sweep for small boards and non-grid callers. On large
   // integer grids, maintain y-coverage rather than rescanning all obstacles.
-  if (items.length >= SWEEP_THRESHOLD && gap >= 0 && gw > 0 && gh > 0 &&
+  if (!target && items.length >= SWEEP_THRESHOLD && gap >= 0 && gw > 0 && gh > 0 &&
       [width, height, gw, gh, gap].every(Number.isSafeInteger) &&
       items.every(r => r.gw > 0 && r.gh > 0 && [r.gx, r.gy, r.gw, r.gh].every(Number.isSafeInteger))) {
     return placeTileSweep(items, xs, gw, gh, gap, maxX, maxY, left, top, right, bottom, preferredY);
@@ -132,10 +141,17 @@ export function placeTile(items: Rect[], gw: number, gh: number, width: number, 
     // No placement at this x can have less area than the wider box times
     // the larger height. Equal area cannot win without a shorter distance.
     const minArea = occupiedWidth * Math.max(gh, bottom - top);
-    if (minArea > bestArea || (minArea === bestArea && Math.abs(x - last.gx) >= bestDistance)) continue;
+    if (!target && (minArea > bestArea || (minArea === bestArea && Math.abs(x - last.gx) >= bestDistance))) continue;
     const consider = (from: number, to: number) => {
       if (from > to) return;
       const y = Math.max(from, Math.min(preferredY, to));
+      if (target) {
+        // In each free span the nearest legal centre is the desired point
+        // snapped to the grid, or an edge of the artboard / blocking tile.
+        const distance = (x - target.gx) ** 2 + (y - target.gy) ** 2;
+        if (distance < bestDistance) { best = { gx: x, gy: y }; bestDistance = distance; }
+        return;
+      }
       const area = occupiedWidth * (Math.max(bottom, y + gh) - Math.min(top, y));
       const distance = Math.abs(x - last.gx) + Math.abs(y - last.gy);
       if (area < bestArea || (area === bestArea && distance < bestDistance)) {
@@ -157,7 +173,8 @@ export function placeTile(items: Rect[], gw: number, gh: number, width: number, 
 }
 
 /** Start new Styleboards at the left edge, then use the existing packed placement. */
-export function placeStyleboardTile(items: Rect[], gw: number, gh: number, width: number, height: number, gap: number) {
-  const pos = placeTile(items, gw, gh, width, height, gap);
-  return pos && !items.length ? { gx: 0, gy: pos.gy } : pos;
+export function placeStyleboardTile(items: Rect[], gw: number, gh: number, width: number, height: number, gap: number,
+  drop?: PlacementTarget) {
+  const pos = placeTile(items, gw, gh, width, height, gap, drop);
+  return pos && !drop && !items.length ? { gx: 0, gy: pos.gy } : pos;
 }

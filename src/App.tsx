@@ -1,9 +1,14 @@
+import { PlaybackButtons, useTilePlayback } from './MediaPlaybackControls';
+import { createPlaybackSession, type PlaybackSession } from './playback-session';
+import { playbackFields, putPlaybackBlob, type PlaybackState } from './media-playback';
+import { attachSiteScroll, siteFrameUrl } from './site-resume';
 import { HostedAccess } from './HostedAccess';
 import { HostedReviewGate } from './HostedReviewGate';
 import { HOSTED_BOARDS,UNAVAILABLE_PROJECT_MEDIA,authorizedHostedSelection,buildHostedSave,checkHostedWorkspace,hostedBackupReferences,hostedSaveAcknowledged,hostedRequest,hostedUpload,HostedRequestError,localAuthoringHost,makeHostedDraft,makeHostedReviewUrl,readHostedReviewRoute,scopedStorage,type HostedCatalogAction,type HostedCatalogReply,type HostedEditorState,type HostedOwnerState,type HostedReviewRecord,type HostedWorkspace,type VolatileHostedRecovery,type WorkspaceStorage } from './hosted-workspace';
 import {blankEditorPanelHit,listenForOutsidePanelTap} from './outside-panel-dismiss';
 import {WorkspaceSettingsContent,focusSettingsTitle,workspaceSettingsRole,workspaceSettingsAllowsAi} from './WorkspaceSettingsContent';
 import { placeStyleboardTile, placeTile } from './placement';
+import { boardDropPoint, INTERNAL_BOARD_DRAG, isBoardTransfer, readBoardDrop } from './artboard-drop';
 import { PROJECT_CATALOG_KEY, PROJECT_TOMBSTONE_PREFIX, SHARED_PROJECT, WORKSPACE_VIEW_KEY, hasOpenWorkspace, loadProjectCatalog, loadWorkspaceView, newProjectId, newWorkspaceId, projectStorageKey,
   recordProjectAction, saveProjectValue, withProjectCatalogLock, type ProjectAction, type ProjectCatalog, type WorkspaceView } from './projects';
 import { ProjectPanel, type ProjectCommand, type WorkspaceSharing } from './ProjectPanel';
@@ -17,7 +22,7 @@ import { ReactiveDots } from './ReactiveDots';
 import { CANVAS_RATIO, MAX_ARTBOARD_SIDE, canvasFromCloud, canvasToCloud, containingCanvas, fitsCanvas,
   needsModernArtboard, proportionalSize, sameCanvasSize, validCanvasSize, type CanvasSize } from './editor-artboard';
 import { createPortal } from 'react-dom';
-import { artboardStartCamera, frameBetweenChrome, placeCompactTileControls, type StageFrame } from './editor-overlays';
+import { artboardStartCamera, frameBetweenChrome, placeCompactTileControls, videoHudGeometry, type StageFrame } from './editor-overlays';
 import { copyTileLink, copyTileMedia } from './media-clipboard';
 import { idleImagePreviewCost, makeLocalMediaPreviewPool, type LocalMediaPreviewPool, type MediaPreviewLease } from './local-media-preview';
 import { shuffleMoodboardToFill } from './shuffle';
@@ -26,7 +31,7 @@ import { useVisibleTiles } from './useVisibleTiles';
 import { ViewportOverview } from './ViewportOverview';
 import { screenToWorld, worldToScreen, zoomAtScreenPoint } from './viewport-engine';
 import { computeResizeDraft, type Dir } from './resize';
-import { isStageControl, wantsStagePan } from './stage-pointer';
+import { isStageControl, isStageVideo, wantsStagePan } from './stage-pointer';
 import { compactEditorMatches, placeCompactApproval, subscribeCompactEditor, subscribeTabletEditor, tabletEditorMatches } from './compact-editor';
 import { CompactBoardControls, CompactButton } from './CompactBoardControls';
 import { BOARD_CARD_LIMIT, MAX_LOCAL_MEDIA_BYTES, boardExternalUrl, boardPasteTarget, localMediaKind,
@@ -81,6 +86,7 @@ interface SBItem {
   gw: number;
   gh: number;
   approved: boolean;
+  playback?: PlaybackState;
   mediaView?: { zoom: number; x: number; y: number };
   natW?: number;       // пиксельная ширина исходного изображения
   natH?: number;       // пиксельная высота исходного изображения
@@ -200,23 +206,6 @@ function effectiveMediaKind(item: SBItem): ItemKind {
   return item.kind === 'video' && isHostedVideoPage(item.url) ? 'site' : item.kind;
 }
 
-function siteFrameUrl(value: string) {
-  try {
-    const url = new URL(value);
-    const host = url.hostname.replace(/^(www|m)\./, '');
-    const id = host === 'youtu.be' ? url.pathname.split('/')[1]
-      : host === 'youtube.com' || host === 'youtube-nocookie.com'
-        ? url.searchParams.get('v') ?? url.pathname.match(/^\/(?:shorts|embed|live)\/([^/]+)/)?.[1]
-        : undefined;
-    if (id && /^[\w-]{11}$/.test(id)) {
-      return `https://www.youtube-nocookie.com/embed/${id}?autoplay=0&controls=0`;
-    }
-  } catch {
-    return value;
-  }
-  return value;
-}
-
 function detectKind(url: string): ItemKind {
   const u = url.split('?')[0].toLowerCase();
   if (u.startsWith('data:image/')) return 'image';
@@ -277,10 +266,10 @@ const TILE_HUD_BUTTON = 32;
 const TILE_HUD_GAP = 6;
 const TILE_RESIZE_MIN_SIDE = 40;
 
-function tileHudFits(width: number, height: number, border: number) {
-  // Opposite bottom groups contain two and three buttons. A 1px world border
+function tileHudFits(width: number, height: number, border: number, site: boolean) {
+  // The site HUD adds a still picker to the existing five-button maximum row. A 1px world border
   // is scaled with the tile, while the HUD and its insets stay in screen pixels.
-  const rowWidth = 5 * TILE_HUD_BUTTON + 3 * TILE_HUD_GAP;
+  const rowWidth = (site ? 6 : 5) * TILE_HUD_BUTTON + (site ? 4 : 3) * TILE_HUD_GAP;
   const rowsHeight = 2 * TILE_HUD_BUTTON;
   const padding = 2 * (TILE_HUD_INSET + border);
   return width >= rowWidth + padding && height >= rowsHeight + padding;
@@ -907,28 +896,31 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     } finally { lease.release(); }
   }
 
-  function planBoardAdd(base: SBItem[], candidate: SBItem): SBItem[] | null {
+  function planBoardAdd(base: SBItem[], candidate: SBItem, drop?: StagePoint): SBItem[] | null {
     if (base.length >= BOARD_CARD_LIMIT) return null;
     const w = WRef.current, h = HRef.current;
     if (candidate.board === 'moodboard') return reflowMoodboard([...base, candidate], w, h, moodShuffleIntensity);
-    const position = placeStyleboardTile(base, candidate.gw, candidate.gh, w, h, GUTTER);
+    const position = placeStyleboardTile(base, candidate.gw, candidate.gh, w, h, GUTTER, drop);
     return position ? [...base, { ...candidate, ...position }] : null;
   }
 
-  function commitBoardAdd(lease: AddLease, candidate: SBItem, prepared?: {base: SBItem[]; next: SBItem[]; w: number; h: number}) {
+  function commitBoardAdd(lease: AddLease, candidate: SBItem, drop?: StagePoint, prepared?: {base: SBItem[]; next: SBItem[]; w: number; h: number}) {
     if (!lease.canWrite()) return false;
     const base = itemsRef.current;
     const next = prepared?.base === base && prepared.w === WRef.current && prepared.h === HRef.current
-      ? prepared.next : planBoardAdd(base, candidate);
+      ? prepared.next : planBoardAdd(base, candidate, drop);
     if (!next) { showToast('This card cannot fit on the canvas.', 'err'); return false; }
     setItemsUndo(current => current === base && lease.canWrite() ? next : current);
     if (itemsRef.current !== next) return false;
+    // Dropping the first card is an explicit choice of position: don't let
+    // the initial cloud-board framing effect move it away from the pointer.
+    if (drop && candidate.board === 'styleboard') initialStyleboardEmptyRef.current = false;
     setSelectedId(candidate.id);
     showToast('Added', 'ok');
     return true;
   }
 
-  async function addMediaBlob(blob: Blob, supplied?: AddLease) {
+  async function addMediaBlob(blob: Blob, supplied?: AddLease, drop?: StagePoint) {
     const lease = supplied ?? beginBoardAdd();
     if (!lease) return;
     let staged: string | null = null;
@@ -949,11 +941,11 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
         ...cellsFromPxNoCrop(dim.w, dim.h), natW: dim.w, natH: dim.h, natR: dim.w / dim.h,
         approved:false, board:boardRef.current };
       const base = itemsRef.current, w = WRef.current, h = HRef.current;
-      const next = planBoardAdd(base, candidate);
+      const next = planBoardAdd(base, candidate, drop);
       if (!next) { showToast('This card cannot fit on the canvas.', 'err'); return; }
       if (!lease.canWrite()) return;
       staged = await idbPutBlob(blob, idbId, mediaScope);
-      if (commitBoardAdd(lease, candidate, {base,next,w,h})) staged = null;
+      if (commitBoardAdd(lease, candidate, drop, {base,next,w,h})) staged = null;
     } catch {
       if (lease.current()) showToast('Could not store the file on this device. Nothing was added.', 'err');
     } finally {
@@ -962,13 +954,14 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     }
   }
 
-  async function addMediaFiles(files: readonly File[]) {
+  async function addBoardEntries(entries: readonly (File | string)[], drop?: StagePoint) {
     const target = boardRef.current, generation = boardSelectionEpochRef.current;
-    for (const file of files) {
+    for (const entry of entries) {
       if (!workspaceLive.current || boardRef.current !== target || boardSelectionEpochRef.current !== generation) return;
       const lease = beginBoardAdd();
       if (!lease) return;
-      await addMediaBlob(file, lease);
+      if (typeof entry === 'string') await addUrl(entry, lease, drop);
+      else await addMediaBlob(entry, lease, drop);
     }
   }
 
@@ -1062,13 +1055,35 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     return arr;
   }
 
+  function handleBoardDrop(event: React.DragEvent<HTMLDivElement>) {
+    const stage = event.currentTarget;
+    if (event.type === 'drop') stage.removeAttribute('data-drop-active');
+    if (event.defaultPrevented || !stage.contains(event.target as Node) || !isBoardTransfer(event.dataTransfer.types)) return;
+    // Block the browser opening a file or navigating away, but only on the editor viewport.
+    event.preventDefault();
+    const available = workspaceLive.current && itemsBoard === board && boardRef.current === board &&
+      !editGestureRef.current && !mouseGestureRef.current && !touchGestureRef.current &&
+      !hostedBusy && !savingBoard && !heavyBusy && !document.querySelector('dialog[open]');
+    const point = available ? boardDropPoint(stagePoint(event.clientX, event.clientY, stage.getBoundingClientRect()),
+      cameraRef.current[board], canvasByBoardRef.current[board], GRID) : null;
+    if (event.type !== 'drop') {
+      event.dataTransfer.dropEffect = point ? 'copy' : 'none';
+      stage.toggleAttribute('data-drop-active', Boolean(point));
+      return;
+    }
+    if (!point) return;
+    const entries = readBoardDrop(event.dataTransfer);
+    if (!entries.length) { showToast('Drop a supported image, video or HTTP(S) link.', 'err'); return; }
+    void addBoardEntries(entries, point);
+  }
+
   const handleBoardPaste = useTileHandler((event: ClipboardEvent) => {
     const clipboard = event.clipboardData;
     if (!clipboard || event.defaultPrevented || !boardPasteTarget(event.target, document.activeElement, containerRef.current,
       !!document.querySelector('dialog[open]'))) return;
     const files = Array.from(clipboard.items ?? []).filter(entry => entry.kind === 'file' && localMediaKind(entry.type))
       .map(entry => entry.getAsFile()).filter((file): file is File => file !== null);
-    if (files.length) { event.preventDefault(); void addMediaFiles(files); return; }
+    if (files.length) { event.preventDefault(); void addBoardEntries(files); return; }
     const url = boardExternalUrl(clipboard.getData('text/plain') || '');
     if (url) { event.preventDefault(); void addUrl(url); }
   });
@@ -1211,14 +1226,24 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     setItems(next);
   }
 
+  // Captured frames follow the media, not edits to a card's geometry.
+  function restorePlayback(snapshot:SBItem[]) {
+    const live = new Map(itemsRef.current.map(item => [item.id,item]));
+    return snapshot.map(item => {
+      const current = live.get(item.id);
+      return current && item.url === current.url && item.mediaKey === current.mediaKey && item.version === current.version
+        ? {...item,playback:current.playback} : {...item,playback:playbackFields(item.playback)};
+    });
+  }
+
   function undoLast() {
     const snap = historyRef.current.pop();
     if (!snap) return;
     markBoardEdit();
     redoRef.current.push(cloneSnap(itemsRef.current));
     setBoardCanvas(boardRef.current, snap.canvas);
-    itemsRef.current = snap.items;
-    setItems(snap.items);
+    itemsRef.current = restorePlayback(snap.items);
+    setItems(itemsRef.current);
   }
 
   function redoLast() {
@@ -1227,8 +1252,8 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     markBoardEdit();
     historyRef.current.push(cloneSnap(itemsRef.current));
     setBoardCanvas(boardRef.current, snap.canvas);
-    itemsRef.current = snap.items;
-    setItems(snap.items);
+    itemsRef.current = restorePlayback(snap.items);
+    setItems(itemsRef.current);
   }
 
   // canvas size per board
@@ -1415,8 +1440,14 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   const displayEdge = React.useMemo(() => board === 'moodboard'
     ? { gridWidth: W, gridHeight: H, pixelWidth: canvasW, pixelHeight: canvasH } : undefined,
     [board, W, H, canvasW, canvasH]);
-  const { visibleTiles, viewport, mediaTileIds, overviewRects, pickTileAt, getTileDisplayExtent } =
+  const { visibleTiles, viewport, mediaTileIds, autoplayTileIds, autoplayPolicy, overviewRects, pickTileAt, getTileDisplayExtent } =
     useVisibleTiles(displayItems, cam, GRID, containerRef, selectedId, effectiveMediaKind, activeMediaId, contentBounds, board, displayEdge, true);
+  // Reserve the warning's row for card controls only. Never move or reframe the board.
+  const showAutoplayNotice = autoplayPolicy.showNotice && settingsRole !== 'review';
+  const noticeSpace = showAutoplayNotice && chromeFrame ? Math.min(60, Math.max(0,chromeFrame.height-60)) : 0;
+  const controlFrame = chromeFrame && noticeSpace
+    ? {...chromeFrame, y:chromeFrame.y + noticeSpace, height:chromeFrame.height - noticeSpace}
+    : chromeFrame;
   const panelBlankHit=useTileHandler((event:Pick<MouseEvent,'target'|'clientX'|'clientY'>)=>
     blankEditorPanelHit(event,containerRef.current,point=>pickTileAt(point)));
   useEffect(()=>{
@@ -1431,6 +1462,40 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   const touchMovedRef = useRef(false);
   const mouseGestureRef = useRef<{ pointer: number; kind: 'pan' | 'inspect'; start: StagePoint; camera: BoardCamera } | null>(null);
   const editGestureRef = useRef<StageEdit | null>(null);
+  const playbackScope = JSON.stringify([mediaScope, hosted?.workspace.workspaceId ?? projectId, board]);
+  const playbackSession = React.useMemo(() => createPlaybackSession(playbackScope, {
+    current:id => workspaceLive.current && boardRef.current === board
+      ? itemsRef.current.find(card => card.id === id) : undefined,
+    writeBlob:(_cardId,id,blob) => putPlaybackBlob(() => idbOpen(mediaScope),IDB_STORE,id,blob),
+    notify:() => showToast('Could not save this preview. The previous frame is kept.', 'err'),
+    apply:(card,playback,deliberate) => {
+      const previous = itemsRef.current;
+      const merge = (rows:SBItem[]) => rows.map(row => row.id === card.id ? {...row,playback} : row);
+      const next = merge(previous);
+      // A periodic snapshot must not interrupt a pointer drag or become an Undo step.
+      const edit = editGestureRef.current;
+      if (edit?.kind === 'resize' && edit.base === previous) {
+        edit.base = next;
+        edit.draft = edit.draft === previous ? next : merge(edit.draft);
+        setResizeDraft(edit.draft === next ? null : {board,base:next,items:edit.draft});
+      }
+      itemsRef.current = next;
+      setItems(next);
+      if (deliberate) markBoardEdit();
+    },
+  }), [playbackScope]);
+  useLayoutEffect(() => {
+    playbackSession.activate();
+    return () => playbackSession.retire();
+  },[playbackSession]);
+  async function syncPlayback() {
+    try {
+      return await playbackSession.flush() && workspaceLive.current && boardRef.current === board;
+    } catch {
+      showToast('Could not finish saving the preview. Try Save again.', 'err');
+      return false;
+    }
+  }
   useLayoutEffect(() => {
     if (compactEditor && editGestureRef.current) clearStageGestures();
   }, [compactEditor]);
@@ -1675,7 +1740,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   async function explicitCloudSave(targetBoard: BoardKey) {
     const review=cloudReview, password=cloudPassRef.current;
     if (!password || !review || review.board!==targetBoard || !review.backupOffered || cloudOperation.current) return;
-    const sourceItems = itemsRef.current.map(item => ({ ...item }));
+    const sourceItems = itemsRef.current.map(({playback: _localOnly, ...item}) => item);
     const before=itemsRef.current, canvas=canvasByBoardRef.current[targetBoard];
     const sourceSize=containingCanvas(targetBoard,canvas,sourceItems);
     if (!sourceSize) { showToast('These cards cannot fit on the largest canvas. Local data was kept.', 'err'); return; }
@@ -1932,12 +1997,18 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      const editing = isStageControl(event.target) || !!document.querySelector('dialog[open]');
-      const held = event.type === 'keydown';
-      if (event.code === 'Space' && (!held || !editing)) {
-        modifiersRef.current.space = held;
-        setSpaceHeld(held);
-        if (held) event.preventDefault();
+      if (event.code === 'Space') {
+        const held = event.type === 'keydown';
+        const video = isStageVideo(event.target);
+        // Own both edges of a pan shortcut, even if dragging moved focus off the video.
+        const ownsSpace = held
+          ? !document.querySelector('dialog[open]') && (video || !isStageControl(event.target))
+          : modifiersRef.current.space;
+        if (ownsSpace) {
+          event.preventDefault();
+          modifiersRef.current.space = held;
+          setSpaceHeld(held);
+        }
       }
       modifiersRef.current.ctrl = event.ctrlKey;
       setCtrlHeld(event.ctrlKey);
@@ -1960,7 +2031,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     };
   }, []);
 
-  async function addUrl(input: string, supplied?: AddLease) {
+  async function addUrl(input: string, supplied?: AddLease, drop?: StagePoint) {
     const url = boardExternalUrl(input);
     if (!url) { showToast('Paste a valid HTTP or HTTPS link without credentials.', 'err'); return; }
     const lease = supplied ?? beginBoardAdd();
@@ -1975,7 +2046,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
         ? cellsFromPxNoCrop((size ?? FALLBACK_IMG).w, (size ?? FALLBACK_IMG).h)
         : {gw:Math.ceil(TILE_IFRAME_W), gh:Math.ceil(TILE_IFRAME_H)};
       commitBoardAdd(lease, { id:uid(), url, kind, gx:0, gy:0, ...dimensions, approved:false,
-        natW:size?.w, natH:size?.h, natR:size ? size.w / size.h : undefined, board:boardRef.current });
+        natW:size?.w, natH:size?.h, natR:size ? size.w / size.h : undefined, board:boardRef.current }, drop);
     } catch {
       if (lease.current()) showToast('Could not add this link. The board was not changed.', 'err');
     } finally { lease.release(); }
@@ -2107,6 +2178,8 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   }
 
   async function projectCommand(command: ProjectCommand) {
+    if (['open','new-workspace','archive-project-workspaces','archive-workspace','delete-workspace'].includes(command.kind)
+      && !await syncPlayback()) return;
     const current = loadProjectCatalog(localStorage);
     const id = 'id' in command ? command.id : '';
     const workspace = current.workspaces.find(w => w.id === id);
@@ -2206,8 +2279,8 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     else if(workspaceLive.current)showToast('Could not update the project on this device.', 'err');
   }
 
-  function switchBoard(nextBoard: BoardKey) {
-    if (nextBoard === board) return;
+  async function switchBoard(nextBoard: BoardKey) {
+    if (nextBoard === board || !await syncPlayback()) return;
     clearStageGestures();
     setSelectedId(null);
     setActiveMediaId(null);
@@ -2228,14 +2301,16 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     setBoard(nextBoard);
   }
 
-  function saveBoardOnDevice() {
+  async function saveBoardOnDevice() {
+    if (!await syncPlayback()) return;
     const targetBoard=boardRef.current;
     const ok=saveBoard(targetBoard,itemsRef.current,projectId) && saveWorkspaceData('sb:canvas:'+targetBoard,
       JSON.stringify({version:2,...canvasByBoardRef.current[targetBoard]}));
     showToast(ok ? 'Saved on this device.' : 'Not saved. Download a recovery backup before closing this tab.',ok?'ok':'err');
   }
 
-  function lockHostedEditor() {
+  async function lockHostedEditor() {
+    if (!await syncPlayback()) return;
     if(!hosted||!onHostedLock||hostedOperation.current||backupOperation.current)return;
     const target=boardRef.current;
     if(!saveBoard(target,itemsRef.current,projectId)||!saveWorkspaceData('sb:canvas:'+target,
@@ -2247,6 +2322,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   }
 
   async function saveHostedWorkspace() {
+    if (!await syncPlayback()) return;
     if(!hosted||!hostedDraft||hostedOperation.current)return;
     hostedOperation.current=true;setHostedBusy(true);
     const target=boardRef.current,sampling=itemsRef.current;
@@ -2270,10 +2346,10 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
           return staged?{...item,url:'',mediaKey:staged}:{...item};
         })};
       }
-      const output=await buildHostedSave(boards,id=>idbGetBlob(id,mediaScope),blob=>{
+      const output=await buildHostedSave(boards,id=>idbGetBlob(id,mediaScope),(blob,frame)=>{
         if(!workspaceLive.current||!hostedDraft.isCurrent())throw new HostedRequestError('local_draft_conflict',409);
-        return hostedUpload(hosted,blob);
-      });
+        return hostedUpload(hosted,blob,frame);
+      },uploadCache.current,hostedDraft.latest());
       for(const key of HOSTED_BOARDS)for(let i=0;i<output[key].items.length;i++){
         const original=boards[key].items[i], saved=output[key].items[i];
         if(original.url.startsWith('idb://')&&saved.mediaKey)uploadCache.current.set(original.url,saved.mediaKey);
@@ -2287,7 +2363,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
         throw new HostedRequestError('uncertain_save',503);
       const unchanged=boardRef.current===target&&itemsRef.current===sampling
         &&canvasByBoardRef.current===canvases&&hostedDraft.version()===draftVersion;
-      const revisionSaved=hostedDraft.setRevision(workspace.revision,unchanged);
+      const revisionSaved=hostedDraft.setRevision(workspace.revision,unchanged,workspace);
       void onHostedRefresh?.().catch(()=>undefined);
       showToast(!revisionSaved?'Saved to cloud. The browser could not update the local draft revision. Download a recovery backup.'
         :unchanged?'Saved to the cloud workspace.':'Saved the earlier snapshot. Later edits still need to be saved.',revisionSaved?'ok':'err');
@@ -2332,7 +2408,9 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     }
     if (!await askEditor({ title: 'Delete this item?', detail: 'This will remove the item from the current board. You can Undo it.',
       accept: 'Delete item', danger: true })) return;
-    if (!workspaceLive.current || boardRef.current !== targetBoard || itemsRef.current.find(item => item.id === id) !== target) return;
+    const liveTarget = itemsRef.current.find(item => item.id === id);
+    if (!workspaceLive.current || boardRef.current !== targetBoard || !liveTarget || liveTarget.approved ||
+      liveTarget.url !== target.url || liveTarget.mediaKey !== target.mediaKey || liveTarget.version !== target.version) return;
     onActiveMediaChange(id, false);
     setItemsUndo(items => {
       const next = items.filter(item => item.id !== id);
@@ -2704,7 +2782,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
             <input ref={mediaFileInputRef} type="file" multiple accept="image/png,image/jpeg,image/gif,image/webp,image/avif,image/bmp,image/heic,image/heif,video/mp4,video/webm,video/ogg,video/quicktime" hidden onChange={event => {
               const input = event.currentTarget, files = Array.from(input.files ?? []);
               input.value = '';
-              void addMediaFiles(files);
+              void addBoardEntries(files);
             }} />
           </div>,
           [{ label: 'Paste link from clipboard', icon: <StyleboardIcon name="link" />, onSelect: pasteLinkFromClipboard }],
@@ -2734,6 +2812,21 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
         </div>
       </div>
 
+      {showAutoplayNotice && <div className="sb-autoplay-notice">
+        {autoplayPolicy.disabled
+          ? <CompactButton aria-label="Enable Autoplay" onClick={() => {
+              if (!autoplayPolicy.disableAll(false)) showToast('Autoplay enabled for this tab only.', 'err');
+            }}>Enable Autoplay</CompactButton>
+          : <Glass variant="regular" className="sb-autoplay-warning" data-glisse-refraction="off">
+              <span role="status">High load<span className="sb-autoplay-detail"> · Autoplay limited</span></span>
+              <CompactButton tint="#f4cb65" onClick={() => {
+                if (!autoplayPolicy.disableAll(true)) showToast('Autoplay turned off for this tab only.', 'err');
+              }}>Turn off all Autoplay</CompactButton>
+              <CompactButton aria-label="Dismiss Autoplay warning" icon={<StyleboardIcon name="x" />}
+                onClick={autoplayPolicy.dismiss} />
+            </Glass>}
+      </div>}
+
       {/* Keep the tablet artboard unmarked: actual Glisse controls use
           their local material without sampling the whole viewport. */}
       <div
@@ -2744,6 +2837,14 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
         tabIndex={0}
         role="region"
         aria-label="Artboard viewport"
+        onDragStartCapture={event => event.dataTransfer.setData(INTERNAL_BOARD_DRAG, '1')}
+        onDragEnter={handleBoardDrop}
+        onDragOver={handleBoardDrop}
+        onDrop={handleBoardDrop}
+        onDragLeave={event => {
+          if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)))
+            event.currentTarget.removeAttribute('data-drop-active');
+        }}
         onFocusCapture={event => {
           focusedTileRef.current = (event.target as HTMLElement).closest<HTMLElement>('[data-tile-id]')?.dataset.tileId ?? null;
         }}
@@ -2774,17 +2875,21 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
             {visibleTiles.map(it => {
               const { width, height } = getTileDisplayExtent(it);
               const isSelected = selectedId === it.id;
-              const screenTile = chromeFrame && (compactEditor || isSelected)
+              const screenTile = chromeFrame && (compactEditor || isSelected || effectiveMediaKind(it) !== 'image')
                 ? { ...worldToScreen(itemWorldRect(it), cam), width: width * scale, height: height * scale }
                 : null;
-              const approval = compactEditor && screenTile && chromeFrame
-                ? placeCompactApproval(screenTile, chromeFrame, board === 'styleboard' ? scale : 0)
+              const clippedPlayback = !!(screenTile && controlFrame && effectiveMediaKind(it) !== 'image' &&
+                (screenTile.x < controlFrame.x || screenTile.y < controlFrame.y ||
+                 screenTile.x + screenTile.width > controlFrame.x + controlFrame.width ||
+                 screenTile.y + screenTile.height > controlFrame.y + controlFrame.height));
+              const approval = compactEditor && screenTile && controlFrame
+                ? placeCompactApproval(screenTile, controlFrame, board === 'styleboard' ? scale : 0)
                 : null;
               return <Tile
                 key={it.id}
                 item={it}
                 mediaScope={mediaScope}
-                tileStorage={localStorage}
+                playbackSession={playbackSession}
                 displayWidth={width}
                 displayHeight={height}
                 spaceHeld={spaceHeld}
@@ -2799,12 +2904,15 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
                 inlineApproval={approval?.inline === true}
                 approvalX={approval?.anchor?.x}
                 approvalY={approval?.anchor?.y}
-                compactHud={!tileHudFits(width * scale, height * scale, board === 'styleboard' ? scale : 0)}
+                compactHud={!tileHudFits(width * scale, height * scale, board === 'styleboard' ? scale : 0,
+                  effectiveMediaKind(it) === 'site') || clippedPlayback}
+                videoScale={effectiveMediaKind(it) === 'video' ? scale : undefined}
                 canResize={Math.min(width, height) * scale >= TILE_RESIZE_MIN_SIDE}
-                compactHudAnchor={!compactEditor && isSelected && screenTile && chromeFrame
-                  ? placeCompactTileControls(screenTile, chromeFrame) : undefined}
+                compactHudAnchor={!compactEditor && isSelected && screenTile && controlFrame
+                  ? placeCompactTileControls(screenTile, controlFrame, effectiveMediaKind(it)) : undefined}
                 compactHudHostRef={compactHudHostRef}
                 notify={notifyTileAction}
+                autoplayAllowed={autoplayTileIds.has(it.id)}
                 mediaAllowed={mediaTileIds.has(it.id)}
                 localPreviewPool={localPreviewPool}
                 mediaActive={activeMediaId === it.id}
@@ -2821,7 +2929,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
         {items.length === 0 && (
           <div className="sb-board-empty-overlay pointer-events-none absolute inset-0 grid place-items-center">
             <div className="sb-empty">
-              <strong className="sb-empty-title sb-empty-keyboard">Paste an image or link to add your first item</strong>
+              <strong className="sb-empty-title sb-empty-keyboard">Drop or paste an image, video or link</strong>
               <strong className="sb-empty-title sb-empty-touch">This board is empty.</strong>
               <span><kbd className="sb-kbd">Ctrl/Cmd + V</kbd> Paste an image, image link, or video link</span>
               <span><kbd className="sb-kbd">Ctrl/Cmd + Z</kbd> Undo</span>
@@ -2989,12 +3097,12 @@ function visibleHudButtons(parent: HTMLElement) {
 }
 
 const Tile = React.memo(function Tile({
-  item, mediaScope, tileStorage, displayWidth, displayHeight, onDelete, onApprove, onMediaView, spaceHeld, ctrlHeld, isMoodboard,
+  item, mediaScope, playbackSession, displayWidth, displayHeight, onDelete, onApprove, onMediaView, spaceHeld, ctrlHeld, isMoodboard,
   selected, swapTarget, compactEditor, inlineApproval, approvalX, approvalY,
-  compactHud, canResize, compactHudAnchor, compactHudHostRef, notify,
-  mediaAllowed, localPreviewPool, mediaActive, onActiveMediaChange, onSelect, onStartResize, onStartSwap
+  compactHud: detachedHud, videoScale, canResize, compactHudAnchor, compactHudHostRef, notify,
+  mediaAllowed, autoplayAllowed, localPreviewPool, mediaActive, onActiveMediaChange, onSelect, onStartResize, onStartSwap
 }: {
-  item: SBItem; mediaScope?:string; tileStorage:WorkspaceStorage;
+  item: SBItem; mediaScope?:string; playbackSession:PlaybackSession;
   displayWidth: number;
   displayHeight: number;
   onDelete: (id:string)=>void;
@@ -3010,11 +3118,13 @@ const Tile = React.memo(function Tile({
   approvalX?: number;
   approvalY?: number;
   compactHud: boolean;
+  videoScale?: number;
   canResize: boolean;
   compactHudAnchor?: StageFrame;
   compactHudHostRef: React.RefObject<HTMLDivElement | null>;
   notify: (text: string, kind: 'ok' | 'err') => void;
   mediaAllowed: boolean;
+  autoplayAllowed: boolean;
   localPreviewPool: LocalMediaPreviewPool;
   mediaActive: boolean;
   onActiveMediaChange: (id: string, active: boolean) => void;
@@ -3028,6 +3138,7 @@ const Tile = React.memo(function Tile({
   const view = mediaDraft ?? item.mediaView ?? { zoom: 100, x: 0, y: 0 };
   const mediaZoom = view.zoom;
   const setMediaZoom = (change: (zoom: number) => number) => onMediaView(item.id, { ...view, zoom: change(mediaZoom) });
+  const [videoPlaying, setVideoPlaying] = useState(false);
   const [videoFailed, setVideoFailed] = useState(false);
   const [imageFailed, setImageFailed] = useState(false);
   const kind = effectiveMediaKind(item);
@@ -3058,6 +3169,15 @@ const Tile = React.memo(function Tile({
     }
   }, [selected, compactEditor]);
 
+  // A native transport button can keep Space entirely inside the browser's shadow UI.
+  // An inner control makes the host active without matching :focus. Keep ordinary video focus intact.
+  function releaseVideoControl(event: React.SyntheticEvent<HTMLVideoElement>) {
+    const video = event.currentTarget;
+    if (document.activeElement === video && !video.matches(':focus') && !document.fullscreenElement) {
+      rootRef.current?.focus({ preventScroll: true });
+    }
+  }
+
   function startTileSwap(event: React.PointerEvent<HTMLElement>, fromButton: boolean) {
     onStartSwap(event, item.id, fromButton, moving => {
       setDragMode(mode => moving ? 'move' : mode === 'move' ? null : 'move');
@@ -3066,6 +3186,7 @@ const Tile = React.memo(function Tile({
 
   const pendingLinkCopy = useRef<string | null>(null);
   const compactControlsRef = useRef<HTMLDivElement | null>(null);
+  const previewControlsRef = useRef<HTMLDivElement | null>(null);
   async function copyMedia() {
     const url = item.url;
     if(url===UNAVAILABLE_PROJECT_MEDIA){notify('The original is unavailable in this restored project.', 'err');return;}
@@ -3087,10 +3208,27 @@ const Tile = React.memo(function Tile({
     } else notify('Could not copy this media.', 'err');
   }
 
-  const scrollKey = `sb:iframeScroll:${item.url}`;
+  const playback = useTilePlayback({
+    session:playbackSession, card:item, kind, pool:localPreviewPool, root:rootRef, compact:compactEditor,
+    allowed:mediaAllowed && !mediaUnavailable, autoplayAllowed, active:mediaActive, source:resolvedSrc,
+    failed:videoFailed, markFailed:setVideoFailed, setActive:onActiveMediaChange, notify,
+    siteFrame:iframeRef, siteLoaded:loaded,
+  });
+  const { poster, siteLive, autoRunning } = playback;
+  const frameSrc = siteLive && externalHref ? siteFrameUrl(item.url,autoRunning) : undefined;
+  const posterImage = poster && <img className={`sb-playback-poster w-full h-full bg-black ${kind === 'video' ? 'object-contain' : 'object-cover'}`}
+    src={poster} alt="" draggable={false} loading="lazy" decoding="async" style={mediaTransform} />;
+  useLayoutEffect(() => {
+    if (kind === 'site') setLoaded(false);
+    return () => {
+      iframeScrollCleanupRef.current?.();
+      iframeScrollCleanupRef.current = null;
+    };
+  },[frameSrc, kind]);
 
   useLayoutEffect(() => {
     setLoaded(false);
+    setVideoPlaying(false);
     setVideoFailed(false);
     setImageFailed(false);
   }, [item.url, kind, mediaAllowed]);
@@ -3113,68 +3251,21 @@ const Tile = React.memo(function Tile({
     if (selected) localLease.current?.prioritize();
   }, [selected, item.url, item.natW, item.natH, kind, localMedia, mediaAllowed, localPreviewPool]);
 
-  function tryAttachScrollHandlers() {
-    const frame = iframeRef.current;
-    if (!frame) return () => {};
-
-    let win: Window | null = null;
-    let onScroll: ((e: Event) => void) | null = null;
-
-    // 1) Проверяем same-origin простым пробным доступом к document
-    try {
-      win = frame.contentWindow!;
-      // если к document доступа нет — бросит, уйдем в catch
-      void win.document;
-    } catch {
-      // cross-origin — ничего не вешаем, чтобы не падать потом на cleanup
-      return () => {};
-    }
-
-    // 2) Вешаем слушатель и сохраняем позицию
-    onScroll = () => {
-      try {
-        const pos = { x: win!.pageXOffset || 0, y: win!.pageYOffset || 0 };
-        tileStorage.setItem(scrollKey, JSON.stringify(pos));
-      } catch {
-        /* игнор */
-      }
-    };
-
-    try {
-      win.addEventListener("scroll", onScroll, { passive: true });
-      // восстановление скролла
-      const raw = tileStorage.getItem(scrollKey);
-      if (raw) {
-        const { x = 0, y = 0 } = JSON.parse(raw);
-        win.scrollTo(x, y);
-      }
-    } catch {
-      /* если addEventListener внезапно упал — просто молча уходим */
-    }
-
-    // 3) Безопасный detach — внутри try/catch
-    return () => {
-      try {
-        if (win && onScroll) win.removeEventListener("scroll", onScroll);
-      } catch {
-        /* игнор — на случай, если origin сменился */
-      }
-    };
-  }
-
-  useEffect(() => () => {
-    iframeScrollCleanupRef.current?.();
-    iframeScrollCleanupRef.current = null;
-  }, [item.url, mediaAllowed]);
-
   // деактивация при клике вне и по Esc
   useEffect(() => {
     if (!iframeActive) return;
+    const deactivate = () => {
+      const flush = playback.flushCapture.current;
+      if (flush) void flush().finally(() => onActiveMediaChange(item.id,false));
+      else onActiveMediaChange(item.id,false);
+    };
     const offClick = (e: MouseEvent) => {
-      if (!rootRef.current?.contains(e.target as Node)) onActiveMediaChange(item.id, false);
+      const target = e.target as Node;
+      if (!rootRef.current?.contains(target) && !compactControlsRef.current?.contains(target)
+        && !previewControlsRef.current?.contains(target)) deactivate();
     };
     const offEsc = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onActiveMediaChange(item.id, false);
+      if (e.key === "Escape") deactivate();
     };
     window.addEventListener("mousedown", offClick, true);
     window.addEventListener("keydown", offEsc);
@@ -3182,12 +3273,17 @@ const Tile = React.memo(function Tile({
       window.removeEventListener("mousedown", offClick, true);
       window.removeEventListener("keydown", offEsc);
     };
-  }, [iframeActive, item.id, onActiveMediaChange]);
+  }, [iframeActive, item.id, onActiveMediaChange, playback.flushCapture]);
 
   const left = item.gx * GRID;
   const top = item.gy * GRID;
   const width = displayWidth;
   const height = displayHeight;
+  const border = isMoodboard ? 0 : 2;
+  const videoHud = videoScale && !compactEditor && mediaAllowed && resolvedSrc && !mediaUnavailable && !videoFailed
+    ? videoHudGeometry(width - border, height - border, videoScale, view, TILE_HUD_INSET, TILE_HUD_BUTTON)
+    : null;
+  const compactHud = detachedHud || !!videoHud?.compact;
 
   useEffect(() => {
     if (!LOG.tileRender) return;
@@ -3269,8 +3365,10 @@ const Tile = React.memo(function Tile({
           <Button className="sb-tile-hud-button" size="md" icon={<StyleboardIcon name="zoomOut" />} aria-label="Zoom out media" data-tooltip="Zoom out media" disabled={mediaZoom === 50} onClick={() => setMediaZoom(value => Math.max(50, value - 10))} />
           <Button className="sb-tile-hud-button" size="md" icon={<StyleboardIcon name="zoomIn" />} aria-label="Zoom in media" data-tooltip="Zoom in media" disabled={mediaZoom === 300} onClick={() => setMediaZoom(value => Math.min(300, value + 10))} />
         </div>
-        <div className="sb-tile-hud sb-tile-hud-top-right" role="group" aria-label="Media reset"
+        <div className="sb-tile-hud sb-tile-hud-top-right" role="group" aria-label="Media settings"
           style={{ transform: 'scale(var(--tile-inverse-scale))', transformOrigin: 'top right' }}>
+          {kind !== 'image' && <PlaybackButtons playback={playback} videoPlaying={videoPlaying} isVideo={kind === 'video'}
+            detachedVideo={compactHud && kind === 'video' && !!resolvedSrc && !videoFailed} />}
           <Button className="sb-tile-hud-button" size="md" icon={<StyleboardIcon name="reset" />} aria-label="Reset media view" data-tooltip="Reset media view" disabled={view.zoom === 100 && view.x === 0 && view.y === 0} onClick={() => onMediaView(item.id, { zoom: 100, x: 0, y: 0 })} />
         </div>
         <div className="sb-tile-hud sb-tile-hud-bottom-left" role="group" aria-label="Media movement"
@@ -3295,6 +3393,8 @@ const Tile = React.memo(function Tile({
       ref={rootRef}
       onPointerEnter={event => setHovered(event.pointerType !== 'touch')}
       onPointerLeave={() => setHovered(false)}
+      data-playback-kind={kind}
+      data-recording={playback.capture !== 'idle' || undefined}
       data-selected={selected}
       data-tile-id={item.id}
       data-approved={item.approved ? "true" : undefined}
@@ -3304,8 +3404,20 @@ const Tile = React.memo(function Tile({
       aria-label={`${kind} tile`}
       onFocus={() => onSelect(item.id)}
       onPointerDownCapture={event => { if (event.pointerType !== 'touch' && event.button === 0 && !spaceHeld && !ctrlHeld) onSelect(item.id); }}
-      onDoubleClick={event => { if (!moveMode && !panMode && kind === "site" && !(event.target as Element).closest('.sb-tile-hud')) onActiveMediaChange(item.id, !iframeActive); }}
+      aria-description={kind === 'image' ? undefined
+        : compactEditor ? 'Double tap for the preview action.' : 'Press P for the preview action.'}
+      onDoubleClick={event => {
+        if (moveMode || panMode || (event.target as Element).closest('.sb-tile-hud,a,button')) return;
+        if (compactEditor && kind !== 'image') playback.preview();
+        else if (kind === 'site') onActiveMediaChange(item.id,!iframeActive);
+      }}
       onKeyDown={event => {
+        if (kind !== 'image' && event.target === event.currentTarget && !event.ctrlKey && !event.metaKey &&
+          (event.key === 'p' || (compactEditor && event.key === 'Enter'))) {
+          event.preventDefault();
+          playback.preview();
+          return;
+        }
         if (event.key === 'Tab' && !event.shiftKey && event.target === event.currentTarget && (approvalPortal || (!compactEditor && compactHud && selected))) {
           const first = compactControlsRef.current && visibleHudButtons(compactControlsRef.current)[0];
           if (first) { event.preventDefault(); first.focus({ preventScroll: true }); }
@@ -3315,7 +3427,7 @@ const Tile = React.memo(function Tile({
           onActiveMediaChange(item.id, !iframeActive);
         }
       }}
-      style={{ left, top, width, height }}
+      style={{ left, top, width, height, '--sb-video-inset': videoHud?.bottom } as React.CSSProperties}
       className={
         "group absolute overflow-hidden " +
         (isMoodboard
@@ -3345,14 +3457,27 @@ const Tile = React.memo(function Tile({
           </div>, compactHudHostRef.current, item.id)
         : (selected || hovered) && hudControls }
 
+      {kind !== 'image' && <>
+        <input ref={playback.stillInput} hidden type="file" accept="image/jpeg,image/png,image/webp"
+          aria-label={kind === 'video' ? 'Video preview image' : 'Site preview image'} onChange={event => {
+            const file = event.currentTarget.files?.[0];
+            event.currentTarget.value = '';
+            if (file) playback.importStill(file);
+          }} />
+        {compactEditor && selected && compactHudHostRef.current && createPortal(
+          <div ref={previewControlsRef} className="sb-compact-preview-actions" role="group"
+            aria-label={kind === 'video' ? 'Video playback controls' : 'Site preview controls'}>
+            <PlaybackButtons playback={playback} isVideo={kind === 'video'} compact />
+          </div>, compactHudHostRef.current)}
+      </>}
       <div className="w-full h-full relative">
-        {!mediaAllowed ? (
+        {!mediaAllowed ? posterImage || (
           <div className="sb-media-placeholder h-full w-full grid place-items-center overflow-hidden bg-neutral-900 px-2 text-center text-sm text-neutral-300">
             {kind === 'site' ? contentLink || 'Double-click or press Enter to open' : kind === 'video' ? 'Select to load video' : 'Select to load image'}
           </div>
         ) : <>
-        {!loaded && (kind === 'image' || (kind === 'site' && iframeActive && externalHref)) && !imageUnavailable && <Skeleton animate={selected || mediaActive} />}
-        <div className={`sb-tile-media ${loaded || kind === 'video' || imageUnavailable || (kind === 'site' && (!iframeActive || !externalHref)) ? "opacity-100" : "opacity-0"} transition-opacity duration-300 w-full h-full`}>
+        {!loaded && (kind === 'image' || (kind === 'site' && siteLive && externalHref)) && !imageUnavailable && <Skeleton animate={selected || mediaActive} />}
+        <div className={`sb-tile-media ${loaded || kind === 'video' || imageUnavailable || (kind === 'site' && (!siteLive || !externalHref)) ? "opacity-100" : "opacity-0"} transition-opacity duration-300 w-full h-full`}>
           {kind === "image" ? (
             imageUnavailable ? (
               <div className="sb-media-placeholder h-full w-full grid place-items-center bg-neutral-900 text-neutral-300">{contentLink || 'Image unavailable'}</div>
@@ -3370,35 +3495,41 @@ const Tile = React.memo(function Tile({
             />
           ) : kind === "video" ? (
             <div className="relative h-full w-full bg-black">
-              {mediaUnavailable || videoFailed ? <div className="sb-media-placeholder h-full grid place-items-center">{contentLink || 'Video unavailable'}</div>
-                : resolvedSrc && <video key={resolvedSrc} src={resolvedSrc} controls autoPlay={false} playsInline preload="none" className="h-full w-full object-contain" style={mediaTransform}
-                onPlay={() => onActiveMediaChange(item.id, true)}
-                onPause={() => onActiveMediaChange(item.id, false)}
+              {mediaUnavailable || videoFailed ? posterImage || <div className="sb-media-placeholder h-full grid place-items-center">{contentLink || 'Video unavailable'}</div>
+                : resolvedSrc ? <video key={`${resolvedSrc}:${playback.previewVersion}`} ref={playback.video} crossOrigin="anonymous" src={resolvedSrc}
+                poster={poster} controls playsInline preload="none" className="h-full w-full object-contain"
+                style={{ ...mediaTransform, pointerEvents: spaceHeld ? 'none' : undefined }}
+                onFocus={releaseVideoControl}
+                onPlay={event => { releaseVideoControl(event); setVideoPlaying(true); if (!autoRunning) onActiveMediaChange(item.id, true); }}
+                onPause={event => { releaseVideoControl(event); setVideoPlaying(false); onActiveMediaChange(item.id, false); }}
+                onSeeked={releaseVideoControl}
                 onEnded={() => onActiveMediaChange(item.id, false)}
-                onError={() => { setVideoFailed(true); onActiveMediaChange(item.id, false); }}
-              />}
+              /> : posterImage}
             </div>
           ) : (
             <div className="absolute inset-x-0 top-[4px] bottom-[4px]">
-              {iframeActive && externalHref ? <iframe
+              {frameSrc ? <iframe
                 key={item.url}
                 ref={iframeRef}
-                src={siteFrameUrl(item.url)}
+                src={frameSrc}
+                allow={autoRunning && /^https:\/\/(www\.youtube-nocookie\.com|player\.vimeo\.com)\//.test(frameSrc) ? 'autoplay' : undefined}
                 title={item.url}
                 referrerPolicy="no-referrer"
                 sandbox="allow-scripts allow-forms allow-popups"
                 loading="lazy"
                 className="w-full h-full bg-black"
                 style={{
-                  ...mediaTransform,
+                  ...mediaTransform, isolation:'isolate', transformStyle:'flat',
                   pointerEvents: (iframeActive && !moveMode && !panMode && !spaceHeld && !ctrlHeld && !matchMedia('(pointer: coarse)').matches) ? 'auto' : 'none'
                 }}
                 onLoad={() => {
                   setLoaded(true);
                   iframeScrollCleanupRef.current?.();
-                  iframeScrollCleanupRef.current = tryAttachScrollHandlers();
+                  iframeScrollCleanupRef.current = iframeRef.current && attachSiteScroll(iframeRef.current, item.playback, position => {
+                    void playbackSession.update(item,position);
+                  });
                 }}
-              /> : <div className="sb-media-placeholder h-full grid place-items-center px-2 text-center">
+              /> : posterImage || <div className="sb-media-placeholder h-full grid place-items-center px-2 text-center">
                 {contentLink || (externalHref ? 'Double-click or press Enter to preview this site.' : 'Site link unavailable.')}
               </div>}
             </div>

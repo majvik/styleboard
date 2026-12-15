@@ -1,3 +1,4 @@
+import {playbackFields} from '../src/media-playback.ts';
 import * as HOSTED from '../src/hosted-workspace.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -69,9 +70,9 @@ test('legacy over-limit boards are preserved and Undo may safely restore actual 
   const legacy=Array.from({length:105},(_,i)=>card(String(i)));
   const itemsRef={current:legacy.slice(0,104)};
   assert.equal(makeBoardAddLimiter()('moodboard',()=>itemsRef.current.length,()=>true),null);
-  const undo=app.slice(app.indexOf('  function undoLast()'),app.indexOf('  function redoLast()'));
+  const undo=app.slice(app.indexOf('  function restorePlayback('),app.indexOf('  function redoLast()'));
   const restored=runInNewContext(compile(undo+'\nundoLast;'),{
-    itemsRef, historyRef:{current:[{items:legacy,canvas:{w:3840,h:2160}}]}, redoRef:{current:[]},
+    playbackFields,itemsRef, historyRef:{current:[{items:legacy,canvas:{w:3840,h:2160}}]}, redoRef:{current:[]},
     boardRef:{current:'moodboard'}, markBoardEdit(){}, cloneSnap:items=>({items}), setBoardCanvas(){},setItems(){},
   });
   restored();

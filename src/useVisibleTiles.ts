@@ -4,11 +4,12 @@ import {
   ViewportTileIndex, type ArtboardEdgeProjection, type OverviewRect, type Point, type WorldRect,
 } from './viewport-engine';
 import {
-  collectTileMediaBudget,
+  planTileMedia,
   type TileMediaBounds,
   type TileMediaCamera,
   type TileMediaKind,
 } from './tile-media';
+import { useMediaPressure } from './useMediaPressure';
 
 export function useVisibleTiles<T extends TileMediaBounds>(
   items: T[], camera: TileMediaCamera, cell: number, container: RefObject<HTMLDivElement>,
@@ -79,11 +80,12 @@ export function useVisibleTiles<T extends TileMediaBounds>(
     contentBounds: x === undefined || y === undefined || width === undefined || height === undefined
       ? undefined : { x, y, width, height },
   }), [scale, tx, ty, cell, viewport, selectedId, activeMediaId, sceneKey, displayEdgeKey, showApproval, x, y, width, height]);
+  const previousAutoplay = useRef<ReadonlySet<string>>();
   const previousScene = useRef<{
     detail: T[];
     overview: OverviewRect[];
     detailIds: ReadonlySet<string>;
-    mediaTileIds: ReadonlySet<string>;
+    plan?: ReturnType<typeof planTileMedia>;
     options: typeof options;
   } | null>(null);
   const scene = useMemo(() => {
@@ -103,15 +105,19 @@ export function useVisibleTiles<T extends TileMediaBounds>(
       originals.set(item.id, item);
       return tileForDisplayMedia(item, cell, displayEdge);
     }) : next.detail;
-    const mediaTileIds = getMediaKind
-      ? collectTileMediaBudget(mediaTiles, options.camera, cell, viewport,
-        item => getMediaKind(originals?.get(item.id) ?? item), selectedId, activeMediaId)
-      : detailIds;
-    return { ...next, detailIds, mediaTileIds, options };
+    const plan = getMediaKind && planTileMedia(mediaTiles, options.camera, cell, viewport,
+      item => getMediaKind(originals?.get(item.id) ?? item), selectedId, activeMediaId,
+      previous?.options.sceneKey === options.sceneKey ? previousAutoplay.current : undefined);
+    return { ...next, detailIds, plan, options };
   }, [index, indexIsCurrent, options, getMediaKind, cell, viewport, selectedId, activeMediaId, displayEdge]);
+  const pressure = useMediaPressure(scene?.plan?.hasDemand ?? false);
+  const budget = useMemo(() => scene?.plan?.allocate(pressure.level), [scene, pressure.level]);
   useLayoutEffect(() => {
-    if (scene && indexIsCurrent) previousScene.current = scene;
-  }, [indexIsCurrent, scene]);
+    if (scene && indexIsCurrent) {
+      previousScene.current = scene;
+      previousAutoplay.current = budget?.autoplayTileIds;
+    }
+  }, [indexIsCurrent, scene, budget]);
 
   const pickTileAt = useCallback((point: Point) => scene ? index.pick(point, options) : undefined,
     [scene, index, options]);
@@ -119,7 +125,12 @@ export function useVisibleTiles<T extends TileMediaBounds>(
   return {
     visibleTiles: scene?.detail ?? [],
     viewport,
-    mediaTileIds: scene?.mediaTileIds ?? new Set<string>(),
+    mediaTileIds: budget?.mediaTileIds ?? scene?.detailIds ?? new Set<string>(),
+    autoplayTileIds: budget?.autoplayTileIds ?? new Set<string>(),
+    autoplayPolicy: {
+      ...pressure,
+      showNotice: pressure.disabled || (!!budget?.throttled && !pressure.dismissed),
+    },
     overviewRects: scene?.overview ?? [],
     getTileDisplayExtent,
     pickTileAt,

@@ -1,4 +1,4 @@
-import { UNAVAILABLE_PROJECT_MEDIA } from './hosted-workspace.ts';
+import { UNAVAILABLE_PROJECT_MEDIA,playbackFields } from './hosted-workspace.ts';
 import { makeExportZip } from './export-zip';
 import { validCanvasSize, type CanvasBoard, type CanvasSize } from './editor-artboard';
 import {
@@ -30,6 +30,7 @@ export type BackupTile = {
   gx: number; gy: number; gw: number; gh: number; approved: boolean;
   natW?: number; natH?: number; natR?: number;
   mediaView?: { zoom: number; x: number; y: number }; board?: CanvasBoard;
+  playback?: ReturnType<typeof playbackFields>;
 };
 type WorkspaceSource = {
   id: string; name: string; pinned: boolean; archived: boolean; editedAt: number | null; openedAt?: number;
@@ -154,6 +155,9 @@ function normalizeProject(value: unknown, validateRef: ReferenceCheck): BackupPr
           const view = record(tile.mediaView);
           clean.mediaView = { zoom: bounded(view.zoom, 50, 300), x: bounded(view.x, -100, 100, false), y: bounded(view.y, -100, 100, false) };
         }
+        // External backups carry positions and autoplay, never owner frame capabilities.
+        const playback = playbackFields(tile.playback);
+        if (kind !== 'image' && playback) clean.playback = playback;
         return clean;
       });
       return { canvas, items };

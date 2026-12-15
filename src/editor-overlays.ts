@@ -20,11 +20,29 @@ export function frameBetweenChrome(stage: EditorRect, topPanel?: EditorRect, bot
   return { x: edge, y: top, width: Math.max(0, width - 2 * edge), height: bottom - top };
 }
 
+/**
+ * The native bar scales with the video; the tile buttons stay in screen pixels.
+ * Chromium's 24px timeline sits below a 48px button row (64px over 1440px).
+ * Project those player-local bounds through the media crop and board camera.
+ */
+export function videoHudGeometry(width: number, height: number, scale: number,
+  view: { zoom: number; x: number; y: number }, inset: number, button: number) {
+  const zoom = view.zoom / 100;
+  const screenHeight = height * scale;
+  const barBottom = screenHeight * ((1 - zoom) / 2 - view.y / 100);
+  const barTop = barBottom + (width > 1440 ? 88 : 72) * zoom * scale;
+  const visible = Math.abs(view.x / 100) < (1 + zoom) / 2 && barTop > 0 && barBottom < screenHeight;
+  // Leave the corners alone when a pan/zoom has moved the controls clear of them.
+  const bottom = visible && barBottom < inset + button ? Math.max(inset, barTop) : inset;
+  const overlapsTop = visible && barBottom < screenHeight - inset && barTop > screenHeight - inset - button;
+  return { bottom, compact: overlapsTop || screenHeight < inset + 2 * button + bottom };
+}
+
 /** Keep all original action groups usable in screen pixels, independent of world zoom. */
-export function placeCompactTileControls(tile: StageFrame, frame: StageFrame): StageFrame {
+export function placeCompactTileControls(tile: StageFrame, frame: StageFrame, media: "image" | "site" | "video" = "image"): StageFrame {
   const width = Math.min(322, frame.width);
   // 32px buttons, 6px inner gaps, 8px group gaps, 6px side padding.
-  const groups = [70, 32, 70, 108];
+  const groups = [70, media === "video" ? 146 : media === "site" ? 108 : 32, 70, 108];
   let rows = 1;
   let used = 0;
   for (const group of groups) {

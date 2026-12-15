@@ -23,8 +23,8 @@ for (let frame = 0; frame < 210; frame++) {
   const loaded = collectTileMediaBudget(scene.detail, camera, cell, viewport, item => item.kind, null);
   if (frame >= 30) samples.push(performance.now() - time);
   assert.ok(scene.detail.length + scene.overview.length <= count);
-  assert.ok(loaded.size <= 68);
-  assert.ok(scene.detail.every(item => item.kind !== 'video' || !loaded.has(item.id)));
+  assert.ok(loaded.size <= 70);
+  assert.ok(scene.detail.filter(item => item.kind === 'video' && loaded.has(item.id)).length <= 2);
 }
 samples.sort((a, b) => a - b);
 console.log(JSON.stringify({
