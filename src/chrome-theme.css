@@ -1,0 +1,27 @@
+/* Geometry and semantic ink shared by the app chrome; the underlying
+   material, states and themes come from the installed Glisse components. */
+:where(:root, [data-theme]) {
+  --sb-approved-color: #10b981;
+  --sb-focus-ink: var(--lg-ring, currentColor);
+  --sb-danger-ink: color-mix(in srgb, var(--lg-destructive) 65%, var(--lg-foreground));
+}
+:where(.sb-app, .sb-access-page, .sb-review-page, .sb-share-viewer, .sb-project-action-popup)
+  :is(button, a[href], summary) {
+  -webkit-tap-highlight-color: transparent;
+}
+:where(.sb-app, .sb-access-page, .sb-review-page, .sb-share-viewer, .sb-project-action-popup)
+  :is(button, a[href], summary):focus:not(:focus-visible) {
+  outline: none;
+}
+:where(.sb-app, .sb-access-page, .sb-review-page, .sb-share-viewer, .sb-project-action-popup)
+  :is(button, a[href], summary):focus-visible,
+label:has(input[type="file"]:focus-visible) {
+  outline: 2px solid var(--sb-focus-ink);
+  outline-offset: var(--sb-control-focus-offset, -2px);
+}
+.sb-compact-glisse { --sb-control-focus-offset: -3px; }
+.sb-or-guide a { --sb-control-focus-offset: 1px; }
+@media (forced-colors: active) {
+  :where(:root, [data-theme]) { --sb-focus-ink: Highlight; }
+  .sb-compact-glisse.lg-segmented .lg-tab[aria-checked="true"]:focus-visible { outline-color: HighlightText; }
+}

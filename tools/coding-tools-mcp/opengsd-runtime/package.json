@@ -1,0 +1,7 @@
+{
+  "name": "coding-tools-opengsd-runtime",
+  "version": "1.0.0",
+  "private": true,
+  "engines": { "node": ">=24" },
+  "dependencies": { "@opengsd/gsd-core": "1.24.0" }
+}

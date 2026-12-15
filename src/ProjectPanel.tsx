@@ -1,18 +1,21 @@
 import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { Glass } from 'glisse';
 import { Archive, ArrowRight, ChevronDown, ChevronRight, Folder, FolderOpen, FolderPlus,
-  Link, MoreHorizontal, Pencil, Pin, RotateCcw, Search, Settings, SquarePen, Trash2, X } from 'lucide-react';
-import { SHARED_PROJECT, recentWorkspaces, workspaceActivity, type Project, type ProjectCatalog, type Workspace } from './projects';
+  Eye, EyeOff, Link, MoreHorizontal, Pencil, Pin, RotateCcw, Search, Settings, SquarePen, Trash2, X } from 'lucide-react';
+import { SHARED_PROJECT, recentWorkspaces, type Project, type ProjectCatalog, type Workspace } from './projects';
 import './project-panel.css';
 
 type WorkspaceAction = 'open' | 'rename-workspace' | 'pin-workspace' | 'archive-workspace' | 'restore-workspace' | 'delete-workspace';
 type FolderAction = 'share-project' | 'rename-project' | 'pin-project' | 'archive-project-workspaces' | 'remove-project';
 export type ProjectCommand = { kind: 'new-project' }
   | { kind: 'new-workspace'; projectId: string | null }
-  | { kind: WorkspaceAction; id: string }
+  | { kind: WorkspaceAction | 'share-workspace' | 'stop-sharing-workspace'; id: string }
   | { kind: 'move-workspace'; id: string; projectId: string | null }
   | { kind: FolderAction; id: string };
 type OpenMenu = { row: string; id: string; kind: 'project' | 'workspace'; anchor: HTMLButtonElement; moving?: boolean };
+/** Provided by the owner/controller after checking the share status on the service. */
+export type WorkspaceSharing = { state: 'active'; expiresAt: number } | { state: 'inactive' | 'checking' };
 
 const recentKey = 'sb:projects:recent-collapsed';
 let rememberedFolders: Record<string, boolean> = {};
@@ -29,10 +32,12 @@ function shortTime(stamp: number) {
 }
 const byEdit = (a: Workspace, b: Workspace) => (b.editedAt ?? 0) - (a.editedAt ?? 0) || a.name.localeCompare(b.name) || a.id.localeCompare(b.id);
 
-export function ProjectPanel({ catalog, onCommand, onClose }: {
+export function ProjectPanel({ catalog, onCommand, onClose, canCommand, workspaceSharing }: {
   catalog: ProjectCatalog; onCommand: (command: ProjectCommand) => void; onClose: () => void;
+  canCommand?: (command: ProjectCommand) => boolean;
+  workspaceSharing?: Readonly<Record<string, WorkspaceSharing | undefined>>;
 }) {
-  const panel = useRef<HTMLElement>(null);
+  const panel = useRef<HTMLDivElement>(null);
   const popup = useRef<HTMLDivElement>(null);
   const searchInput = useRef<HTMLInputElement>(null);
   const searchButton = useRef<HTMLButtonElement>(null);
@@ -45,6 +50,16 @@ export function ProjectPanel({ catalog, onCommand, onClose }: {
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [folders, setFolders] = useState<Record<string, boolean>>(() => rememberedFolders);
   const [projectsExpanded, setProjectsExpanded] = useState(true);
+  const [clock, setClock] = useState(() => Date.now());
+  // Repaint only on expiry; no polling here. The data owner refreshes server state.
+  useEffect(() => {
+    const now = Date.now();
+    const next = Math.min(Infinity, ...Object.values(workspaceSharing ?? {}).flatMap(status =>
+      status?.state === 'active' && Number.isFinite(status.expiresAt) && status.expiresAt > now ? [status.expiresAt] : []));
+    if (!Number.isFinite(next)) return;
+    const timer = window.setTimeout(() => setClock(Date.now()), Math.min(2_147_483_647, next - now + 5));
+    return () => window.clearTimeout(timer);
+  }, [clock, workspaceSharing]);
   const active = catalog.workspaces.find(w => w.id === catalog.active);
   const all = [...catalog.workspaces].sort(byEdit);
   const query = searchText.trim().toLocaleLowerCase();
@@ -101,47 +116,78 @@ export function ProjectPanel({ catalog, onCommand, onClose }: {
     setMenu(null);
     menu.anchor.focus({ preventScroll: true });
   };
-  const act = (command: ProjectCommand) => { dismissMenu(); onCommand(command); };
+  const allows = (command: ProjectCommand) => canCommand?.(command)
+    ?? (command.kind !== 'share-workspace' && command.kind !== 'stop-sharing-workspace');
+  const act = (command: ProjectCommand) => {
+    if (!allows(command)) return;
+    dismissMenu(); onCommand(command);
+  };
   const trigger = (e: MouseEvent<HTMLButtonElement>, row: string, id: string, kind: OpenMenu['kind']) => {
     if (menu?.row === row) dismissMenu(); else setMenu({ row, id, kind, anchor: e.currentTarget });
   };
   const iconButton = (label: string, icon: ReactNode, click: () => void) =>
     <button className="sb-project-icon" type="button" aria-label={label} data-tooltip={label} onClick={click}>{icon}</button>;
+  const commandIcon = (command: ProjectCommand, label: string, icon: ReactNode) =>
+    allows(command) ? iconButton(label, icon, () => act(command)) : null;
+  const workspaceMoveTargets = (w: Workspace) => [
+    ...projects.filter(p => p.id !== w.projectId).map(p => ({ id: p.id, name: p.name })),
+    ...(w.projectId === null ? [] : [{ id: null, name: 'No project' }]),
+  ].filter(p => allows({ kind: 'move-workspace', id: w.id, projectId: p.id }));
+  const isShared = (w: Workspace) => {
+    const status = workspaceSharing?.[w.id];
+    return status?.state === 'active' && Number.isFinite(status.expiresAt) && status.expiresAt > Math.max(Date.now(), clock);
+  };
+  const shareCommand = (w: Workspace): ProjectCommand | null => {
+    const status = workspaceSharing?.[w.id];
+    if (!status || status.state === 'checking' || w.archived) return null;
+    const command = { kind: isShared(w) ? 'stop-sharing-workspace' : 'share-workspace', id: w.id } as const;
+    return allows(command) ? command : null;
+  };
+  const workspaceHasMenu = (w: Workspace) => !!shareCommand(w)
+    || allows({ kind: 'rename-workspace', id: w.id })
+    || (!w.archived && allows({ kind: 'pin-workspace', id: w.id }))
+    || workspaceMoveTargets(w).length > 0
+    || (w.id !== SHARED_PROJECT && (allows({ kind: w.archived ? 'restore-workspace' : 'archive-workspace', id: w.id })
+      || allows({ kind: 'delete-workspace', id: w.id })));
 
   function row(w: Workspace, group: string) {
     const key = group + ':' + w.id;
-    const time = group === 'recent' ? workspaceActivity(w) : w.editedAt;
-    const stamp = time ? new Date(time) : null;
-    const stampLabel = stamp ? (group === 'recent' && (w.openedAt ?? 0) > (w.editedAt ?? 0) ? 'Opened ' : 'Edited ') + fullTime.format(stamp) : undefined;
+    const stamp = typeof w.editedAt === 'number' && Number.isFinite(w.editedAt) && w.editedAt > 0 ? new Date(w.editedAt) : null;
+    const stampLabel = stamp && Number.isFinite(stamp.valueOf()) ? 'Edited ' + fullTime.format(stamp) : undefined;
     const selected = catalog.active === w.id && group !== 'pinned' && group !== 'recent';
-    const workspaceLabel = w.archived ? 'Restore ' + w.name : w.name;
-    const showActions = (anchor: HTMLButtonElement) => setMenu({ row: key, id: w.id, kind: 'workspace', anchor });
+    const shared = isShared(w);
+    const workspaceLabel = (w.archived ? 'Restore ' + w.name : w.name) + (shared ? ', actively shared' : '');
+    const pick = { kind: w.archived ? 'restore-workspace' : 'open', id: w.id } as const;
+    const showMenu = workspaceHasMenu(w);
+    const showActions = (anchor: HTMLButtonElement) => { if (showMenu) setMenu({ row: key, id: w.id, kind: 'workspace', anchor }); };
     return <li className="sb-project-row sb-project-thread" key={key} data-group={group} data-active={selected || undefined}
       data-menu-open={menu?.row === key || undefined}
       onContextMenu={e => {
-        const anchor = e.currentTarget.querySelector<HTMLButtonElement>('.sb-project-pick');
-        if (anchor) { e.preventDefault(); showActions(anchor); }
+        const anchor = e.currentTarget.querySelector<HTMLButtonElement>('.sb-project-workspace-more');
+        if (anchor && showMenu) { e.preventDefault(); showActions(anchor); }
       }}>
-      <button type="button" className="sb-project-pick" aria-label={workspaceLabel} data-workspace-id={w.id}
-        aria-current={selected ? 'true' : undefined} data-tooltip={stampLabel}
+      <button type="button" className="sb-project-pick sb-project-workspace-pick" aria-label={workspaceLabel} data-workspace-id={w.id}
+        aria-current={selected ? 'true' : undefined} disabled={!allows(pick)}
         onKeyDown={e => {
-          if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+          if (showMenu && (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10'))) {
             e.preventDefault(); e.stopPropagation(); showActions(e.currentTarget);
           }
         }}
-        onClick={() => act({ kind: w.archived ? 'restore-workspace' : 'open', id: w.id })}>
+        onClick={() => act(pick)}>
+        {shared && <span className="sb-project-share-mark" aria-hidden="true" data-tooltip="Actively shared"><Eye size={15} /></span>}
         <span>{w.name}</span>
       </button>
-      {stamp && <time dateTime={stamp.toISOString()} data-tooltip={stampLabel}>{shortTime(stamp.valueOf())}</time>}
+      {stampLabel && stamp && <time dateTime={stamp.toISOString()} data-tooltip={stampLabel} aria-label={stampLabel}>{shortTime(stamp.valueOf())}</time>}
       <div className="sb-project-thread-actions sb-project-row-action">
-        <button className="sb-project-icon sb-project-workspace-more" type="button" aria-label={'Actions for ' + w.name}
+        {showMenu && <button className="sb-project-icon sb-project-workspace-more" type="button" aria-label={'Actions for ' + w.name}
           data-tooltip="Workspace actions" aria-expanded={menu?.row === key}
-          onClick={e => trigger(e, key, w.id, 'workspace')}><MoreHorizontal size={14} /></button>
-        {!w.archived && iconButton(w.pinned ? 'Unpin workspace' : 'Pin workspace', <Pin size={14} />,
-          () => act({ kind: 'pin-workspace', id: w.id }))}
+          aria-controls={menu?.row === key ? 'sb-project-action-popup' : undefined}
+          onClick={e => trigger(e, key, w.id, 'workspace')}><MoreHorizontal size={14} /></button>}
+        {!w.archived && commandIcon({ kind: 'pin-workspace', id: w.id },
+          w.pinned ? 'Unpin workspace' : 'Pin workspace', <Pin size={14} />)}
         {w.id !== SHARED_PROJECT && (w.archived
-          ? iconButton('Restore workspace', <RotateCcw size={14} />, () => act({ kind: 'restore-workspace', id: w.id }))
-          : iconButton('Archive workspace', <Archive size={14} />, () => act({ kind: 'archive-workspace', id: w.id })))}
+          ? commandIcon({ kind: 'restore-workspace', id: w.id }, 'Restore workspace', <RotateCcw size={14} />)
+          : commandIcon({ kind: 'archive-workspace', id: w.id }, 'Archive workspace', <Archive size={14} />))}
       </div>
     </li>;
   }
@@ -150,6 +196,8 @@ export function ProjectPanel({ catalog, onCommand, onClose }: {
     const key = (shortcut ? 'shortcut:' : 'project:') + p.id;
     const children = projectMatches.get(p.id) ?? [];
     const expanded = !!query || (folders[p.id] ?? active?.projectId === p.id);
+    const folderMenu = (['pin-project', 'share-project', 'rename-project'] as const)
+      .some(kind => allows({ kind, id: p.id }));
     return <li className="sb-project-folder" key={key}>
       <div className="sb-project-row" data-menu-open={menu?.row === key || undefined}>
         <button type="button" className="sb-project-pick" aria-expanded={shortcut ? undefined : expanded}
@@ -167,14 +215,14 @@ export function ProjectPanel({ catalog, onCommand, onClose }: {
           <span>{p.name}</span>
         </button>
         {shortcut && <div className="sb-project-folder-actions sb-project-row-action">
-          {iconButton('Unpin project', <Pin size={14} />, () => act({ kind: 'pin-project', id: p.id }))}
+          {commandIcon({ kind: 'pin-project', id: p.id }, 'Unpin project', <Pin size={14} />)}
         </div>}
         {!shortcut && <div className="sb-project-folder-actions sb-project-row-action">
-          <button type="button" className="sb-project-icon" aria-label={'Actions for project ' + p.name}
+          {folderMenu && <button type="button" className="sb-project-icon" aria-label={'Actions for project ' + p.name}
             data-tooltip="Project actions" aria-expanded={menu?.row === key}
             aria-controls={menu?.row === key ? 'sb-project-action-popup' : undefined}
-            onClick={e => trigger(e, key, p.id, 'project')}><MoreHorizontal size={14} /></button>
-          {iconButton('New workspace in ' + p.name, <SquarePen size={14} />, () => act({ kind: 'new-workspace', projectId: p.id }))}
+            onClick={e => trigger(e, key, p.id, 'project')}><MoreHorizontal size={14} /></button>}
+          {commandIcon({ kind: 'new-workspace', projectId: p.id }, 'New workspace in ' + p.name, <SquarePen size={14} />)}
         </div>}
       </div>
       {!shortcut && <ul id={'sb-project-children-' + p.id} className="sb-project-children" hidden={!expanded}>
@@ -187,11 +235,15 @@ export function ProjectPanel({ catalog, onCommand, onClose }: {
   const menuProject = menu?.kind === 'project' ? projects.find(p => p.id === menu.id) : undefined;
   const menuItem = (label: string, icon: ReactNode, click: () => void, danger = false) =>
     <button type="button" data-danger={danger || undefined} onClick={click}>{icon}<span>{label}</span></button>;
+  const commandItem = (command: ProjectCommand, label: string, icon: ReactNode, danger = false) =>
+    allows(command) ? menuItem(label, icon, () => act(command), danger) : null;
 
   function actionMenu() {
     if (!menu || (!menuWorkspace && !menuProject)) return null;
     const box = menu.anchor.getBoundingClientRect();
     const workspaceCount = menuProject ? live.filter(w => w.projectId === menuProject.id).length : 0;
+    const sharing = menuWorkspace ? shareCommand(menuWorkspace) : null;
+    const moveTo = menuWorkspace ? workspaceMoveTargets(menuWorkspace) : [];
     const width = Math.min(menuProject ? 338 : 216, window.innerWidth - 16);
     const beside = menuProject && (panel.current?.getBoundingClientRect().right ?? box.right) - 18 + width <= window.innerWidth - 8;
     const below = window.innerHeight - box.bottom - 12;
@@ -199,13 +251,23 @@ export function ProjectPanel({ catalog, onCommand, onClose }: {
     const upwards = !beside && below < 204 && above > below;
     const left = Math.max(8, Math.min(window.innerWidth - width - 8,
       beside ? (panel.current?.getBoundingClientRect().right ?? box.right) - 18 : box.right - width));
-    return createPortal(<div id="sb-project-action-popup" ref={popup} className="sb-project-action-popup"
+    return createPortal(<Glass variant="regular" id="sb-project-action-popup" ref={popup} className="sb-project-action-popup" data-theme="dark" data-glisse-refraction="off"
       data-type={menuProject ? 'project' : 'workspace'} role="group"
       aria-label={menu.moving ? 'Move to project' : 'Actions for ' + (menuWorkspace ?? menuProject)?.name}
       style={{ left, width, maxHeight: Math.max(42, beside ? window.innerHeight - box.top - 8 : upwards ? above : below),
         ...(beside ? { top: box.top } : upwards ? { bottom: window.innerHeight - box.top + 4 } : { top: box.bottom + 4 }) }}
       onKeyDown={e => {
-        if (e.key === 'Escape' || e.key === 'Tab') { e.preventDefault(); e.stopPropagation(); dismissMenu(); }
+        if (e.key === 'Escape' || e.key === 'Tab') {
+          e.preventDefault(); e.stopPropagation();
+          if (e.key === 'Escape') { dismissMenu(); return; }
+          const controls = Array.from(panel.current?.querySelectorAll<HTMLButtonElement | HTMLInputElement>(
+            'button:not(:disabled), input:not(:disabled)') ?? [])
+            .filter(control => !control.closest('[hidden]'));
+          const next = controls[controls.indexOf(menu.anchor) + (e.shiftKey ? -1 : 1)];
+          if (next) { setMenu(null); next.focus({ preventScroll: true }); }
+          else dismissMenu();
+          return;
+        }
         if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
         e.preventDefault(); e.stopPropagation();
         const buttons = Array.from(e.currentTarget.querySelectorAll('button:not(:disabled)')) as HTMLButtonElement[];
@@ -217,38 +279,38 @@ export function ProjectPanel({ catalog, onCommand, onClose }: {
       }}>
       {menuWorkspace && (menu.moving ? <>
         {menuItem('Back', <ChevronRight size={14} className="sb-project-back" />, () => setMenu({ ...menu, moving: false }))}
-        {menuWorkspace.projectId !== null && menuItem('No project', <Folder size={14} />,
-          () => act({ kind: 'move-workspace', id: menuWorkspace.id, projectId: null }))}
-        {projects.filter(p => p.id !== menuWorkspace.projectId).map(p => <button key={p.id} type="button"
+        {moveTo.map(p => <button key={p.id ?? 'unfiled'} type="button"
           onClick={() => act({ kind: 'move-workspace', id: menuWorkspace.id, projectId: p.id })}>
           <Folder size={14} /><span>{p.name}</span></button>)}
       </> : <>
-        {menuItem('Rename', <Pencil size={14} />, () => act({ kind: 'rename-workspace', id: menuWorkspace.id }))}
-        {!menuWorkspace.archived && menuItem(menuWorkspace.pinned ? 'Unpin' : 'Pin', <Pin size={14} />,
-          () => act({ kind: 'pin-workspace', id: menuWorkspace.id }))}
-        {(projects.some(p => p.id !== menuWorkspace.projectId) || menuWorkspace.projectId !== null)
-          && menuItem('Move to project', <ArrowRight size={14} />, () => setMenu({ ...menu, moving: true }))}
+        {sharing && (sharing.kind === 'stop-sharing-workspace'
+          ? commandItem(sharing, 'Stop sharing', <EyeOff size={14} />, true)
+          : commandItem(sharing, 'Share workspace', <Link size={14} />))}
+        {commandItem({ kind: 'rename-workspace', id: menuWorkspace.id }, 'Rename', <Pencil size={14} />)}
+        {!menuWorkspace.archived && commandItem({ kind: 'pin-workspace', id: menuWorkspace.id },
+          menuWorkspace.pinned ? 'Unpin' : 'Pin', <Pin size={14} />)}
+        {moveTo.length > 0 && menuItem('Move to project', <ArrowRight size={14} />, () => setMenu({ ...menu, moving: true }))}
         {menuWorkspace.id !== SHARED_PROJECT && <>
           {menuWorkspace.archived
-            ? menuItem('Restore', <RotateCcw size={14} />, () => act({ kind: 'restore-workspace', id: menuWorkspace.id }))
-            : menuItem('Archive', <Archive size={14} />, () => act({ kind: 'archive-workspace', id: menuWorkspace.id }))}
-          {menuItem('Delete permanently', <Trash2 size={14} />, () => act({ kind: 'delete-workspace', id: menuWorkspace.id }), true)}
+            ? commandItem({ kind: 'restore-workspace', id: menuWorkspace.id }, 'Restore', <RotateCcw size={14} />)
+            : commandItem({ kind: 'archive-workspace', id: menuWorkspace.id }, 'Archive', <Archive size={14} />)}
+          {commandItem({ kind: 'delete-workspace', id: menuWorkspace.id }, 'Delete permanently', <Trash2 size={14} />, true)}
         </>}
       </>)}
       {menuProject && <>
         <div className="sb-project-card-title"><FolderOpen size={15} /><strong>{menuProject.name}</strong>
-          {iconButton(menuProject.pinned ? 'Unpin project' : 'Pin project', <Pin size={14} />,
-            () => act({ kind: 'pin-project', id: menuProject.id }))}</div>
+          {commandIcon({ kind: 'pin-project', id: menuProject.id },
+            menuProject.pinned ? 'Unpin project' : 'Pin project', <Pin size={14} />)}</div>
         <div className="sb-project-card-count"><span className="sb-project-card-thread" aria-hidden="true" />
           {workspaceCount} {workspaceCount === 1 ? 'workspace' : 'workspaces'}</div>
         <div className="sb-project-card-divider" />
-        {menuItem('Copy project link', <Link size={15} />, () => act({ kind: 'share-project', id: menuProject.id }))}
-        {menuItem('Edit project', <Settings size={15} />, () => act({ kind: 'rename-project', id: menuProject.id }))}
+        {commandItem({ kind: 'share-project', id: menuProject.id }, 'Copy project link', <Link size={15} />)}
+        {commandItem({ kind: 'rename-project', id: menuProject.id }, 'Edit project', <Settings size={15} />)}
       </>}
-    </div>, document.body);
+    </Glass>, document.body);
   }
 
-  return <aside ref={panel} id="sb-projects-panel" className="sb-project-panel" aria-label="Projects and workspaces"
+  return <Glass ref={panel} variant="regular" id="sb-projects-panel" className="sb-project-panel" role="complementary" aria-label="Projects and workspaces" data-glisse-refraction="off"
     onKeyDown={e => {
       if (e.key !== 'Escape') return;
       e.stopPropagation();
@@ -263,7 +325,8 @@ export function ProjectPanel({ catalog, onCommand, onClose }: {
         onClick={() => { setSearchOpen(open => !open); if (searchOpen) setSearchText(''); }}><Search size={15} /></button>
     </div>
     <div className="sb-project-primary">
-      <button type="button" onClick={() => act({ kind: 'new-workspace', projectId: null })}><SquarePen size={15} /> New workspace</button>
+      {allows({ kind: 'new-workspace', projectId: null }) &&
+        <button type="button" onClick={() => act({ kind: 'new-workspace', projectId: null })}><SquarePen size={15} /> New workspace</button>}
       <div className="sb-project-search" data-sb-field="" id="sb-project-search" hidden={!searchOpen}>
         <Search size={14} aria-hidden="true" />
         <input ref={searchInput} type="search" aria-label="Search projects and workspaces" placeholder="Search projects and workspaces"
@@ -293,13 +356,13 @@ export function ProjectPanel({ catalog, onCommand, onClose }: {
           aria-controls="sb-project-folder-list" onClick={() => setProjectsExpanded(open => !open)}>
           Projects {projectsExpanded || query ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
         </button></h2>
-        {iconButton('New project', <FolderPlus size={15} />, () => act({ kind: 'new-project' }))}
+        {commandIcon({ kind: 'new-project' }, 'New project', <FolderPlus size={15} />)}
       </div>
       <ul id="sb-project-folder-list" hidden={!projectsExpanded && !query}>{shownProjects.map(p => folder(p))}</ul>
     </section>
     <section aria-label="Workspaces">
-      <div className="sb-project-heading"><h2>Workspaces</h2>{iconButton('New workspace', <SquarePen size={14} />,
-        () => act({ kind: 'new-workspace', projectId: null }))}</div>
+      <div className="sb-project-heading"><h2>Workspaces</h2>{commandIcon({ kind: 'new-workspace', projectId: null },
+        'New workspace', <SquarePen size={14} />)}</div>
       <ul>{anywhere.map(w => row(w, 'unfiled'))}</ul>
       {anywhere.length === 0 && !query && <p className="sb-project-empty">No workspaces</p>}
     </section>
@@ -310,5 +373,5 @@ export function ProjectPanel({ catalog, onCommand, onClose }: {
     </section>}
     {!!query && shownProjects.length === 0 && anywhere.length === 0 && archived.length === 0 && <p className="sb-project-empty" role="status">No results</p>}
     {actionMenu()}
-  </aside>;
+  </Glass>;
 }

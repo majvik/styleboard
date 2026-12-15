@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import ts from 'typescript';
 
 const require = createRequire(import.meta.url);
+const {Button,Glass,SegmentedControl,Select}=require('glisse');
 const source = readFileSync(new URL('../src/ProjectShareViewer.tsx', import.meta.url), 'utf8');
 const board = { width: 1000, height: 500, items: [
   { kind: 'image', url: 'https://images.example.com/demo.png', x: 100, y: 30, w: 200, h: 140, approved: true },
@@ -15,7 +16,7 @@ const board = { width: 1000, height: 500, items: [
 const snapshot = { name: 'Fictional studio', workspaces: [{ name: 'Trial', boards: { moodboard: board, styleboard: board } }] };
 const flat = x => !x ? [] : Array.isArray(x) ? x.flatMap(flat) : [x, ...flat(x.props?.children)];
 const node = (root, pred) => flat(root).find(pred);
-const label = (root, title) => node(root, x => x.type === 'button' && flat(x.props.children).some(v => typeof v === 'string' && v.trim() === title));
+const label = (root, title) => node(root, x => (x.type === 'button' || x.type===Button) && flat(x.props.children).some(v => typeof v === 'string' && v.trim() === title));
 const external = root => flat(root).filter(x => x.props?.src || x.props?.href);
 
 test('shared viewer withholds media, opens only intentional video, and never renders its read key', async () => {
@@ -45,6 +46,7 @@ test('shared viewer withholds media, opens only intentional video, and never ren
   const canvas = view => node(view, x => x.type?.name === 'ShareCanvas');
   const loading = main();
   assert.ok(flat(loading).includes('Opening shared project'));
+  assert.ok(node(loading,x=>x.type===Glass&&x.props.variant==='regular'));
   assert.ok(!JSON.stringify(loading).includes(key));
   const stop = effects.shift()();
   await Promise.resolve();
@@ -53,6 +55,13 @@ test('shared viewer withholds media, opens only intentional video, and never ren
   const view = () => render(loaded.type, loaded.props);
   const boardView = () => { const part = canvas(view()); return render(part.type, part.props); };
   assert.deepEqual(external(boardView()), []);
+  assert.equal(node(view(),x=>x.type===Select).props.id,'sb-share-workspace');
+  const boardTabs=node(view(),x=>x.type===SegmentedControl);
+  assert.equal(boardTabs.props.value,'moodboard');
+  boardTabs.props.onValueChange('styleboard');
+  assert.equal(node(view(),x=>x.type===SegmentedControl).props.value,'styleboard');
+  assert.deepEqual(external(boardView()), []);
+
   label(view(), 'Load external media').props.onClick();
   const consent = boardView();
   assert.equal(external(consent).length, 1);

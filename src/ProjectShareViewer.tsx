@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { ExternalLink, Film, Image, Link, Lock, Play } from 'lucide-react';
+import { Button, Glass, SegmentedControl, Select } from 'glisse';
 import { loadProjectShare, type ProjectShareSnapshot, type SharedBoardName } from './project-share';
 import './project-share-viewer.css';
 
@@ -94,25 +95,24 @@ function SharePreview({ snapshot }: { snapshot: ProjectShareSnapshot }) {
       <div className="sb-share-name"><p>Read-only project</p><h1>{snapshot.name}</h1></div>
       {workspace && <div className="sb-share-workspaces">
         <label htmlFor="sb-share-workspace">Workspace</label>
-        <select id="sb-share-workspace" value={workspaceIndex} onChange={event => {
-          const index = Number(event.currentTarget.value);
-          if (snapshot.workspaces[index]) setWorkspaceIndex(index);
-        }}>
-          {snapshot.workspaces.map((item, index) => <option value={index} key={index}>{item.name}</option>)}
-        </select>
+        <Select id="sb-share-workspace" size="md" value={String(workspaceIndex)}
+          items={snapshot.workspaces.map((item, index) => ({ value: String(index), label: item.name }))}
+          onValueChange={value => {
+            const index = Number(value);
+            if (snapshot.workspaces[index]) setWorkspaceIndex(index);
+          }} />
       </div>}
     </div>
     {workspace ? <>
       <div className="sb-share-bar">
-        <div className="sb-share-tabs" role="group" aria-label="Boards">
-          <button type="button" aria-pressed={board === 'moodboard'} onClick={() => setBoard('moodboard')}>Moodboard</button>
-          <button type="button" aria-pressed={board === 'styleboard'} onClick={() => setBoard('styleboard')}>Styleboard</button>
-        </div>
+        <SegmentedControl className="sb-share-tabs" aria-label="Boards"
+          items={[{ value:'moodboard', label:'Moodboard' }, { value:'styleboard', label:'Styleboard' }]}
+          value={board} onValueChange={value => { if(value==='moodboard'||value==='styleboard')setBoard(value); }} />
         <div className="sb-share-external">
-          <button type="button" aria-pressed={allowExternal} aria-describedby="sb-share-external-note"
+          <Button size="sm" type="button" aria-pressed={allowExternal} aria-describedby="sb-share-external-note"
             onClick={() => setAllowExternal(value => !value)}>
             {allowExternal ? 'Hide external media' : 'Load external media'}
-          </button>
+          </Button>
           <p id="sb-share-external-note">External hosts may receive your IP address. Videos and sites only open when you choose.</p>
         </div>
       </div>
@@ -136,10 +136,12 @@ export function ProjectShareViewer({ readKey }: { readKey: string | null }) {
   }, [readKey]);
   const current = result?.key === readKey ? result : undefined;
   if (current?.snapshot) return <SharePreview snapshot={current.snapshot} />;
-  return <main className="sb-share-viewer sb-share-status" data-theme="dark">
-    <Lock size={19} aria-hidden="true" />
-    {readKey && !current?.failed
-      ? <><h1>Opening shared project</h1><p role="status">Loading preview…</p></>
-      : <><h1>Share link unavailable</h1><p>This link may be incorrect, expired, or revoked.</p></>}
+  return <main className="sb-share-viewer sb-share-viewer-status" data-theme="dark">
+    <Glass variant="regular" className="sb-share-status-card" data-glisse-refraction="off" aria-labelledby="sb-share-status-title">
+      <Lock size={19} aria-hidden="true" />
+      {readKey && !current?.failed
+        ? <><h1 id="sb-share-status-title">Opening shared project</h1><p role="status">Loading preview…</p></>
+        : <><h1 id="sb-share-status-title">Share link unavailable</h1><p>This link may be incorrect, expired, or revoked.</p></>}
+    </Glass>
   </main>;
 }

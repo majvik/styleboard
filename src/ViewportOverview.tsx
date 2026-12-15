@@ -1,8 +1,6 @@
-import { useLayoutEffect, useRef } from 'react';
-import type { OverviewRect } from './viewport-engine';
-
-const MAX_BACKING_PIXELS = 4_194_304;
-const MAX_BACKING_SIDE = 4096;
+import { useLayoutEffect, useRef, useSyncExternalStore } from 'react';
+import { compactEditorMatches, subscribeCompactEditor } from './compact-editor';
+import { overviewBackingSize, type OverviewRect } from './viewport-engine';
 
 /** One raster backing surface of viewport size, never artboard size. No media or controls. */
 export function ViewportOverview({ rects, width, height }: {
@@ -11,13 +9,13 @@ export function ViewportOverview({ rects, width, height }: {
   height: number;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const compact = useSyncExternalStore(subscribeCompactEditor, compactEditorMatches, () => false);
   useLayoutEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas || width <= 0 || height <= 0) return;
-    const scale = Math.min(window.devicePixelRatio || 1, 2, MAX_BACKING_SIDE / width,
-      MAX_BACKING_SIDE / height, Math.sqrt(MAX_BACKING_PIXELS / (width * height)));
-    const pixelWidth = Math.max(1, Math.floor(width * scale));
-    const pixelHeight = Math.max(1, Math.floor(height * scale));
+    if (!canvas) return;
+    const size = overviewBackingSize(width, height, window.devicePixelRatio, compact);
+    if (!size) return;
+    const { pixelWidth, pixelHeight } = size;
     if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
     if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
     const context = canvas.getContext('2d');
@@ -40,7 +38,7 @@ export function ViewportOverview({ rects, width, height }: {
         context.fillRect(marker.x, marker.y, 1, 1);
       }
     }
-  }, [height, rects, width]);
+  }, [compact, height, rects, width]);
 
   if (!rects.length || width <= 0 || height <= 0) return null;
   return <canvas aria-hidden="true" ref={canvasRef} data-overview-rects={rects.length} style={{

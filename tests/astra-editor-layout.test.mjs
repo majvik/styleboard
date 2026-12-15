@@ -133,7 +133,8 @@ test('the closed Board storage rehearsal never paints, but the live Glisse dialo
       assert.equal(rule.selector, selector);
     }
   });
-  assert.match(app, /<div className="sb-skeleton absolute inset-0 grid place-items-center">\s*<Spinner/);
+  assert.match(app, /<div className="sb-skeleton absolute inset-0 grid place-items-center" aria-hidden=\{!animate \|\| undefined\}>\s*\{animate && <Spinner size="lg" aria-label="Loading item"/);
+  assert.match(app, /!loaded[\s\S]*?<Skeleton animate=\{selected \|\| mediaActive\} \/>/);
   assert.equal(declarations('.sb-skeleton').has('animation'), false);
   assert.equal(declarations('.sb-toolbar-material.lg-glass').get('--lg-blur'), '5px');
 });

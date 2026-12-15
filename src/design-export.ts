@@ -1,3 +1,5 @@
+import { isHostedPrivateExportSource, type HostedExportReference } from './hosted-export-originals.ts';
+
 export type ExportMediaKind = 'image' | 'video';
 export type MediaFailure = 'not-found' | 'network' | 'timeout' | 'too-large' | 'unsupported' | 'private-source';
 export type MediaCapture = { blob: Blob; ext: string } | { failure: MediaFailure };
@@ -15,7 +17,7 @@ function publicWebUrl(raw: string): URL | undefined {
 
 export function exportSourceLink(raw: string): { href: string; shortened: boolean } | undefined {
   const url = publicWebUrl(raw);
-  if (!url) return;
+  if (!url || isHostedPrivateExportSource({url:raw})) return;
   let path: string;
   try { path = decodeURIComponent(url.pathname); }
   catch { return; }
@@ -66,13 +68,14 @@ export const EXPORT_LIMITS = { fileBytes: 96 * MiB, totalBytes: 384 * MiB, itemM
 type ExportOptions = {
   fetchImpl?: typeof fetch;
   resolveLocalBlob?: (url: string) => Promise<Blob | null>;
+  resolveHostedOriginal?: (item: HostedExportReference, signal: AbortSignal) => Promise<Response | null>;
   limits?: Partial<typeof EXPORT_LIMITS>;
 };
 
 class MediaTooLarge extends Error {}
 
 async function readMediaBody(response: Response, maxBytes: number): Promise<Blob | null> {
-  if (!response.ok || response.type === 'opaque' || !response.body) {
+  if (!response.ok || response.redirected || response.type === 'opaque' || !response.body) {
     await response.body?.cancel().catch(() => {});
     return null;
   }
@@ -98,15 +101,18 @@ async function readMediaBody(response: Response, maxBytes: number): Promise<Blob
   return new Blob(parts, { type: response.headers.get('content-type')?.split(';')[0] });
 }
 
-async function captureMedia(url: string, kind: ExportMediaKind, options: ExportOptions,
+async function captureMedia(item: HostedExportReference, kind: ExportMediaKind, options: ExportOptions,
   maxBytes: number, timeoutMs: number): Promise<MediaCapture> {
   if (maxBytes <= 0) return { failure: 'too-large' };
   if (timeoutMs <= 0) return { failure: 'timeout' };
-  const idb = url.startsWith('idb://');
+  const {url}=item;
+  const hosted=isHostedPrivateExportSource(item);
+  if(hosted && !options.resolveHostedOriginal) return {failure:'private-source'};
+  const idb = !hosted && url.startsWith('idb://');
   const data = /^data:(?:image|video)\/[a-z\d.+-]+[;,]/i.test(url);
   const object = url.startsWith('blob:');
-  const webUrl = idb || data || object ? undefined : publicWebUrl(url);
-  if (!idb && !data && !object && !webUrl) return { failure: 'private-source' };
+  const webUrl = hosted || idb || data || object ? undefined : publicWebUrl(url);
+  if (!hosted && !idb && !data && !object && !webUrl) return { failure: 'private-source' };
   if (data && url.length > 3 * maxBytes + 1024) return { failure: 'too-large' };
 
   const controller = new AbortController();
@@ -117,7 +123,11 @@ async function captureMedia(url: string, kind: ExportMediaKind, options: ExportO
   const capturing = async (): Promise<MediaCapture> => {
     try {
       let blob: Blob | null | undefined;
-      if (idb) blob = await options.resolveLocalBlob?.(url);
+      if (hosted) {
+        const response=await options.resolveHostedOriginal?.(item,controller.signal);
+        if(!response) return {failure:'private-source'};
+        blob=await readMediaBody(response,maxBytes);
+      } else if (idb) blob = await options.resolveLocalBlob?.(url);
       else {
         if (webUrl) webUrl.hash = '';
         const response = await (options.fetchImpl ?? fetch)(webUrl?.href ?? url, {
@@ -137,13 +147,7 @@ async function captureMedia(url: string, kind: ExportMediaKind, options: ExportO
   finally { clearTimeout(timer); }
 }
 
-type Reference = {
-  id: string;
-  url: string;
-  kind: ExportMediaKind | 'site';
-  gx: number; gy: number; gw: number; gh: number;
-  approved?: boolean | number;
-};
+type Reference = HostedExportReference & { gx: number; gy: number; gw: number; gh: number };
 
 export type StyleboardArchiveEntry = { path: string; data: Blob };
 type SourceLink = { label: string; source: NonNullable<ReturnType<typeof exportSourceLink>> };
@@ -179,7 +183,14 @@ function linksMarkdown(rows: readonly SourceLink[]) {
   ].join('\n') : null;
 }
 
-type BundleOptions<T> = ExportOptions & { getKind?: (item: T) => Reference['kind'] };
+// A locally-backed card in the hosted editor may already have been committed
+// to a private R2 key, while the open editor still renders its IndexedDB copy.
+export function isDesignPreviewEligible(item: HostedExportReference, hostedEditor = false) {
+  return typeof item.url === 'string' && !isHostedPrivateExportSource(item)
+    && (!hostedEditor || /^https?:\/\//i.test(item.url));
+}
+
+type BundleOptions<T> = ExportOptions & { getKind?: (item: T) => Reference['kind']; hostedEditor?: boolean };
 
 export async function collectStyleboardExport<T extends Reference>(board: string, items: readonly T[],
   options: BundleOptions<T> = {}) {
@@ -189,19 +200,22 @@ export async function collectStyleboardExport<T extends Reference>(board: string
   const end = Date.now() + limits.overallMs;
   const linkRows: SourceLink[] = [];
   const assets: StyleboardArchiveEntry[] = [];
+  const previewEntries: StyleboardArchiveEntry[] = [];
   const found = new Map<string, { path?: string; failure?: MediaFailure }>();
   const digits = Math.max(3, String(references.length).length);
-  let bytes = 0, missing = 0;
+  let bytes = 0, missing = 0, missingHosted = 0;
 
   // Fetch a few originals in parallel; account for the archive budget in board order.
   for (let first = 0; first < references.length; first += 3) {
     const batch = references.slice(first, first + 3);
     const requests = new Map<string, Promise<MediaCapture>>();
-    const keyOf = (item: Reference) => item.kind + '\n' + item.url;
+    // Relative/private references are not interchangeable across cards, even if a URL is empty.
+    const keyOf = (item: Reference) => isHostedPrivateExportSource(item)
+      ? 'hosted\n' + item.id + '\n' + (item.version ?? '') : item.kind + '\n' + item.url;
     for (const item of batch) {
       const key = keyOf(item);
       if (item.kind === 'site' || found.has(key) || requests.has(key)) continue;
-      requests.set(key, captureMedia(item.url, item.kind, options, Math.min(limits.fileBytes, limits.totalBytes - bytes),
+      requests.set(key, captureMedia(item, item.kind, options, Math.min(limits.fileBytes, limits.totalBytes - bytes),
         Math.min(limits.itemMs, end - Date.now())));
     }
     await Promise.all(requests.values());
@@ -210,7 +224,8 @@ export async function collectStyleboardExport<T extends Reference>(board: string
       const { kind, url } = item;
       const number = String(first + i + 1).padStart(digits, '0');
       const label = number + ' ' + (kind === 'site' ? 'Website' : kind === 'image' ? 'Image' : 'Video');
-      const source = kind === 'site' ? exportSourceLink(url) : undefined;
+      const hosted=isHostedPrivateExportSource(item);
+      const source = kind === 'site' && !hosted ? exportSourceLink(url) : undefined;
       if (source) linkRows.push({ label, source });
       const key = keyOf(item);
       let result = found.get(key);
@@ -221,13 +236,15 @@ export async function collectStyleboardExport<T extends Reference>(board: string
           result = { failure: 'too-large' };
         } else {
           const path = `media/${number}-${kind}.${captured.ext}`;
-          assets.push({ path, data: captured.blob });
+          const entry={path,data:captured.blob};
+          assets.push(entry);
+          if(isDesignPreviewEligible(item,options.hostedEditor)) previewEntries.push(entry);
           bytes += captured.blob.size;
           result = { path };
         }
         found.set(key, result);
       }
-      if (kind === 'site' ? !source : !result?.path) missing++;
+      if (kind === 'site' ? !source : !result?.path) { missing++; if(hosted) missingHosted++; }
     }
   }
 
@@ -235,7 +252,8 @@ export async function collectStyleboardExport<T extends Reference>(board: string
   return {
     entries: [...assets, ...(links ? [{ path: 'links.md', data: new Blob([links], { type: 'text/markdown;charset=utf-8' }) }] : [])],
     assetCount: assets.length,
-    missing,
+    previewEntries,
+    missing, missingHosted,
   };
 }
 

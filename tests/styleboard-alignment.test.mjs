@@ -35,18 +35,20 @@ test('both Styleboard URL and file/clipboard insert paths use the same seed poli
   for (const name of ['addUrl', 'addMediaBlob']) assert.match(functions.get(name), /commitBoardAdd\(lease,/);
   const code = transpileModule(functions.get('resetView') + '\nresetView();',{compilerOptions:{target:ScriptTarget.ES2020}}).outputText;
   const frame = { x: 12, y: 120, width: 1200, height: 600 };
-  for (const [board, items, coarse, left] of [
-    ['styleboard', [], false, true], ['styleboard', [{gx:0}], true, true],
-    ['styleboard', [{gx:95}], false, false], ['moodboard', [{gx:0}], true, false],
+  for (const [board, items, coarse, left, phone] of [
+    ['styleboard', [], false, true, false], ['styleboard', [{gx:0}], true, true, false],
+    ['styleboard', [{gx:95}], false, false, false], ['moodboard', [{gx:0}], true, false, false],
+    ['styleboard', [], true, true, true], ['styleboard', [{gx:0}], true, true, true],
+    ['styleboard', [{gx:95}], true, false, true], ['moodboard', [{gx:0}], true, false, true],
   ]) {
     let result;
     runInNewContext(code, {
       measureChromeFrame: () => frame, items, board, initializedCameraRef:{current:{styleboard:false}},
       initialStyleboardEmptyRef:{current:false}, canvasW:3840, canvasH:3840, artboardStartCamera,
-      window: { matchMedia: () => ({ matches: coarse }) }, setCam: next => { result = next; },
+      window: { matchMedia: query => ({ matches: query === '(max-width: 600px)' ? phone : coarse }) }, setCam: next => { result = next; },
     });
     const scale = coarse ? .42 : 1;
-    const targetX = frame.x + (left ? 0 : frame.width/2);
+    const targetX = left && phone ? 0 : frame.x + (left ? 0 : frame.width/2);
     assert.equal(result.scale, scale);
     assert.equal(worldToScreen({ x:left ? 0 : 1920, y:1920 }, result).x, targetX);
     assert.equal(worldToScreen({ x:0, y:1920 }, result).y, frame.y + frame.height/2);

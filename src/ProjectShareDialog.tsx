@@ -69,12 +69,12 @@ export function ProjectShareDialog({ projectName, draft, current, onPublish, onR
     className="sb-site-dialog sb-project-share-dialog" data-glisse-refraction="off" title="Project link" size="md"
     footer={<>
       <Button disabled={busy} onClick={onClose}>Close</Button>
-      {!!draft && !current && !revoked && <Button tint="#85c5ff" disabled={busy} loading={busy} onClick={() => void publish()}>
+      {!!draft && !current && !revoked && <Button variant="filled" disabled={busy} loading={busy} onClick={() => void publish()}>
         Create and copy link
       </Button>}
       {current && (confirmRevoke
-        ? <Button tint="#ff453a" disabled={busy} loading={busy} onClick={() => void revoke()}>Revoke link</Button>
-        : <Button tint="#85c5ff" disabled={busy} onClick={() => void copy(current)}>Copy link</Button>)}
+        ? <Button destructive disabled={busy} loading={busy} onClick={() => void revoke()}>Revoke link</Button>
+        : <Button disabled={busy} onClick={() => void copy(current)}>Copy link</Button>)}
     </>}>
     <strong>{projectName}</strong>
     {!current && draft && !revoked && <>
@@ -101,7 +101,7 @@ export function ProjectShareDialog({ projectName, draft, current, onPublish, onR
         <Input aria-label="Project link" value={projectShareUrl(location.href, current.readKey)} readOnly onFocus={event => event.currentTarget.select()} />
       </label></div>}
     </>}
-    {status && <p className="sb-share-status" role="status">{status}</p>}
-    {error && <p className="sb-share-error" role="alert">{error}</p>}
+    {status && <p className="sb-project-share-feedback" role="status">{status}</p>}
+    {error && <p className="sb-project-share-error" role="alert">{error}</p>}
   </Modal>;
 }

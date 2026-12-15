@@ -1,23 +1,25 @@
 import { HostedAccess } from './HostedAccess';
 import { HostedReviewGate } from './HostedReviewGate';
-import { HOSTED_BOARDS,buildHostedSave,hostedRequest,hostedUpload,HostedRequestError,loadHostedReviewRecord,localAuthoringHost,makeHostedDraft,makeHostedReviewUrl,readHostedReviewRoute,scopedStorage, type HostedEditorState,type HostedWorkspace,type HostedReviewRecord,type WorkspaceStorage } from './hosted-workspace';
+import { HOSTED_BOARDS,UNAVAILABLE_PROJECT_MEDIA,authorizedHostedSelection,buildHostedSave,checkHostedWorkspace,hostedBackupReferences,hostedSaveAcknowledged,hostedRequest,hostedUpload,HostedRequestError,localAuthoringHost,makeHostedDraft,makeHostedReviewUrl,readHostedReviewRoute,scopedStorage,type HostedCatalogAction,type HostedCatalogReply,type HostedEditorState,type HostedOwnerState,type HostedReviewRecord,type HostedWorkspace,type VolatileHostedRecovery,type WorkspaceStorage } from './hosted-workspace';
+import {blankEditorPanelHit,listenForOutsidePanelTap} from './outside-panel-dismiss';
+import {WorkspaceSettingsContent,focusSettingsTitle,workspaceSettingsRole,workspaceSettingsAllowsAi} from './WorkspaceSettingsContent';
 import { placeStyleboardTile, placeTile } from './placement';
 import { PROJECT_CATALOG_KEY, PROJECT_TOMBSTONE_PREFIX, SHARED_PROJECT, WORKSPACE_VIEW_KEY, hasOpenWorkspace, loadProjectCatalog, loadWorkspaceView, newProjectId, newWorkspaceId, projectStorageKey,
-  recordProjectAction, saveProjectValue, type ProjectAction, type ProjectCatalog, type WorkspaceView } from './projects';
-import { ProjectPanel, type ProjectCommand } from './ProjectPanel';
+  recordProjectAction, saveProjectValue, withProjectCatalogLock, type ProjectAction, type ProjectCatalog, type WorkspaceView } from './projects';
+import { ProjectPanel, type ProjectCommand, type WorkspaceSharing } from './ProjectPanel';
 import { ProjectShareDialog } from './ProjectShareDialog';
 import { ProjectShareViewer } from './ProjectShareViewer';
 import { ProjectShareError, type ProjectShareRecord, prepareProjectShare, readProjectShareRoute, publishProjectShare,
   getProjectShareRecord, saveProjectShareRecord, revokeProjectShare, removeProjectShareRecord } from './project-share';
 import { useEditorDialog } from './EditorDialog';
 import { EditorTooltips } from './EditorTooltips';
-import { OpenRouterSettings } from './OpenRouterSettings';
 import { ReactiveDots } from './ReactiveDots';
 import { CANVAS_RATIO, MAX_ARTBOARD_SIDE, canvasFromCloud, canvasToCloud, containingCanvas, fitsCanvas,
   needsModernArtboard, proportionalSize, sameCanvasSize, validCanvasSize, type CanvasSize } from './editor-artboard';
 import { createPortal } from 'react-dom';
 import { artboardStartCamera, frameBetweenChrome, placeCompactTileControls, type StageFrame } from './editor-overlays';
 import { copyTileLink, copyTileMedia } from './media-clipboard';
+import { idleImagePreviewCost, makeLocalMediaPreviewPool, type LocalMediaPreviewPool, type MediaPreviewLease } from './local-media-preview';
 import { shuffleMoodboardToFill } from './shuffle';
 import { LARGE_MOODBOARD_THRESHOLD, layoutLargeMoodboard, partitionMoodboardShuffleSlots } from './mood-layout';
 import { useVisibleTiles } from './useVisibleTiles';
@@ -25,6 +27,8 @@ import { ViewportOverview } from './ViewportOverview';
 import { screenToWorld, worldToScreen, zoomAtScreenPoint } from './viewport-engine';
 import { computeResizeDraft, type Dir } from './resize';
 import { isStageControl, wantsStagePan } from './stage-pointer';
+import { compactEditorMatches, placeCompactApproval, subscribeCompactEditor, subscribeTabletEditor, tabletEditorMatches } from './compact-editor';
+import { CompactBoardControls, CompactButton } from './CompactBoardControls';
 import { BOARD_CARD_LIMIT, MAX_LOCAL_MEDIA_BYTES, boardExternalUrl, boardPasteTarget, localMediaKind,
   makeBoardAddLimiter, makeWorkspaceWriteGuard, parseSavedBackupBoard, type AddLease, type LocalWriteResult } from './board-beta';
 import React, { useEffect, useRef, useState, useLayoutEffect } from "react";
@@ -32,11 +36,12 @@ import { remoteLoad, remoteSaveNow, remoteSetupStatus, verifyRemoteSetup, type R
 import { createProjectBackup, readProjectBackup, restoreProjectBackup, ProjectBackupError, type BackupProjectInput } from './project-backup';
 import { stageProjectBackupMedia } from './project-backup-media';
 import { BoardStorageDialog } from './BoardStorageDialog';
-import { collectStyleboardExport, hasApprovedStyleboardReferences, requestStyleboardZipDownload, styleboardArchiveEntries } from './design-export';
+import { isDesignPreviewEligible, collectStyleboardExport, hasApprovedStyleboardReferences, requestStyleboardZipDownload, styleboardArchiveEntries } from './design-export';
 import { designAiRequest, designAuthDestination, designButtonMode, prepareDesignPreviews, type DesignStatus } from './styleboard-ai';
 import { makeExportZip } from './export-zip';
+import { makeHostedOriginalResolver } from './hosted-export-originals';
 import { Check, ChevronDown, ClipboardPaste, Combine, Copy, Download, Folder, Hand, ImagePlus, Link2, Minus, Move, Plus, RotateCcw, Settings2, Shuffle, Trash2, X, ZoomIn, ZoomOut } from 'lucide-react';
-import { Button, Glass, Input, Modal, Progress, SegmentedControl, Spinner, Toolbar } from 'glisse';
+import { Button, Checkbox, Glass, Input, Modal, Progress, SegmentedControl, Spinner, Toolbar } from 'glisse';
 /**
  * Website Styleboard — Local (React + TS + Tailwind)
  * - Two boards (Moodboard / Styleboard)
@@ -228,11 +233,9 @@ const idFromIdbUrl = (u: string) => u.slice(IDB_URL_PREFIX.length);
 function loadBoard(key: BoardKey, projectId: string, disk?: ReturnType<typeof makeWorkspaceWriteGuard>, store:WorkspaceStorage=localStorage): SBItem[] {
   try {
     const storageKey = 'styleboard:' + key;
-    const raw = disk ? disk.read(storageKey, value => Array.isArray(JSON.parse(value)))
+    const raw = disk ? disk.read(storageKey, value => { parseSavedBackupBoard(value);return true; })
       : store.getItem(projectStorageKey(projectId, storageKey));
-    if (!raw) return [];
-    const arr = JSON.parse(raw);
-    return Array.isArray(arr) ? arr : [];
+    return parseSavedBackupBoard(raw) as SBItem[];
   } catch { return []; }
 }
 
@@ -396,16 +399,15 @@ async function idbRemoveStagedMedia(ids: readonly string[], mediaScope?:string) 
 
 async function idbGetBlob(id: string, mediaScope?:string): Promise<Blob | null> {
   const db = await idbOpen(mediaScope);
-  const blob = await new Promise<Blob | null>((resolve, reject) => {
-    const tx = db.transaction(IDB_STORE, 'readonly');
-    tx.onerror = () => reject(tx.error);
-    const store = tx.objectStore(IDB_STORE);
-    const req = store.get(id);
-    req.onsuccess = () => resolve(req.result ? (req.result as SBMediaRow).blob : null);
-    req.onerror = () => reject(req.error);
-  });
-  db.close();
-  return blob;
+  try {
+    return await new Promise<Blob | null>((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      tx.onerror = tx.onabort = () => reject(tx.error);
+      const req = tx.objectStore(IDB_STORE).get(id);
+      req.onsuccess = () => resolve(req.result ? (req.result as SBMediaRow).blob : null);
+      req.onerror = () => reject(req.error);
+    });
+  } finally { db.close(); }
 }
 
 
@@ -762,12 +764,20 @@ function useTileHandler<A extends unknown[], R>(handler: (...args: A) => R) {
 
 type WorkspaceProps = {
   catalog: ProjectCatalog; projectId: string; projectsOpen: boolean;
-  onProjectsOpen: (open: boolean) => void; onProjectAction: (action: ProjectAction) => boolean;
+  onProjectsOpen: (open: boolean) => void; onProjectAction: (action: ProjectAction) => boolean|Promise<boolean>;
   onBackupRestored: (catalog: ProjectCatalog) => void;
   storage:WorkspaceStorage; mediaScope?:string; demo?:boolean; hosted?:HostedEditorState; hostedDraft?:ReturnType<typeof makeHostedDraft>;
+  hostedCatalog?:HostedCatalogReply;
+  onHostedOpen?:(id:string,beforeLeave:()=>boolean)=>Promise<void>;
+  onHostedAction?:(command:HostedCatalogAction,beforeLeave:()=>boolean)=>Promise<void>;
+  onHostedRefresh?:()=>Promise<void>;
+  onHostedLock?:()=>void;
+  onHostedShareChanged?:(id:string,expiresAt:number|null)=>void;
 };
 function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectAction, onBackupRestored,
-  storage:localStorage,mediaScope,demo,hosted,hostedDraft }: WorkspaceProps) {
+  storage:localStorage,mediaScope,demo,hosted,hostedDraft,hostedCatalog,onHostedOpen,onHostedAction,onHostedRefresh,onHostedShareChanged,onHostedLock }: WorkspaceProps) {
+  const localPreviewPool = React.useMemo(() => makeLocalMediaPreviewPool(id => idbGetBlob(id, mediaScope)), [mediaScope]);
+  useEffect(() => () => localPreviewPool.clear(), [localPreviewPool]);
   const legacyWorkspace = projectId === SHARED_PROJECT && !demo && !hosted;
   const [cloudPass,setCloudPass] = useState<string|null>(null);
   const cloudPassRef = useRef<string|null>(null);
@@ -777,7 +787,8 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   const [cloudReview,setCloudReview] = useState<(RemoteBoard & { board:BoardKey; backupOffered:boolean }) | null>(null);
   const { ask: askEditor, element: editorDialog } = useEditorDialog();
   const projectsButtonRef = useRef<HTMLButtonElement>(null);
-  const [hostedShare,setHostedShare]=useState<HostedReviewRecord|null>(()=>hosted&&!hosted.readKey?loadHostedReviewRecord(localStorage):null);
+  const [workspaceSharePrompt,setWorkspaceSharePrompt]=useState<{id:string;name:string;revision:number}|null>(null);
+  const [workspaceReviewUrl,setWorkspaceReviewUrl]=useState('');
   const [hostedSharePrivate,setHostedSharePrivate]=useState(false);
   const [hostedBusy,setHostedBusy]=useState(false);
   const hostedOperation=useRef(false);
@@ -795,6 +806,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   const [readyBackup,setReadyBackup] = useState<{ href:string; filename:string; onDownload?:()=>void }|null>(null);
   useEffect(() => () => { if (backupHref.current) URL.revokeObjectURL(backupHref.current); }, []);
   const workspaceLive = useRef(true);
+  const mountedWorkspace=useRef(catalog.workspaces.find(workspace=>workspace.id===(hosted?.workspace.workspaceId??projectId)));
   useEffect(() => { workspaceLive.current = true; return () => { workspaceLive.current = false; }; }, []);
   const [savedView] = useState(() => loadWorkspaceView(localStorage, projectId));
   const [board, setBoard] = useState<BoardKey>(() => new URLSearchParams(location.search).has('styleboardAi') ? 'styleboard' : savedView.board);
@@ -809,7 +821,8 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     });
   }
   function saveWorkspaceData(key:string,value:string) {
-    const status=workspaceDisk.write(key,value);
+    const status=hostedDraft&&!hostedDraft.isCurrent()?'conflict':workspaceDisk.write(key,value);
+    if(status!=='saved')hostedDraft?.rememberVolatileDraft(key,value);
     markLocalSave(key,status);
     return status==='saved';
   }
@@ -821,13 +834,16 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
       for (const key of ['styleboard:'+board, 'sb:canvas:'+board]) {
-        if ((event.key===null || event.key===(mediaScope?'sb:hosted-v1:'+mediaScope+':':'')+projectStorageKey(projectId,key)) && workspaceDisk.stale(key))
-          markLocalSave(key,'conflict');
+        const changedHostedDraft=hostedDraft&&hostedDraft.isRelatedStorageEvent(event.key)&&!hostedDraft.isCurrent();
+        const changedLocalDraft=!hostedDraft&&(event.key===null || event.key===(mediaScope?'sb:hosted-v1:'+mediaScope+':':'')+projectStorageKey(projectId,key))&&workspaceDisk.stale(key);
+        if(changedHostedDraft||changedLocalDraft)markLocalSave(key,'conflict');
       }
     };
     window.addEventListener('storage',onStorage);
     return () => window.removeEventListener('storage',onStorage);
-  },[board,projectId,workspaceDisk,mediaScope]);
+  },[board,projectId,workspaceDisk,mediaScope,hostedDraft]);
+  const compactEditor = React.useSyncExternalStore(subscribeCompactEditor, compactEditorMatches, () => false);
+  const tablet = React.useSyncExternalStore(subscribeTabletEditor, tabletEditorMatches, () => false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [activeMediaId, setActiveMediaId] = useState<string | null>(null);
   const onActiveMediaChange = React.useCallback((id: string, active: boolean) => {
@@ -1117,41 +1133,47 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
 
   const [savingBoard, setSavingBoard] = useState(false);
   const [exportingBoard, setExportingBoard] = useState(false);
+  const settingsRole=workspaceSettingsRole(demo,hosted);
+  const designAllowed=workspaceSettingsAllowsAi(settingsRole);
+  const [designChecking,setDesignChecking]=useState(false);
   const [designStatus, setDesignStatus] = useState<DesignStatus>({ state: 'unavailable' });
   const exportTaskRef = useRef({ epoch: 0, busy: false });
-  const designMode = items.some(item => item.approved && effectiveMediaKind(item) !== 'site')
+  const designMode = designAllowed && items.some(item => item.approved && effectiveMediaKind(item) !== 'site'
+    && isDesignPreviewEligible(item,!!hosted))
     ? designButtonMode(designStatus) : 'archive';
   useEffect(() => {
     const url = new URL(location.href);
     const returned = url.searchParams.get('styleboardAi');
-    if (!returned) return;
+    if (!returned || !designAllowed) return;
     setSettingsOpen(true);
     url.searchParams.delete('styleboardAi');
     window.history.replaceState(window.history.state, '', url.pathname + url.search + url.hash);
     showToast(returned === 'connected'
       ? 'OpenRouter connected. Click design.md to review sending previews.'
       : 'OpenRouter was not connected. You can still export a ZIP.', returned === 'connected' ? 'ok' : 'err');
-  }, []);
+  }, [designAllowed]);
   useEffect(() => {
-    if (demo || hosted || board !== 'styleboard' && !settingsOpen) return;
+    if (!designAllowed || board !== 'styleboard' && !settingsOpen) return;
     let active = true;
     const refresh = () => {
       if (exportTaskRef.current.busy) return;
+      setDesignChecking(true);
       void designAiRequest('status').then(status => {
         if (active && !exportTaskRef.current.busy) setDesignStatus(status);
-      }).catch(() => { if (active && !exportTaskRef.current.busy) setDesignStatus({ state: 'unavailable' }); });
+      }).catch(() => { if (active && !exportTaskRef.current.busy) setDesignStatus({ state: 'unavailable' }); })
+        .finally(()=>{if(active)setDesignChecking(false);});
     };
     refresh();
     window.addEventListener('focus', refresh);
     return () => { active = false; window.removeEventListener('focus', refresh); };
-  }, [board, settingsOpen,demo,hosted]);
+  }, [board, settingsOpen,designAllowed]);
   useEffect(() => {
-    if (board !== 'styleboard' || !designStatus.retryAt) return;
+    if (!designAllowed || board !== 'styleboard' || !designStatus.retryAt) return;
     const timer = window.setTimeout(() => {
       void designAiRequest('status').then(setDesignStatus).catch(() => setDesignStatus({ state: 'unavailable' }));
     }, Math.max(1000, designStatus.retryAt - Date.now() + 200));
     return () => window.clearTimeout(timer);
-  }, [board, designStatus.retryAt]);
+  }, [board, designStatus.retryAt,designAllowed]);
   const exportFileRef = useRef<{ items: SBItem[]; size: CanvasSize; href: string; missing: number; retry: boolean; expires: number } | null>(null);
   useEffect(() => () => {
     exportTaskRef.current.epoch++;
@@ -1216,6 +1238,14 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   }));
 
   const canvasByBoardRef = useRef(canvasByBoard);
+  useLayoutEffect(()=>{
+    if(!hostedDraft)return;
+    return ()=>{
+      const target=boardRef.current;
+      hostedDraft.rememberVolatileDraft('styleboard:'+target,JSON.stringify(itemsRef.current));
+      hostedDraft.rememberVolatileDraft('sb:canvas:'+target,JSON.stringify({version:2,...canvasByBoardRef.current[target]}));
+    };
+  },[hostedDraft]);
 
   function setBoardCanvas(targetBoard: BoardKey, size: CanvasSize) {
     if (sameCanvasSize(canvasByBoardRef.current[targetBoard], size)) return;
@@ -1226,7 +1256,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   }
 
   function markBoardEdit() {
-    onProjectAction({ kind: 'edit', id: projectId, at: Date.now() });
+    void onProjectAction({ kind: 'edit', id: projectId, at: Date.now() });
   }
 
   const canvas = canvasByBoard[board];
@@ -1353,12 +1383,18 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   const containerRef = useRef<HTMLDivElement | null>(null);
   const topChromeRef = useRef<HTMLDivElement | null>(null);
   const bottomChromeRef = useRef<HTMLDivElement | null>(null);
+  const mobileTopChromeRef = useRef<HTMLDivElement | null>(null);
+  const mobileBottomChromeRef = useRef<HTMLDivElement | null>(null);
   const compactHudHostRef = useRef<HTMLDivElement | null>(null);
   const [chromeFrame, setChromeFrame] = useState<StageFrame | null>(null);
   const measureChromeFrame = () => {
     const stage = containerRef.current;
+    const mobileTop = mobileTopChromeRef.current;
+    const mobileBottom = mobileBottomChromeRef.current;
+    const topPanel = mobileTop?.getClientRects().length ? mobileTop : topChromeRef.current;
+    const bottomPanel = mobileBottom?.getClientRects().length ? mobileBottom : bottomChromeRef.current;
     return stage ? frameBetweenChrome(stage.getBoundingClientRect(),
-      topChromeRef.current?.getBoundingClientRect(), bottomChromeRef.current?.getBoundingClientRect()) : null;
+      topPanel?.getBoundingClientRect(), bottomPanel?.getBoundingClientRect()) : null;
   };
   useLayoutEffect(() => {
     const measure = () => {
@@ -1368,7 +1404,8 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     };
     measure();
     const observer = new ResizeObserver(measure);
-    for (const element of [containerRef.current, topChromeRef.current, bottomChromeRef.current]) {
+    for (const element of [containerRef.current, topChromeRef.current, bottomChromeRef.current,
+      mobileTopChromeRef.current, mobileBottomChromeRef.current]) {
       if (element) observer.observe(element);
     }
     window.addEventListener('resize', measure);
@@ -1380,11 +1417,23 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     [board, W, H, canvasW, canvasH]);
   const { visibleTiles, viewport, mediaTileIds, overviewRects, pickTileAt, getTileDisplayExtent } =
     useVisibleTiles(displayItems, cam, GRID, containerRef, selectedId, effectiveMediaKind, activeMediaId, contentBounds, board, displayEdge, true);
+  const panelBlankHit=useTileHandler((event:Pick<MouseEvent,'target'|'clientX'|'clientY'>)=>
+    blankEditorPanelHit(event,containerRef.current,point=>pickTileAt(point)));
+  useEffect(()=>{
+    if(!projectsOpen&&!settingsOpen)return;
+    return listenForOutsidePanelTap(document,panelBlankHit,()=>{
+      if(projectsOpen)onProjectsOpen(false);
+      if(settingsOpen)setSettingsOpen(false);
+    });
+  },[projectsOpen,settingsOpen,onProjectsOpen,panelBlankHit]);
   const touchPointersRef = useRef(new Map<number, StagePoint>());
   const touchGestureRef = useRef<StageTouch | null>(null);
   const touchMovedRef = useRef(false);
   const mouseGestureRef = useRef<{ pointer: number; kind: 'pan' | 'inspect'; start: StagePoint; camera: BoardCamera } | null>(null);
   const editGestureRef = useRef<StageEdit | null>(null);
+  useLayoutEffect(() => {
+    if (compactEditor && editGestureRef.current) clearStageGestures();
+  }, [compactEditor]);
   useEffect(() => () => {
     const edit = editGestureRef.current;
     if (edit?.kind === 'resize') cancelResizeFrame(edit);
@@ -1402,7 +1451,10 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
       && (!initializedCameraRef.current.styleboard || initialStyleboardEmptyRef.current);
     const first = board === 'styleboard' ? items[0] : undefined;
     const leftAligned = board === 'styleboard' && (!first || first.gx === 0);
-    setCam(artboardStartCamera(frame, { width: canvasW, height: canvasH }, scale, leftAligned));
+    const start = artboardStartCamera(frame, { width: canvasW, height: canvasH }, scale, leftAligned);
+    // Left-aligned Styleboard starts flush on phones. Do not change the
+    // framing gutter (used for controls) or a camera the user has placed.
+    setCam(leftAligned && window.matchMedia('(max-width: 600px)').matches ? { ...start, tx: 0 } : start);
     if (board === 'styleboard') initialStyleboardEmptyRef.current = initialStyleboard && !first;
   }
 
@@ -1452,33 +1504,47 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   }
 
   function buildLocalBackup(recovery = false): BackupProjectInput | null {
-    const latest=loadProjectCatalog(localStorage);
-    const active=latest.workspaces.find(w=>w.id===projectId);
+    const latest=hosted?catalog:loadProjectCatalog(localStorage);
+    const active=latest.workspaces.find(w=>w.id===(hosted?.workspace.workspaceId??projectId))
+      ?? (hosted&&recovery?mountedWorkspace.current:undefined);
     if (!active) return null;
-    const folder=latest.projects.find(p=>p.id===active.projectId);
+    const partial=hostedDraft?.hasIncompleteBase()===true;
+    if(partial&&!recovery)throw new ProjectBackupError('changed','This older draft has missing parts. Use the partial recovery ZIP before leaving this tab.');
+    const folder=hosted?undefined:latest.projects.find(p=>p.id===active.projectId);
     const members=!recovery && folder ? latest.workspaces.filter(w=>w.projectId===folder.id) : [active];
-    const name=recovery ? `${active.name.slice(0,100)} recovery` : folder?.name ?? active.name;
+    const suffix=partial?' partial recovery':' recovery';
+    const name=recovery ? active.name.slice(0,80-suffix.length)+suffix : folder?.name ?? active.name;
     return {name,pinned:recovery ? false : folder?.pinned ?? false,workspaces:members.map(workspace=>{
-      const isCurrent=workspace.id===projectId;
+      const localId=hosted?SHARED_PROJECT:workspace.id;
+      const isCurrent=localId===projectId;
+      const backupItems=(items:SBItem[])=>hosted?hostedBackupReferences(items):items;
       const boardData=(key:BoardKey)=>{
         const fallback=key==='moodboard'?{w:3840,h:2160}:{w:3840,h:3840};
         const currentBoard=isCurrent && boardRef.current===key;
-        if (recovery) return currentBoard ? {canvas:canvasByBoardRef.current[key],items:itemsRef.current} : {canvas:fallback,items:[]};
+        if (recovery && !hosted) return currentBoard ? {canvas:canvasByBoardRef.current[key],items:backupItems(itemsRef.current)} : {canvas:fallback,items:[]};
+        // A hosted conflict can affect edits on both boards. The inactive
+        // board comes from the current tab's draft, never the other tab.
+        if (recovery && currentBoard) return {canvas:canvasByBoardRef.current[key],items:backupItems(itemsRef.current)};
         try {
-          const source=localStorage.getItem(projectStorageKey(workspace.id,'styleboard:'+key));
+          const source=localStorage.getItem(projectStorageKey(localId,'styleboard:'+key));
           const stored=parseSavedBackupBoard(source) as SBItem[];
-          const savedCanvas=localStorage.getItem(projectStorageKey(workspace.id,'sb:canvas:'+key));
+          const savedCanvas=localStorage.getItem(projectStorageKey(localId,'sb:canvas:'+key));
           if (savedCanvas!==null) {
             const size=JSON.parse(savedCanvas);
             if(!size || ![size.w,size.h].every(value=>Number.isSafeInteger(value) && value>0 && value<=MAX_ARTBOARD_SIDE)) throw Error();
           }
-          return {canvas:isCurrent ? canvasByBoardRef.current[key] : loadCanvasSize(key,fallback,workspace.id,undefined,localStorage),
-            items:currentBoard ? itemsRef.current : stored};
+          const items=backupItems(currentBoard ? itemsRef.current : stored);
+          if(partial&&hostedDraft&&!hostedDraft.isFieldKnown('sb:canvas:'+key as `sb:canvas:${BoardKey}`)){
+            const canvas=containingCanvas(key,fallback,items);
+            if(!canvas)throw new ProjectBackupError('invalid','The known parts of this older draft do not fit a valid recovery canvas.');
+            return {canvas,items};
+          }
+          return {canvas:isCurrent ? canvasByBoardRef.current[key] : loadCanvasSize(key,fallback,localId,undefined,localStorage),items};
         } catch {
           throw new ProjectBackupError('invalid', 'A saved board could not be read. No full backup was created. Open the board and prepare a recovery backup for work you can see.');
         }
       };
-      const view=loadWorkspaceView(localStorage,workspace.id);
+      const view=loadWorkspaceView(localStorage,localId);
       if (isCurrent) {
         view.board=boardRef.current;
         for(const key of BOARD_KEYS) {
@@ -1486,7 +1552,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
             view.cameras[key]=cameraRef.current[key];
         }
       }
-      return {id:workspace.id,name:workspace.name,pinned:workspace.pinned,archived:workspace.archived,
+      return {id:localId,name:workspace.name,pinned:workspace.pinned,archived:workspace.archived,
         editedAt:workspace.editedAt,openedAt:workspace.openedAt,view,
         boards:{moodboard:boardData('moodboard'),styleboard:boardData('styleboard')}};
     })};
@@ -1507,8 +1573,11 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
       if (!workspaceLive.current) return;
       const base=source.name.replace(/[^\p{L}\p{N}._-]+/gu,'-').slice(0,64) || 'project';
       offerBackupDownload(result.blob,base+'.styleboard.zip');
-      showToast(recovery ? 'Recovery ZIP prepared for the current board only.'
-        : 'Backup prepared. Download ZIP keeps local originals and external references.', 'ok');
+      const missing=result.unavailableMedia? ` ${result.unavailableMedia} private-media cards were kept without their original files.`:'';
+      showToast((recovery ? (hostedDraft?.hasIncompleteBase()
+        ? 'Partial recovery ZIP ready. Missing parts were not copied from newer cloud boards.'
+        : hosted?'Recovery ZIP prepared for both boards in this tab.':'Recovery ZIP prepared for the current board only.')
+        : 'Backup prepared. Download ZIP keeps local originals and external references.')+missing, 'ok');
     } catch(error) {
       showToast(error instanceof ProjectBackupError ? error.message : 'Could not prepare a complete backup.', 'err');
     } finally { backupOperation.current=false;setBackupBusy(false); }
@@ -1521,7 +1590,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
       const parsed=await readProjectBackup(file);
       if(!workspaceLive.current)return;
       const confirmed=await askEditor({title:'Restore a new project?',
-        detail:'Restore '+parsed.project.name+' as a separate local project, with '+parsed.localAssets+' local originals and '+parsed.externalReferences+' external references. Existing boards stay untouched.',
+        detail:'Restore '+parsed.project.name+' as a separate local project, with '+parsed.localAssets+' local originals and '+parsed.externalReferences+' external references.'+(parsed.unavailableMedia?' '+parsed.unavailableMedia+' cards are missing their original files.':'')+' Existing boards stay untouched.',
         accept:'Restore a copy'});
       if(!confirmed || !workspaceLive.current)return;
       const transfer=()=>restoreProjectBackup(parsed,{
@@ -1529,12 +1598,12 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
         stageMedia:assets=>stageProjectBackupMedia(()=>idbOpen(mediaScope),IDB_STORE,assets),
         commitCatalog:(prior,next)=>{
           if(!workspaceLive.current || localStorage.getItem(PROJECT_CATALOG_KEY)!==prior)return false;
-          localStorage.setItem(PROJECT_CATALOG_KEY,JSON.stringify(next));
-          return true;
+          const encoded=JSON.stringify(next);
+          localStorage.setItem(PROJECT_CATALOG_KEY,encoded);
+          return localStorage.getItem(PROJECT_CATALOG_KEY)===encoded;
         },
       });
-      const next=await (typeof navigator.locks?.request === 'function'
-        ? navigator.locks.request('styleboard-project-restore',transfer) : transfer());
+      const next=await withProjectCatalogLock(demo?'demo':'local',transfer,navigator.locks);
       if(workspaceLive.current){onBackupRestored(next);showToast('Restored as a new project on this device.', 'ok');}
     } catch(error) {
       showToast(error instanceof ProjectBackupError ? error.message : 'Could not restore the project backup.', 'err');
@@ -1636,7 +1705,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   }
 
   async function changeOpenRouterConnection(connect: boolean) {
-    if (settingsBusy) return;
+    if (!designAllowed || settingsBusy) return;
     setSettingsBusy(true);
     try {
       if (connect) {
@@ -1646,7 +1715,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
         window.location.assign(auth);
       } else {
         const state = await designAiRequest('disconnect');
-        if (state.state !== 'connect') throw Error();
+        if (state.connected===true) throw Error();
         setDesignStatus(await designAiRequest('status'));
         showToast('OpenRouter disconnected on this browser.', 'ok');
       }
@@ -1661,7 +1730,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     if (task.busy || !hasApprovedStyleboardReferences(target, items)) return;
     const size = canvasByBoardRef.current.styleboard;
     const previous = exportFileRef.current;
-    if (designMode === 'archive' && previous?.items === items && previous.size === size && !previous.retry) {
+    if (designMode === 'archive' && previous?.items === items && previous.size === size && !previous.retry && previous.missing===0) {
       previous.retry = true;
       try { requestStyleboardZipDownload(previous.href); }
       catch { showToast('The browser blocked the ZIP download.', 'err'); }
@@ -1684,20 +1753,26 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
         if (status.state === 'ready') {
           consent = (await askEditor({ title: 'Send approved previews?', accept: 'Generate design.md', cancel: 'ZIP only',
             detail: 'OpenRouter and ' + (status.provider ?? 'the configured model provider')
-              + ' receive up to 24 small previews. Continue only if they are public, non-confidential and contain no personal data. Originals and site links are not sent.' })) !== null;
+              + ' receive up to 24 small previews. Continue only if they are public, non-confidential and contain no personal data. Hosted private media, originals and site links are not sent.' })) !== null;
           if (!workspaceLive.current || epoch !== task.epoch) return;
         }
       }
       showToast(consent ? 'Preparing approved previews…' : 'Preparing Styleboard ZIP…', 'ok');
       const prepared = await collectStyleboardExport(target, items, {
-        getKind: effectiveMediaKind, resolveLocalBlob: url => idbGetBlob(idFromIdbUrl(url),mediaScope),
+        getKind: effectiveMediaKind, hostedEditor:!!hosted, resolveLocalBlob: url => idbGetBlob(idFromIdbUrl(url),mediaScope),
+        resolveHostedOriginal:hosted && !hosted.readKey ? makeHostedOriginalResolver(hosted.workspace.workspaceId,items) : undefined,
       });
       if (!prepared || epoch !== task.epoch) return;
-      if (!prepared.entries.length) { showToast('No approved media or public links were available to archive.', 'err'); return; }
+      if (!prepared.entries.length) {
+        showToast(prepared.missingHosted
+          ? 'Approved hosted originals could not be downloaded. Save any approval changes and try again.'
+          : 'No approved media or public links were available to archive.', 'err');
+        return;
+      }
       let markdown: string | undefined;
       let notice = '';
       if (consent) {
-        const { previews, available } = await prepareDesignPreviews(prepared.entries);
+        const { previews, available } = await prepareDesignPreviews(prepared.previewEntries);
         if (epoch !== task.epoch) return;
         if (!previews.length) notice = 'No usable media previews. ';
         else {
@@ -1706,7 +1781,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
           if (epoch !== task.epoch) return;
           if (result.state === 'generated' && result.markdown) {
             markdown = result.markdown;
-            setDesignStatus({ state: 'daily', retryAt: result.retryAt });
+            setDesignStatus(previous=>({...previous,state:'daily',retryAt:result.retryAt,connected:result.connected??true}));
             if (previews.length < available) notice = `Design used ${previews.length} of ${available} available previews. `;
           } else {
             setDesignStatus({ ...result, retryAt: result.retryAt ?? Date.now() + 60_000 });
@@ -1731,7 +1806,8 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
       }, 60_000);
       // The completed daily design is never reachable from a later .zip click.
       if (!markdown) exportFileRef.current = { items, size, href, missing: prepared.missing, retry: false, expires };
-      const missing = prepared.missing ? ` ${prepared.missing} approved references were unavailable.` : '';
+      const missing = (prepared.missing ? ` ${prepared.missing} approved references were unavailable.` : '')
+        + (prepared.missingHosted ? ' Some hosted originals could not be downloaded. Save any approval changes before retrying.' : '');
       try {
         requestStyleboardZipDownload(href);
         showToast(notice + (markdown ? 'Design ZIP ready.' : 'Media and links ZIP ready.') + missing,
@@ -1810,7 +1886,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     }
     if (e.key === 'Delete' || e.key === 'Backspace') {
       e.preventDefault();
-      if (e.repeat) return;
+      if (compactEditor || e.repeat) return;
       const item = current.find(tile => tile.id === selectedId) ?? current[current.length - 1];
       if (item) deleteTile(item.id);
     }
@@ -1934,12 +2010,109 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     }
   }
 
+  const canProjectCommand=(command:ProjectCommand)=>{
+    if(!hosted)return !['share-workspace','stop-sharing-workspace'].includes(command.kind)&&(!demo||command.kind!=='share-project');
+    if(!hostedCatalog||hostedBusy||savingBoard||exportTaskRef.current.busy||heavyBusy)return false;
+    if(command.kind==='share-project')return false;
+    if((command.kind==='archive-workspace'||command.kind==='delete-workspace')&&command.id===hostedCatalog.anchorId)return false;
+    return true;
+  };
+  const hostedSharing:Record<string,WorkspaceSharing|undefined>={};
+  for(const w of hostedCatalog?.catalog.workspaces??[])hostedSharing[w.id]=w.shareActive&&typeof w.shareExpiresAt==='number'&&w.shareExpiresAt>Date.now()
+    ?{state:'active',expiresAt:w.shareExpiresAt}:{state:'inactive'};
+
+  async function hostedProjectCommand(command:ProjectCommand) {
+    if(!hostedCatalog||!onHostedAction||!onHostedOpen||!canProjectCommand(command)||hostedOperation.current)return;
+    const id='id' in command?command.id:'';
+    const info=hostedCatalog.catalog.workspaces.find(w=>w.id===id);
+    const folder=hostedCatalog.catalog.projects.find(p=>p.id===id);
+    const current=hosted?.workspace.workspaceId;
+    const needsSnapshot=command.kind==='open'||command.kind==='new-workspace'||command.kind==='archive-project-workspaces'
+      ||((command.kind==='archive-workspace'||command.kind==='delete-workspace')&&id===current);
+    function snapshotLocal(){
+      if(!workspaceLive.current)return false;
+      const target=boardRef.current;
+      return saveBoard(target,itemsRef.current,projectId)&&saveWorkspaceData('sb:canvas:'+target,
+        JSON.stringify({version:2,...canvasByBoardRef.current[target]}));
+    }
+    try{
+      if(command.kind==='share-workspace'){
+        if(!info||hostedSharing[info.id]?.state==='active')return;
+        setHostedSharePrivate(false);
+        setWorkspaceSharePrompt({id:info.id,name:info.name,revision:info.revision});
+        return;
+      }
+      if(command.kind==='stop-sharing-workspace'){
+        if(!info||hostedSharing[info.id]?.state!=='active')return;
+        hostedOperation.current=true;setHostedBusy(true);
+        try {
+          await hostedRequest('owner-revoke-review',typeof info.shareExpiresAt==='number'?{shareExpiresAt:info.shareExpiresAt}:{},undefined,info.id);
+          onHostedShareChanged?.(info.id,null);
+          void onHostedRefresh?.().catch(()=>undefined);
+          showToast('Review link stopped.', 'ok');
+        }finally{hostedOperation.current=false;setHostedBusy(false);}
+        return;
+      }
+      let resolved:HostedCatalogAction|null=null;
+      if(command.kind==='open'){
+        if(!info||info.archived||id===current)return;
+        if(!snapshotLocal()){showToast('Could not save the local draft. The current workspace remains open.', 'err');return;}
+        hostedOperation.current=true;setHostedBusy(true);
+        try {await onHostedOpen(id,snapshotLocal);}finally{hostedOperation.current=false;setHostedBusy(false);}
+        return;
+      }else if(command.kind==='new-project'||command.kind==='new-workspace'){
+        const label=command.kind==='new-project'?'project':'workspace';
+        const name=await askEditor({title:'New '+label,accept:'Create',field:{name:label+' name'}});
+        if(!name?.trim()||!workspaceLive.current)return;
+        resolved=command.kind==='new-project'?{kind:command.kind,name:name.trim()}:
+          {kind:command.kind,name:name.trim(),projectId:command.projectId};
+      }else if(command.kind==='rename-project'||command.kind==='rename-workspace'){
+        const currentName=(command.kind==='rename-project'?folder:info)?.name;
+        if(!currentName)return;
+        const name=await askEditor({title:'Rename',accept:'Save name',field:{name:'Name',initial:currentName}});
+        if(!name?.trim()||!workspaceLive.current)return;
+        resolved={kind:command.kind,id,name:name.trim()};
+      }else if(command.kind==='delete-workspace'){
+        if(!info||id===hostedCatalog.anchorId)return;
+        const confirmation=await askEditor({title:'Permanently delete workspace?',danger:true,accept:'Delete workspace',
+          detail:'This removes both saved boards and stops its Review link. It does not delete other workspaces. Type '+info.name+' to confirm.',
+          field:{name:'Workspace name'}});
+        if(confirmation?.trim()!==info.name||!workspaceLive.current)return;
+        resolved={kind:command.kind,id,name:info.name,revision:info.revision};
+      }else if(command.kind==='remove-project'||command.kind==='archive-project-workspaces'){
+        if(!folder)return;
+        const removing=command.kind==='remove-project';
+        const confirmed=await askEditor({title:removing?'Remove project?':'Archive project workspaces?',
+          detail:removing?'The project folder will be removed; its workspaces stay under Workspaces.':'The active workspaces in this project move to Archive.',
+          accept:removing?'Remove project':'Archive workspaces'});
+        if(!confirmed||!workspaceLive.current)return;
+        resolved={kind:command.kind,id};
+      }else if(command.kind==='move-workspace'){
+        resolved={kind:command.kind,id,projectId:command.projectId};
+      }else if(command.kind==='pin-project'||command.kind==='pin-workspace'||command.kind==='archive-workspace'||command.kind==='restore-workspace'){
+        resolved={kind:command.kind,id};
+      }
+      if(!resolved||!workspaceLive.current||hostedOperation.current)return;
+      if(needsSnapshot&&!snapshotLocal()){showToast('Could not save the local draft. No workspace action was taken.', 'err');return;}
+      hostedOperation.current=true;setHostedBusy(true);
+      try {await onHostedAction(resolved,snapshotLocal);}finally{hostedOperation.current=false;setHostedBusy(false);}
+    }catch(error){
+      const code=error instanceof HostedRequestError?error.code:'unavailable';
+      showToast(code==='protected_workspace'?'This workspace is protected.'
+        :code==='stale_revision'||code==='catalog_changed'?'The cloud workspace changed. Reopen Projects and try again.'
+        :code==='timeout'?'No confirmation arrived. Reopen Projects to check before retrying. Your draft is kept.'
+        :code==='local_draft_unsaved'?'Could not keep the latest local draft. The current workspace is still open; prepare a recovery backup.'
+        :'Could not confirm the cloud workspace action. Your local draft is kept.', 'err');
+    }
+  }
+
   async function projectCommand(command: ProjectCommand) {
     const current = loadProjectCatalog(localStorage);
     const id = 'id' in command ? command.id : '';
     const workspace = current.workspaces.find(w => w.id === id);
     const project = current.projects.find(p => p.id === id);
-    if (hosted) { if(command.kind==='share-project'&&!hosted.readKey)setSettingsOpen(true); return; }
+    if (hosted) {await hostedProjectCommand(command);return;}
+    if (command.kind==='share-workspace'||command.kind==='stop-sharing-workspace')return;
     if (command.kind === 'share-project') {
       if (demo) { showToast('Demo stays on this device and cannot create cloud links.', 'err');return; }
       if (project) prepareShareDialog(project.id);
@@ -1963,16 +2136,16 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
       showToast('Could not save your edits on this device. The workspace is still open.', 'err');
       return false;
     };
-    const update = (action: ProjectAction) => {
-      if (!onProjectAction(action)) showToast('Could not update the workspace list on this device.', 'err');
+    const update = async (action: ProjectAction) => {
+      if (!await onProjectAction(action) && workspaceLive.current) showToast('Could not update the workspace list on this device.', 'err');
     };
     if (command.kind === 'new-project' || command.kind === 'new-workspace') {
       const isProject = command.kind === 'new-project';
       const label = isProject ? 'project' : 'workspace';
       const name = await askEditor({ title: 'New ' + label, accept: 'Create', field: { name: isProject ? 'Project name' : 'Workspace name' } });
       if (!name?.trim() || !workspaceLive.current) return;
-      if (command.kind === 'new-project') update({ kind: 'new-project', id: newProjectId(), name });
-      else if (switchSnapshot()) update({ kind: 'new-workspace', id: newWorkspaceId(), projectId: command.projectId, name, at: Date.now() });
+      if (command.kind === 'new-project') await update({ kind: 'new-project', id: newProjectId(), name });
+      else if (switchSnapshot()) await update({ kind: 'new-workspace', id: newWorkspaceId(), projectId: command.projectId, name, at: Date.now() });
       return;
     }
     if (!workspaceLive.current) return;
@@ -1984,7 +2157,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
       if (!workspace) return;
       const name = await askEditor({ title: 'Rename workspace', accept: 'Rename',
         field: { name: 'Workspace name', initial: workspace.name } });
-      if (name?.trim() && workspaceLive.current) update({ kind: command.kind, id, name });
+      if (name?.trim() && workspaceLive.current) await update({ kind: command.kind, id, name });
       return;
     }
     if (command.kind === 'remove-project' || command.kind === 'archive-project-workspaces') {
@@ -2000,16 +2173,16 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
       const latest = loadProjectCatalog(localStorage);
       if (!remove && latest.workspaces.some(w => w.id === projectId && w.projectId === project.id && w.id !== SHARED_PROJECT)
         && !switchSnapshot()) return;
-      update({ kind: command.kind, id });
+      await update({ kind: command.kind, id });
       return;
     }
     if (command.kind === 'pin-project') {
-      if (project) update({ kind: command.kind, id });
+      if (project) await update({ kind: command.kind, id });
       return;
     }
     if (!workspace) return;
     if (command.kind === 'open') {
-      if (!workspace.archived && id !== projectId && switchSnapshot()) update({ kind: 'select', id, at: Date.now() });
+      if (!workspace.archived && id !== projectId && switchSnapshot()) await update({ kind: 'select', id, at: Date.now() });
     } else if (command.kind === 'delete-workspace') {
       if (id === SHARED_PROJECT) return;
       const answer = await askEditor({ title: 'Permanently delete workspace?', danger: true, accept: 'Delete workspace',
@@ -2019,18 +2192,18 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
       if (answer.trim() !== workspace.name || loadProjectCatalog(localStorage).workspaces.find(w => w.id === id)?.name !== workspace.name) {
         showToast('Workspace name did not match. Nothing was deleted.', 'err'); return;
       }
-      update({ kind: command.kind, id });
+      await update({ kind: command.kind, id });
     } else if (command.kind === 'move-workspace') {
-      update({ kind: command.kind, id, projectId: command.projectId });
+      await update({ kind: command.kind, id, projectId: command.projectId });
     } else if (command.kind !== 'archive-workspace' || id !== projectId || switchSnapshot()) {
-      update({ kind: command.kind, id });
+      await update({ kind: command.kind, id });
     }
   }
 
-  function saveProjectEditor() {
+  async function saveProjectEditor() {
     if (!editingProject || !projectEditor?.name.trim()) return;
-    if (onProjectAction({ kind: 'rename-project', id: editingProject.id, name: projectEditor.name })) setProjectEditor(null);
-    else showToast('Could not update the project on this device.', 'err');
+    if (await onProjectAction({ kind: 'rename-project', id: editingProject.id, name: projectEditor.name })) setProjectEditor(null);
+    else if(workspaceLive.current)showToast('Could not update the project on this device.', 'err');
   }
 
   function switchBoard(nextBoard: BoardKey) {
@@ -2062,17 +2235,31 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     showToast(ok ? 'Saved on this device.' : 'Not saved. Download a recovery backup before closing this tab.',ok?'ok':'err');
   }
 
+  function lockHostedEditor() {
+    if(!hosted||!onHostedLock||hostedOperation.current||backupOperation.current)return;
+    const target=boardRef.current;
+    if(!saveBoard(target,itemsRef.current,projectId)||!saveWorkspaceData('sb:canvas:'+target,
+      JSON.stringify({version:2,...canvasByBoardRef.current[target]}))){
+      showToast('Cannot safely lock yet. Prepare a recovery backup before leaving this tab.', 'err');
+      return;
+    }
+    onHostedLock();
+  }
+
   async function saveHostedWorkspace() {
     if(!hosted||!hostedDraft||hostedOperation.current)return;
     hostedOperation.current=true;setHostedBusy(true);
     const target=boardRef.current,sampling=itemsRef.current;
     try{
-      const localCanvas=canvasByBoardRef.current[target];
+      if(!hostedDraft.isCurrent())throw new HostedRequestError('local_draft_conflict',409);
+      const canvases=canvasByBoardRef.current;
+      const localCanvas=canvases[target];
       if(!saveBoard(target,sampling,projectId)||!saveWorkspaceData('sb:canvas:'+target,JSON.stringify({version:2,...localCanvas})))
         throw new HostedRequestError('local_draft_unsaved',409);
+      const baseRevision=hostedDraft.revision(), draftVersion=hostedDraft.version();
       const boards={} as HostedWorkspace['boards'];
       for(const key of HOSTED_BOARDS){
-        const size=canvasByBoardRef.current[key];
+        const size=canvases[key];
         // Do not use the editor's forgiving empty-on-corruption loader for a cloud replacement.
         const stored=localStorage.getItem(projectStorageKey(projectId,'styleboard:'+key));
         const items=key===target?sampling:parseSavedBackupBoard(stored) as SBItem[];
@@ -2083,52 +2270,52 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
           return staged?{...item,url:'',mediaKey:staged}:{...item};
         })};
       }
-      const output=await buildHostedSave(boards,id=>idbGetBlob(id,mediaScope),blob=>hostedUpload(hosted,blob));
+      const output=await buildHostedSave(boards,id=>idbGetBlob(id,mediaScope),blob=>{
+        if(!workspaceLive.current||!hostedDraft.isCurrent())throw new HostedRequestError('local_draft_conflict',409);
+        return hostedUpload(hosted,blob);
+      });
       for(const key of HOSTED_BOARDS)for(let i=0;i<output[key].items.length;i++){
         const original=boards[key].items[i], saved=output[key].items[i];
         if(original.url.startsWith('idb://')&&saved.mediaKey)uploadCache.current.set(original.url,saved.mediaKey);
       }
-      const {workspace}=await hostedRequest<{workspace:HostedWorkspace}>(hosted.readKey?'review-edit-save':'save',
-        {baseRevision:hostedDraft.revision(),boards:output},hosted.readKey);
       if(!workspaceLive.current)return;
-      if(!workspace||!Number.isSafeInteger(workspace.revision))throw new HostedRequestError('unavailable',503);
-      const unchanged=boardRef.current===target&&itemsRef.current===sampling;
+      if(!hostedDraft.isCurrent())throw new HostedRequestError('local_draft_conflict',409);
+      const {workspace}=await hostedRequest<{workspace:HostedWorkspace}>('save',
+        {baseRevision,boards:output},undefined,hosted.workspace.workspaceId);
+      if(!workspaceLive.current)return;
+      if(!hostedSaveAcknowledged(workspace,hosted.workspace.workspaceId,baseRevision,output))
+        throw new HostedRequestError('uncertain_save',503);
+      const unchanged=boardRef.current===target&&itemsRef.current===sampling
+        &&canvasByBoardRef.current===canvases&&hostedDraft.version()===draftVersion;
       const revisionSaved=hostedDraft.setRevision(workspace.revision,unchanged);
-      showToast(revisionSaved?'Saved to the cloud workspace.':'Saved to cloud. This browser could not save the new draft revision.',
-        revisionSaved?'ok':'err');
+      void onHostedRefresh?.().catch(()=>undefined);
+      showToast(!revisionSaved?'Saved to cloud. The browser could not update the local draft revision. Download a recovery backup.'
+        :unchanged?'Saved to the cloud workspace.':'Saved the earlier snapshot. Later edits still need to be saved.',revisionSaved?'ok':'err');
     }catch(error){
       const code=error instanceof HostedRequestError?error.code:'unavailable';
       showToast(code==='stale_revision'?'Cloud changed since this draft. No cloud overwrite. Your draft is still here.'
+        :code==='local_draft_conflict'?'Another tab changed this draft, or it could not be read. No cloud overwrite. Back up your open edits before closing this tab.'
+        :code==='local_draft_unsaved'?'This browser could not keep a local recovery copy. No cloud save was sent.'
+        :code==='timeout'||code==='uncertain_save'?'No confirmation arrived. Your draft is still on this device. Reopen Projects to check before retrying.'
         :code==='unauthorized'?'Cloud session expired. Your draft is still here. Reopen the project to sign in.'
-        :'Could not save to cloud. Your draft is still on this device.', 'err');
+        :'Cloud save was not confirmed. Your draft is still on this device.', 'err');
     }finally{hostedOperation.current=false;setHostedBusy(false);}
   }
 
   async function publishHostedReview() {
-    if(!hosted||hosted.readKey||hostedOperation.current||!hostedDraft||hostedShare)return;
-    setSettingsOpen(false);
-    if(!await askEditor({title:'Create a public review link?',accept:'Create link',
-      detail:'Anyone with the key can view the current saved cards in both boards and add approvals. '
-        +(hostedSharePrivate?'Private originals in this saved revision will be accessible through expiring links.':'Private originals will not be shared.')
-        +' Unsaved draft changes stay private.'}))return;
+    const prompt=workspaceSharePrompt;
+    if(!hosted||!prompt||hostedOperation.current)return;
     hostedOperation.current=true;setHostedBusy(true);
     try{
-      const result=await hostedRequest<HostedReviewRecord>('publish-review',{revision:hostedDraft.revision(),includePrivateMedia:hostedSharePrivate});
-      setHostedShare(result);
-      try{localStorage.setItem('hosted-review-record',JSON.stringify(result));}catch{showToast('Link created, but this browser could not remember its revoke key.', 'err');}
-      setSettingsOpen(true);
-    }catch{showToast('Could not create a review link. Check the current cloud revision and try again.', 'err');}
-    finally{hostedOperation.current=false;setHostedBusy(false);}
-  }
-  async function revokeHostedReview(){
-    if(!hostedShare||hostedOperation.current)return;
-    hostedOperation.current=true;setHostedBusy(true);
-    try{
-      await hostedRequest('revoke-review',{},hostedShare.revokeKey);
-      setHostedShare(null);
-      try{localStorage.removeItem('hosted-review-record');}catch{}
-      showToast('Review link revoked.', 'ok');
-    }catch{showToast('Could not revoke this review link.', 'err');}
+      const result=await hostedRequest<HostedReviewRecord>('publish-review',
+        {revision:prompt.revision,includePrivateMedia:hostedSharePrivate},undefined,prompt.id);
+      const url=makeHostedReviewUrl(location.href,result.readKey);
+      setWorkspaceSharePrompt(null);
+      setWorkspaceReviewUrl(url);
+      const expires=Date.parse(result.expiresAt);
+      if(Number.isFinite(expires))onHostedShareChanged?.(prompt.id,expires);
+      void onHostedRefresh?.().catch(()=>undefined);
+    }catch{showToast('Could not create a review link. The saved workspace may have changed. Try again from Projects.', 'err');}
     finally{hostedOperation.current=false;setHostedBusy(false);}
   }
   const saveLabel = hosted?'Save workspace to cloud':'Save board on this device';
@@ -2173,7 +2360,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     event: React.PointerEvent<HTMLElement>, id: string, horizontal?: 'left' | 'right', vertical?: 'up' | 'down',
   ) => {
     const stage = containerRef.current;
-    if (!stage || event.button !== 0 || !event.isPrimary || modifiersRef.current.space
+    if (compactEditor || !stage || event.button !== 0 || !event.isPrimary || modifiersRef.current.space
       || event.ctrlKey || editGestureRef.current || touchPointersRef.current.size) return;
     event.preventDefault();
     event.stopPropagation();
@@ -2194,7 +2381,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     event: React.PointerEvent<HTMLElement>, id: string, fromButton: boolean, onMode: (moving: boolean) => void,
   ) => {
     const stage = containerRef.current;
-    if (!stage || event.button !== 0 || !event.isPrimary
+    if (compactEditor || !stage || event.button !== 0 || !event.isPrimary
       || (!fromButton && (modifiersRef.current.space || event.ctrlKey)) || editGestureRef.current || touchPointersRef.current.size) return;
     event.preventDefault();
     event.stopPropagation();
@@ -2430,27 +2617,36 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   const artboardClip = `inset(${Math.max(0, clipStart.y)}px ${Math.max(0, viewport.width - clipEnd.x)}px ${Math.max(0, viewport.height - clipEnd.y)}px ${Math.max(0, clipStart.x)}px)`;
 
   return (
-    <div className="sb-app bg-black text-neutral-200 select-none" data-theme="dark"
-      style={chromeFrame ? { '--sb-frame-top': `${chromeFrame.y}px` } as React.CSSProperties : undefined}>
+    <div className="sb-app select-none" data-theme="dark"
+      data-sb-tablet={tablet || undefined}
+      style={chromeFrame ? { '--sb-frame-top': `${chromeFrame.y}px`,
+        '--sb-frame-bottom-edge': `${chromeFrame.y + chromeFrame.height}px` } as React.CSSProperties : undefined}>
       <div className="sb-editor-chrome">
-        <Glass className="sb-toolbar-material sb-shell-corner sb-shell-corner-left" variant="clear">
-          <Button ref={projectsButtonRef} icon={<Folder size={17} strokeWidth={1.5} aria-hidden="true" />}
-            aria-label="Projects" aria-controls="sb-projects-panel" aria-expanded={projectsOpen}
-            data-tooltip="Projects" onClick={() => onProjectsOpen(!projectsOpen)} />
-        </Glass>
+        <div ref={mobileTopChromeRef} className="sb-mobile-board-controls sb-mobile-board-top"
+          role="toolbar" aria-label="Board controls">
+          {compactEditor && <CompactBoardControls value={board} onValueChange={switchBoard}
+            resetIcon={<StyleboardIcon name="reset"/>} resetLabel="Reset artboard view" onReset={resetView} />}
+        </div>
+        <div ref={mobileBottomChromeRef} className="sb-mobile-board-controls sb-mobile-board-bottom"
+          role="group" aria-label="Save board">
+          {compactEditor && <CompactButton className="sb-mobile-board-save" disabled={hostedBusy}
+            aria-label={saveLabel} onClick={saveExplicit} tint="var(--lg-on)">Save</CompactButton>}
+        </div>
+        <Button className="sb-toolbar-material sb-shell-corner sb-shell-corner-left" ref={projectsButtonRef}
+          icon={<Folder size={17} strokeWidth={1.5} aria-hidden="true" />}
+          aria-label="Projects" aria-controls="sb-projects-panel" aria-expanded={projectsOpen}
+          data-tooltip="Projects" onClick={() => onProjectsOpen(!projectsOpen)}
+          onKeyDown={event => {
+            if(!projectsOpen||event.key!=='Escape')return;
+            event.preventDefault();event.stopPropagation();onProjectsOpen(false);
+          }} />
         {projectsOpen && <ProjectPanel catalog={catalog} onCommand={command => void projectCommand(command)}
+          canCommand={canProjectCommand} workspaceSharing={hosted?hostedSharing:undefined}
           onClose={() => { onProjectsOpen(false); projectsButtonRef.current?.focus(); }} />}
-        <Glass className="sb-toolbar-material sb-shell-corner sb-shell-corner-right" variant="clear">
-          <Button icon={<StyleboardIcon name="settings" />} aria-label="Settings" aria-haspopup="dialog" aria-expanded={settingsOpen}
-            data-tooltip="Settings" onClick={() => setSettingsOpen(true)} />
-        </Glass>
+        <Button className="sb-toolbar-material sb-shell-corner sb-shell-corner-right"
+          icon={<StyleboardIcon name="settings" />} aria-label="Settings" aria-haspopup="dialog" aria-expanded={settingsOpen}
+          data-tooltip="Settings" onClick={() => setSettingsOpen(true)} />
         <div className="sb-editor-top" ref={topChromeRef}>
-          <div className="sb-mobile-board-controls" role="group" aria-label="Board controls">
-            <SegmentedControl aria-label="Boards" size="lg"
-              items={[{value:'moodboard',label:'Moodboard'},{value:'styleboard',label:'Styleboard'}]}
-              value={board} onValueChange={value=>switchBoard(value as BoardKey)} />
-            <Button size="lg" icon={<StyleboardIcon name="reset"/>} aria-label="Reset artboard view" onClick={resetView} />
-          </div>
           <Glass variant="clear" className="sb-toolbar-material sb-toolbar-position">
       <Toolbar
         className="sb-toolbar"
@@ -2482,10 +2678,6 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
       </Glass>
         </div>
         <div className="sb-editor-bottom" ref={bottomChromeRef}>
-          <div className="sb-mobile-save">
-            <Button className="sb-glisse-save" size="lg" disabled={hostedBusy} aria-label={saveLabel}
-              onClick={saveExplicit} tint="#30d158">Save</Button>
-          </div>
           <Glass variant="clear" className="sb-toolbar-material sb-dock-position">
       <Toolbar
         className="sb-tool-dock"
@@ -2542,10 +2734,12 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
         </div>
       </div>
 
+      {/* Keep the tablet artboard unmarked: actual Glisse controls use
+          their local material without sampling the whole viewport. */}
       <div
         ref={containerRef}
         className="sb-canvas-viewport"
-        data-glisse-backdrop=""
+        data-glisse-backdrop={tablet ? undefined : ''}
         data-resize-active={resizeDraft?.board === board && resizeDraft.base === items ? '' : undefined}
         tabIndex={0}
         role="region"
@@ -2579,6 +2773,13 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
           } as React.CSSProperties}>
             {visibleTiles.map(it => {
               const { width, height } = getTileDisplayExtent(it);
+              const isSelected = selectedId === it.id;
+              const screenTile = chromeFrame && (compactEditor || isSelected)
+                ? { ...worldToScreen(itemWorldRect(it), cam), width: width * scale, height: height * scale }
+                : null;
+              const approval = compactEditor && screenTile && chromeFrame
+                ? placeCompactApproval(screenTile, chromeFrame, board === 'styleboard' ? scale : 0)
+                : null;
               return <Tile
                 key={it.id}
                 item={it}
@@ -2592,16 +2793,20 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
                 onDelete={deleteTile}
                 onApprove={approveTile}
                 onMediaView={updateMediaView}
-                selected={selectedId === it.id}
-                swapTarget={swapTargetId === it.id}
+                selected={isSelected}
+                swapTarget={!compactEditor && swapTargetId === it.id}
+                compactEditor={compactEditor}
+                inlineApproval={approval?.inline === true}
+                approvalX={approval?.anchor?.x}
+                approvalY={approval?.anchor?.y}
                 compactHud={!tileHudFits(width * scale, height * scale, board === 'styleboard' ? scale : 0)}
                 canResize={Math.min(width, height) * scale >= TILE_RESIZE_MIN_SIDE}
-                compactHudAnchor={selectedId === it.id && chromeFrame ? placeCompactTileControls({
-                  ...worldToScreen(itemWorldRect(it), cam), width: width * scale, height: height * scale,
-                }, chromeFrame) : undefined}
+                compactHudAnchor={!compactEditor && isSelected && screenTile && chromeFrame
+                  ? placeCompactTileControls(screenTile, chromeFrame) : undefined}
                 compactHudHostRef={compactHudHostRef}
                 notify={notifyTileAction}
                 mediaAllowed={mediaTileIds.has(it.id)}
+                localPreviewPool={localPreviewPool}
                 mediaActive={activeMediaId === it.id}
                 onActiveMediaChange={onActiveMediaChange}
                 onSelect={setSelectedId}
@@ -2614,9 +2819,10 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
 
         {/* Keep empty-state help centered in the visible viewport, independent of board zoom. */}
         {items.length === 0 && (
-          <div className="pointer-events-none absolute inset-0 grid place-items-center">
+          <div className="sb-board-empty-overlay pointer-events-none absolute inset-0 grid place-items-center">
             <div className="sb-empty">
-              <strong className="sb-empty-title">Paste an image or link to add your first item</strong>
+              <strong className="sb-empty-title sb-empty-keyboard">Paste an image or link to add your first item</strong>
+              <strong className="sb-empty-title sb-empty-touch">This board is empty.</strong>
               <span><kbd className="sb-kbd">Ctrl/Cmd + V</kbd> Paste an image, image link, or video link</span>
               <span><kbd className="sb-kbd">Ctrl/Cmd + Z</kbd> Undo</span>
               <span><kbd className="sb-kbd">Ctrl/Cmd + Shift + Z</kbd> or <kbd className="sb-kbd">Ctrl + Y</kbd> Redo</span>
@@ -2694,51 +2900,51 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
         }} />}
       {editorDialog}
       {settingsOpen && <Modal open onOpenChange={visible => { if (!visible) setSettingsOpen(false); }}
-        title="Settings" size="md" className="sb-site-dialog sb-settings-window" data-glisse-refraction="off"
-        footer={<Button onClick={() => setSettingsOpen(false)}>Done</Button>}>
-        {!demo&&!hosted&&<OpenRouterSettings status={designStatus} busy={settingsBusy}
-          onConnect={() => void changeOpenRouterConnection(true)} onDisconnect={() => void changeOpenRouterConnection(false)} />}
-        <section className="sb-settings-storage" aria-label="Board storage">
-          <h3>Board storage</h3>
-          {!hosted?.readKey && <details className="sb-setup-details">
-            <summary>Run your own Styleboard <ChevronDown size={16} aria-hidden="true" /></summary>
-            <div className="sb-storage-guide">
-              <p>Run locally in one browser without cloud credentials, or deploy with Netlify Functions, Cloudflare D1 and a private R2 bucket.</p>
-              <p><a className="underline" href="/self-hosting.html" target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer">Open the step-by-step setup guide ↗</a></p>
-            </div>
-          </details>}
-          <p>{hosted?'Edits stay in the local draft until you click Save. The cloud workspace is assigned by the server.':
-            'Saved on this device. A full project backup includes both boards, archived workspaces and available local originals. External URLs remain references; treat the ZIP as private.'}</p>
-          <div className="sb-backup-settings-actions">
-            <Button disabled={backupBusy} onClick={() => void prepareLocalBackup()}>Prepare full project backup</Button>
-            {!hosted&&<Button disabled={backupBusy} onClick={() => backupPicker.current?.click()}>Restore project backup</Button>}
-            {readyBackup && <a className="sb-backup-ready" href={readyBackup.href} download={readyBackup.filename} onClick={readyBackup.onDownload}>Download prepared ZIP</a>}
-          </div>
-          <input ref={backupPicker} type="file" accept=".styleboard.zip,.zip,application/zip" hidden onChange={event=>{
-            const input=event.currentTarget,file=input.files?.[0];input.value='';
-            if(file)void importLocalBackup(file);
-          }} />
-          {hosted&&!hosted.readKey&&<section className="sb-legacy-settings" aria-label="Review link">
-            <h4>Review link</h4>
-            {hostedShare ? <>
-              <Button disabled={hostedBusy} onClick={()=>{void navigator.clipboard.writeText(makeHostedReviewUrl(location.href,hostedShare.readKey))
-                .then(()=>showToast('Review link copied.', 'ok'),()=>showToast('Could not copy the review link.', 'err'));}}>Copy review link</Button>
-              <Button disabled={hostedBusy} onClick={()=>void revokeHostedReview()}>Revoke review link</Button>
-            </> : <>
-              <label><input type="checkbox" checked={hostedSharePrivate} onChange={event=>setHostedSharePrivate(event.currentTarget.checked)} /> Include private originals in this review</label>
-              <Button disabled={hostedBusy} onClick={()=>void publishHostedReview()}>Create review link</Button>
-            </>}
-          </section>}
-          {legacyWorkspace && <section className="sb-legacy-settings">
-            <h4>Legacy demo cloud</h4>
-            <p>Opt-in administrator access to one shared demo pair, not separate private cloud projects.</p>
-            {cloudEnabled ? <>
-              <Button disabled={cloudBusy || savingBoard} onClick={() => void reviewLegacyCloud()}>Review current cloud board</Button>
-              <Button disabled={cloudBusy || savingBoard} onClick={disconnectLegacyCloud}>Disconnect</Button>
-              <Button disabled={cloudBusy || savingBoard} onClick={() => { setSettingsOpen(false); setSetupGuideOpen(true); }}>Connection details</Button>
-            </> : <Button disabled={cloudBusy} onClick={() => void connectLegacyCloud()}>Connect legacy cloud</Button>}
-          </section>}
-        </section>
+        size="md" className="sb-site-dialog sb-settings-window" data-glisse-refraction="off">
+        <Modal.Header>
+          <Modal.Title ref={focusSettingsTitle} className="sb-settings-title" tabIndex={-1}>Settings</Modal.Title>
+          <Modal.Close data-side="far" />
+        </Modal.Header>
+        <Modal.Body>
+          <WorkspaceSettingsContent role={settingsRole}
+            lock={onHostedLock?{onLock:lockHostedEditor,busy:hostedBusy||backupBusy}:undefined}
+            design={{status:designStatus,checking:designChecking,busy:settingsBusy,
+              onConnect:()=>void changeOpenRouterConnection(true),onDisconnect:()=>void changeOpenRouterConnection(false)}}
+            backup={{busy:backupBusy,onPrepare:()=>void prepareLocalBackup(),
+              onRestore:!hosted?()=>backupPicker.current?.click():undefined,ready:readyBackup,
+              fileInput:!hosted?<input ref={backupPicker} type="file" accept=".styleboard.zip,.zip,application/zip" hidden onChange={event=>{
+                const input=event.currentTarget,file=input.files?.[0];input.value='';
+                if(file)void importLocalBackup(file);
+              }} />:undefined}}
+            legacy={legacyWorkspace?<section className="sb-workspace-settings-section" aria-label="Legacy demo cloud">
+              <h2>Legacy demo cloud</h2>
+              <p>Opt-in administrator access to one shared demo pair, not separate private cloud projects.</p>
+              <div className="sb-workspace-settings-actions">
+                {cloudEnabled ? <>
+                  <Button size="sm" disabled={cloudBusy || savingBoard} onClick={() => void reviewLegacyCloud()}>Review current cloud board</Button>
+                  <Button size="sm" disabled={cloudBusy || savingBoard} onClick={disconnectLegacyCloud}>Disconnect</Button>
+                  <Button size="sm" disabled={cloudBusy || savingBoard} onClick={() => { setSettingsOpen(false); setSetupGuideOpen(true); }}>Connection details</Button>
+                </> : <Button size="sm" disabled={cloudBusy} onClick={() => void connectLegacyCloud()}>Connect legacy cloud</Button>}
+              </div>
+            </section>:undefined}/>
+        </Modal.Body>
+        <Modal.Footer><Modal.Close>Done</Modal.Close></Modal.Footer>
+      </Modal>}
+      {workspaceSharePrompt&&<Modal open title={'Share '+workspaceSharePrompt.name} size="md"
+        className="sb-site-dialog" data-glisse-refraction="off"
+        onOpenChange={visible=>{if(!visible&&!hostedBusy)setWorkspaceSharePrompt(null);}}
+        footer={<><Button disabled={hostedBusy} onClick={()=>setWorkspaceSharePrompt(null)}>Cancel</Button>
+          <Button variant="filled" disabled={hostedBusy} onClick={()=>void publishHostedReview()}>Create Review link</Button></>}>
+        <p className="sb-dialog-detail">Anyone with the key can review the saved Moodboard and Styleboard in this workspace and add approvals. Unsaved changes and other workspaces stay private.</p>
+        <label className="sb-share-review-option"><Checkbox checked={hostedSharePrivate}
+          disabled={hostedBusy} onCheckedChange={setHostedSharePrivate}/> Include private originals</label>
+      </Modal>}
+      {workspaceReviewUrl&&<Modal open title="Workspace Review link" size="md" className="sb-site-dialog" data-glisse-refraction="off"
+        onOpenChange={visible=>{if(!visible)setWorkspaceReviewUrl('');}}
+        footer={<><Button onClick={()=>setWorkspaceReviewUrl('')}>Done</Button>
+          <Button variant="filled" onClick={()=>{void navigator.clipboard.writeText(workspaceReviewUrl).then(
+            ()=>showToast('Review link copied.', 'ok'),()=>showToast('Select the link to copy it manually.', 'err'));}}>Copy link</Button></>}>
+        <Input value={workspaceReviewUrl} readOnly aria-label="Workspace Review link"/>
       </Modal>}
       {setupGuideOpen && cloudPass && <BoardStorageDialog open password={cloudPass} onClose={() => setSetupGuideOpen(false)} />}
 
@@ -2752,8 +2958,8 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
               {currentSaveProblem!=='conflict' && <Button size="sm" onClick={saveBoardOnDevice}>Retry save</Button>}
             </div>
           </Glass>}
-          {readyBackup && !settingsOpen && <a className="sb-backup-ready" href={readyBackup.href} download={readyBackup.filename}
-            onClick={readyBackup.onDownload}>Download prepared ZIP</a>}
+          {readyBackup && !settingsOpen && <a className="sb-backup-ready lg-glass lg-button" data-size="sm" data-variant="glass"
+            href={readyBackup.href} download={readyBackup.filename} onClick={readyBackup.onDownload}>Download prepared ZIP</a>}
           {items.length >= BOARD_CARD_LIMIT && <Glass variant="regular" className="sb-progress-card sb-board-cap" role="status">
             {items.length} cards · limit {BOARD_CARD_LIMIT}. Delete cards before adding more.
           </Glass>}
@@ -2784,8 +2990,9 @@ function visibleHudButtons(parent: HTMLElement) {
 
 const Tile = React.memo(function Tile({
   item, mediaScope, tileStorage, displayWidth, displayHeight, onDelete, onApprove, onMediaView, spaceHeld, ctrlHeld, isMoodboard,
-  selected, swapTarget, compactHud, canResize, compactHudAnchor, compactHudHostRef, notify,
-  mediaAllowed, mediaActive, onActiveMediaChange, onSelect, onStartResize, onStartSwap
+  selected, swapTarget, compactEditor, inlineApproval, approvalX, approvalY,
+  compactHud, canResize, compactHudAnchor, compactHudHostRef, notify,
+  mediaAllowed, localPreviewPool, mediaActive, onActiveMediaChange, onSelect, onStartResize, onStartSwap
 }: {
   item: SBItem; mediaScope?:string; tileStorage:WorkspaceStorage;
   displayWidth: number;
@@ -2798,12 +3005,17 @@ const Tile = React.memo(function Tile({
   isMoodboard: boolean;
   selected: boolean;
   swapTarget: boolean;
+  compactEditor: boolean;
+  inlineApproval: boolean;
+  approvalX?: number;
+  approvalY?: number;
   compactHud: boolean;
   canResize: boolean;
   compactHudAnchor?: StageFrame;
   compactHudHostRef: React.RefObject<HTMLDivElement | null>;
   notify: (text: string, kind: 'ok' | 'err') => void;
   mediaAllowed: boolean;
+  localPreviewPool: LocalMediaPreviewPool;
   mediaActive: boolean;
   onActiveMediaChange: (id: string, active: boolean) => void;
   onSelect: (id: string) => void;
@@ -2822,10 +3034,12 @@ const Tile = React.memo(function Tile({
   const mediaTransform = { transform: `translate(${view.x}%, ${view.y}%) scale(${mediaZoom / 100})` };
   const [hovered, setHovered] = useState(false);
   const iframeActive = kind === 'site' && mediaActive;
-  const [idbSource, setIdbSource] = useState<{ url: string; src: string | null } | null>(null);
+  const [idbSource, setIdbSource] = useState<{ url: string; pool: LocalMediaPreviewPool; src: string | null } | null>(null);
+  const localLease = useRef<MediaPreviewLease | null>(null);
   const localMedia = kind !== 'site' && isIdbUrl(item.url);
-  const resolvedSrc = localMedia ? (idbSource?.url === item.url ? idbSource.src : null) : item.url;
-  const mediaUnavailable = localMedia && idbSource?.url === item.url && idbSource.src === null;
+  const currentIdbSource = idbSource?.url === item.url && idbSource.pool === localPreviewPool ? idbSource : null;
+  const resolvedSrc = localMedia ? currentIdbSource?.src ?? null : item.url;
+  const mediaUnavailable = item.url===UNAVAILABLE_PROJECT_MEDIA || (localMedia && currentIdbSource?.src === null);
   const imageUnavailable = mediaUnavailable || imageFailed;
   const externalHref = boardExternalUrl(item.url);
   const mediaFallback = ((kind === 'site' && selected && !iframeActive) || imageFailed || videoFailed) && externalHref;
@@ -2834,9 +3048,15 @@ const Tile = React.memo(function Tile({
   const iframeScrollCleanupRef = useRef<(() => void) | null>(null);
 
   const [dragMode, setDragMode] = useState<'move' | 'pan' | null>(null);
-  const moveMode = selected && dragMode === 'move';
-  const panMode = selected && dragMode === 'pan';
-  useEffect(() => { if (!selected) setDragMode(null); }, [selected]);
+  const moveMode = selected && dragMode === 'move' && !compactEditor;
+  const panMode = selected && dragMode === 'pan' && !compactEditor;
+  useEffect(() => {
+    if (!selected || compactEditor) setDragMode(null);
+    if (compactEditor && mediaDrag.current) {
+      mediaDrag.current = null;
+      setMediaDraft(undefined);
+    }
+  }, [selected, compactEditor]);
 
   function startTileSwap(event: React.PointerEvent<HTMLElement>, fromButton: boolean) {
     onStartSwap(event, item.id, fromButton, moving => {
@@ -2848,6 +3068,7 @@ const Tile = React.memo(function Tile({
   const compactControlsRef = useRef<HTMLDivElement | null>(null);
   async function copyMedia() {
     const url = item.url;
+    if(url===UNAVAILABLE_PROJECT_MEDIA){notify('The original is unavailable in this restored project.', 'err');return;}
     if (pendingLinkCopy.current === url) {
       pendingLinkCopy.current = null;
       const result = await copyTileLink(url);
@@ -2877,20 +3098,20 @@ const Tile = React.memo(function Tile({
   useEffect(() => {
     setIdbSource(null);
     if (!mediaAllowed || !localMedia) return;
-    let canceled = false;
-    let created: string | null = null;
-    void idbGetBlob(idFromIdbUrl(item.url),mediaScope).then(blob => {
-      if (canceled) return;
-      created = blob ? URL.createObjectURL(blob) : null;
-      setIdbSource({ url: item.url, src: created });
-    }).catch(() => {
-      if (!canceled) setIdbSource({ url: item.url, src: null });
+    const estimate = idleImagePreviewCost(kind, item.natW, item.natH);
+    const lease = localPreviewPool.retain(idFromIdbUrl(item.url), estimate);
+    localLease.current = lease;
+    void lease.source.then(src => {
+      if (localLease.current === lease) setIdbSource({ url: item.url, pool: localPreviewPool, src });
     });
     return () => {
-      canceled = true;
-      if (created) URL.revokeObjectURL(created);
+      localLease.current = null;
+      lease.release();
     };
-  }, [item.url, localMedia, mediaAllowed]);
+  }, [item.url, item.natW, item.natH, kind, localMedia, mediaAllowed, localPreviewPool]);
+  useEffect(() => {
+    if (selected) localLease.current?.prioritize();
+  }, [selected, item.url, item.natW, item.natH, kind, localMedia, mediaAllowed, localPreviewPool]);
 
   function tryAttachScrollHandlers() {
     const frame = iframeRef.current;
@@ -2980,7 +3201,7 @@ const Tile = React.memo(function Tile({
 
   const mediaPanHandlers: React.HTMLAttributes<HTMLElement> = {
     onPointerDown(event) {
-      if (!selected || event.button !== 0 || spaceHeld || ctrlHeld || mediaDrag.current) return;
+      if (compactEditor || !selected || event.button !== 0 || spaceHeld || ctrlHeld || mediaDrag.current) return;
       event.preventDefault();
       event.stopPropagation();
       event.currentTarget.setPointerCapture(event.pointerId);
@@ -3003,7 +3224,7 @@ const Tile = React.memo(function Tile({
       if (!session || event.pointerId !== session.pointer) return;
       mediaDrag.current = null;
       setMediaDraft(undefined);
-      if (session.next && (session.next.x !== session.view.x || session.next.y !== session.view.y)) onMediaView(item.id, session.next);
+      if (!compactEditor && session.next && (session.next.x !== session.view.x || session.next.y !== session.view.y)) onMediaView(item.id, session.next);
     },
     onPointerCancel() {
       mediaDrag.current = null;
@@ -3017,6 +3238,30 @@ const Tile = React.memo(function Tile({
       onPointerDown={event => onStartResize(event, item.id, horizontal, vertical)}
     />;
   }
+
+  const approvalProps = { className:'sb-tile-hud-button sb-tile-approve', tint:'#30d158',
+    icon:<StyleboardIcon name="check" />, 'aria-label':item.approved ? 'Unapprove item' : 'Approve item',
+    'aria-pressed':item.approved, 'data-tooltip':item.approved ? 'Unapprove' : 'Approve', onClick:()=>onApprove(item.id) };
+  const approvalButton = compactEditor ? <CompactButton size="md" {...approvalProps} /> : <Button size="md" {...approvalProps} />;
+  const approvalPortal = compactEditor && !inlineApproval && selected && approvalX !== undefined && approvalY !== undefined;
+  const portalKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    const buttons = visibleHudButtons(event.currentTarget);
+    if (event.key === 'Tab' && event.shiftKey && event.target === buttons[0]) {
+      event.preventDefault();
+      rootRef.current?.focus({ preventScroll: true });
+    } else if (event.key === 'Tab' && !event.shiftKey && event.target === buttons[buttons.length - 1]) {
+      const next = rootRef.current?.nextElementSibling;
+      if (next instanceof HTMLElement && next.matches('[data-tile-id]')) {
+        event.preventDefault();
+        next.focus({ preventScroll: true });
+      }
+    }
+    if (event.key === 'Escape') rootRef.current?.focus({ preventScroll: true });
+  };
+  // An external link can be the media itself, never an extra toolbar action on touch.
+  const contentLink = compactEditor && externalHref ? <a className="sb-tile-content-link"
+    href={externalHref} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer"
+    onPointerDown={event => event.stopPropagation()}>Open original ↗</a> : null;
 
   const hudControls = ( <>
         <div className="sb-tile-hud sb-tile-hud-top-left" role="group" aria-label="Media zoom"
@@ -3040,7 +3285,7 @@ const Tile = React.memo(function Tile({
         <div className="sb-tile-hud sb-tile-hud-bottom-right" role="group" aria-label="Media actions"
           style={{ transform: 'scale(var(--tile-inverse-scale))', transformOrigin: 'bottom right' }}>
           <Button className="sb-tile-hud-button" size="md" icon={<StyleboardIcon name="copy" />} aria-label="Copy media or link" data-tooltip="Copy media or link" onClick={() => void copyMedia()} />
-          <Button className="sb-tile-hud-button sb-tile-approve" tint="#30d158" size="md" icon={<StyleboardIcon name="check" />} aria-label={item.approved ? 'Unapprove item' : 'Approve item'} aria-pressed={item.approved} data-tooltip={item.approved ? 'Unapprove' : 'Approve'} onClick={() => onApprove(item.id)} />
+          {approvalButton}
           <Button className="sb-tile-hud-button sb-tile-delete" size="md" icon={<StyleboardIcon name="trash" />} tint="#ff453a" disabled={item.approved} aria-label="Delete item" data-tooltip={item.approved ? 'Unapprove before deleting' : 'Delete'} onClick={() => onDelete(item.id)} />
         </div>
       </> );
@@ -3061,7 +3306,7 @@ const Tile = React.memo(function Tile({
       onPointerDownCapture={event => { if (event.pointerType !== 'touch' && event.button === 0 && !spaceHeld && !ctrlHeld) onSelect(item.id); }}
       onDoubleClick={event => { if (!moveMode && !panMode && kind === "site" && !(event.target as Element).closest('.sb-tile-hud')) onActiveMediaChange(item.id, !iframeActive); }}
       onKeyDown={event => {
-        if (event.key === 'Tab' && !event.shiftKey && event.target === event.currentTarget && compactHud && selected) {
+        if (event.key === 'Tab' && !event.shiftKey && event.target === event.currentTarget && (approvalPortal || (!compactEditor && compactHud && selected))) {
           const first = compactControlsRef.current && visibleHudButtons(compactControlsRef.current)[0];
           if (first) { event.preventDefault(); first.focus({ preventScroll: true }); }
         }
@@ -3078,26 +3323,24 @@ const Tile = React.memo(function Tile({
           : "sb-tile rounded-xl border border-neutral-800 bg-neutral-900 shadow-lg")
       }
     >
-      {compactHud
+      {compactEditor
+        ? inlineApproval
+          ? <div className="sb-tile-hud sb-tile-hud-top-right sb-tile-approval-only"
+              style={{ transform: 'scale(var(--tile-inverse-scale))', transformOrigin: 'top right' }}>
+              {approvalButton}
+            </div>
+          : approvalPortal && compactHudHostRef.current && createPortal(
+            <div className="sb-compact-tile-hud sb-tile-approval-portal" ref={compactControlsRef}
+              style={{ left: approvalX, top: approvalY }} data-tile-id={item.id} onKeyDown={portalKeyDown}>
+              <div className="sb-tile-hud sb-tile-approval-only">{approvalButton}</div>
+            </div>, compactHudHostRef.current, item.id)
+        : compactHud
         ? selected && compactHudAnchor && compactHudHostRef.current && createPortal(
           <div className="sb-compact-tile-hud" ref={compactControlsRef}
             style={{ left: compactHudAnchor.x, top: compactHudAnchor.y, width: compactHudAnchor.width,
               maxHeight: compactHudAnchor.height }}
             role="group" aria-label="Selected tile controls" data-tile-id={item.id}
-            onKeyDown={event => {
-              const buttons = visibleHudButtons(event.currentTarget);
-              if (event.key === 'Tab' && event.shiftKey && event.target === buttons[0]) {
-                event.preventDefault();
-                rootRef.current?.focus({ preventScroll: true });
-              } else if (event.key === 'Tab' && !event.shiftKey && event.target === buttons[buttons.length - 1]) {
-                const next = rootRef.current?.nextElementSibling;
-                if (next instanceof HTMLElement && next.matches('[data-tile-id]')) {
-                  event.preventDefault();
-                  next.focus({ preventScroll: true });
-                }
-              }
-              if (event.key === 'Escape') rootRef.current?.focus({ preventScroll: true });
-            }}>
+            onKeyDown={portalKeyDown}>
             {hudControls}
           </div>, compactHudHostRef.current, item.id)
         : (selected || hovered) && hudControls }
@@ -3105,14 +3348,14 @@ const Tile = React.memo(function Tile({
       <div className="w-full h-full relative">
         {!mediaAllowed ? (
           <div className="sb-media-placeholder h-full w-full grid place-items-center overflow-hidden bg-neutral-900 px-2 text-center text-sm text-neutral-300">
-            {kind === 'site' ? 'Double-click or press Enter to open' : kind === 'video' ? 'Select to load video' : 'Select to load image'}
+            {kind === 'site' ? contentLink || 'Double-click or press Enter to open' : kind === 'video' ? 'Select to load video' : 'Select to load image'}
           </div>
         ) : <>
-        {!loaded && (kind === 'image' || (kind === 'site' && iframeActive && externalHref)) && !imageUnavailable && <Skeleton />}
+        {!loaded && (kind === 'image' || (kind === 'site' && iframeActive && externalHref)) && !imageUnavailable && <Skeleton animate={selected || mediaActive} />}
         <div className={`sb-tile-media ${loaded || kind === 'video' || imageUnavailable || (kind === 'site' && (!iframeActive || !externalHref)) ? "opacity-100" : "opacity-0"} transition-opacity duration-300 w-full h-full`}>
           {kind === "image" ? (
             imageUnavailable ? (
-              <div className="sb-media-placeholder h-full w-full grid place-items-center bg-neutral-900 text-neutral-300">Image unavailable</div>
+              <div className="sb-media-placeholder h-full w-full grid place-items-center bg-neutral-900 text-neutral-300">{contentLink || 'Image unavailable'}</div>
             ) : resolvedSrc && <img
               key={resolvedSrc}
               src={resolvedSrc}
@@ -3127,7 +3370,7 @@ const Tile = React.memo(function Tile({
             />
           ) : kind === "video" ? (
             <div className="relative h-full w-full bg-black">
-              {mediaUnavailable || videoFailed ? <div className="sb-media-placeholder h-full grid place-items-center">Video unavailable</div>
+              {mediaUnavailable || videoFailed ? <div className="sb-media-placeholder h-full grid place-items-center">{contentLink || 'Video unavailable'}</div>
                 : resolvedSrc && <video key={resolvedSrc} src={resolvedSrc} controls autoPlay={false} playsInline preload="none" className="h-full w-full object-contain" style={mediaTransform}
                 onPlay={() => onActiveMediaChange(item.id, true)}
                 onPause={() => onActiveMediaChange(item.id, false)}
@@ -3156,7 +3399,7 @@ const Tile = React.memo(function Tile({
                   iframeScrollCleanupRef.current = tryAttachScrollHandlers();
                 }}
               /> : <div className="sb-media-placeholder h-full grid place-items-center px-2 text-center">
-                {externalHref ? 'Double-click or press Enter to preview this site.' : 'Site link unavailable.'}
+                {contentLink || (externalHref ? 'Double-click or press Enter to preview this site.' : 'Site link unavailable.')}
               </div>}
             </div>
           )}
@@ -3164,7 +3407,7 @@ const Tile = React.memo(function Tile({
         </>}
       </div>
 
-      {mediaFallback && <a className="sb-tile-open-original" href={mediaFallback} target="_blank"
+      {!compactEditor && mediaFallback && <a className="sb-tile-open-original" href={mediaFallback} target="_blank"
         rel="noopener noreferrer" referrerPolicy="no-referrer" onPointerDown={event => event.stopPropagation()}
         data-tooltip="Open original in a new tab">Open original ↗</a>}
 
@@ -3174,7 +3417,7 @@ const Tile = React.memo(function Tile({
       {moveMode && !spaceHeld && !ctrlHeld && (
         <div className="sb-tile-swap-overlay" aria-hidden="true" onPointerDown={event => startTileSwap(event, false)} />
       )}
-      {selected && canResize && !moveMode && !panMode && <>
+      {selected && canResize && !moveMode && !panMode && !compactEditor && <>
         {resizeHandle('left')}{resizeHandle('right')}
         {resizeHandle(undefined, 'up')}{resizeHandle(undefined, 'down')}
         {resizeHandle('left', 'up')}{resizeHandle('right', 'up')}
@@ -3184,23 +3427,21 @@ const Tile = React.memo(function Tile({
   );
 });
 
-function Skeleton() {
+function Skeleton({ animate }: { animate: boolean }) {
   return (
-    <div className="sb-skeleton absolute inset-0 grid place-items-center">
-      <Spinner size="lg" aria-label="Loading item" />
+    <div className="sb-skeleton absolute inset-0 grid place-items-center" aria-hidden={!animate || undefined}>
+      {animate && <Spinner size="lg" aria-label="Loading item" />}
     </div>
   );
 }
 
-function AuthoringApp({demo,notice,hosted}:{demo?:boolean;notice?:string;hosted?:HostedEditorState}={}) {
-  const [hostedDraft]=useState(()=>hosted?makeHostedDraft(window.localStorage,hosted):undefined);
-  const [localStorage]=useState<WorkspaceStorage>(()=>hostedDraft?.storage??(demo?scopedStorage(window.localStorage,'demo'):window.localStorage));
-  const mediaScope=hostedDraft?.scope??(demo?'demo':undefined);
+function AuthoringApp({demo,notice}:{demo?:boolean;notice?:string}={}) {
+  const [localStorage]=useState<WorkspaceStorage>(()=>demo?scopedStorage(window.localStorage,'demo'):window.localStorage);
+  const mediaScope=demo?'demo':undefined;
   const [catalog, setCatalog] = useState(() => loadProjectCatalog(localStorage));
   const [projectsOpen, setProjectsOpen] = useState(false);
   const [showNotice,setShowNotice]=useState(Boolean(notice));
   useEffect(() => {
-    if(hosted)return;
     const refresh = (event: StorageEvent) => {
       const prefix=demo?'sb:hosted-v1:demo:':'';
       if(event.key!==null&&!event.key.startsWith(prefix))return;
@@ -3212,12 +3453,12 @@ function AuthoringApp({demo,notice,hosted}:{demo?:boolean;notice?:string;hosted?
     };
     window.addEventListener('storage', refresh);
     return () => window.removeEventListener('storage', refresh);
-  }, [demo,hosted,localStorage]);
+  }, [demo,localStorage]);
 
-  const onProjectAction = (action: ProjectAction) => {
-    if(hosted)return action.kind==='edit';
+  const onProjectAction = async (action: ProjectAction) => {
     try {
-      const { catalog: latest } = recordProjectAction(localStorage, action);
+      const { catalog: latest } = await withProjectCatalogLock(demo?'demo':'local',
+        ()=>recordProjectAction(localStorage,action),navigator.locks);
       setCatalog(current => {
         const shouldOpen = (action.kind === 'select' || action.kind === 'new-workspace') && hasOpenWorkspace(latest, action.id);
         const active = shouldOpen ? action.id : hasOpenWorkspace(latest, current.active) ? current.active : latest.active;
@@ -3233,33 +3474,108 @@ function AuthoringApp({demo,notice,hosted}:{demo?:boolean;notice?:string;hosted?
     {/* Prefix both sibling keys: workspace changes still reset each child,
         but a tooltip can never replace its editor in React's keyed child map. */}
     <AppInner key={'workspace:'+catalog.active} projectId={catalog.active} catalog={catalog} storage={localStorage}
-      mediaScope={mediaScope} demo={demo} hosted={hosted} hostedDraft={hostedDraft}
+      mediaScope={mediaScope} demo={demo}
       projectsOpen={projectsOpen} onProjectsOpen={setProjectsOpen} onProjectAction={onProjectAction}
       onBackupRestored={latest=>setCatalog(current=>({...latest,active:hasOpenWorkspace(latest,current.active)?current.active:latest.active}))} />
     <EditorTooltips key={'workspace-tooltips:'+catalog.active} />
   </>;
 }
 
+type HostedShellProps={entry:HostedEditorState;reply:HostedCatalogReply;projectsOpen:boolean;setProjectsOpen:(open:boolean)=>void;
+  open:(id:string,beforeLeave:()=>boolean)=>Promise<void>;act:(command:HostedCatalogAction,beforeLeave:()=>boolean)=>Promise<void>;refresh:()=>Promise<void>;
+  shareChanged:(id:string,expiresAt:number|null)=>void;lockProject:()=>void;volatile:VolatileHostedRecovery};
+function HostedWorkspaceShell({entry,reply,projectsOpen,setProjectsOpen,open,act,refresh,shareChanged,lockProject,volatile}:HostedShellProps){
+  const [draft]=useState(()=>{
+    const unavailable=()=>{throw new Error('Browser storage unavailable');};
+    let shared:WorkspaceStorage={getItem:unavailable,setItem:unavailable,removeItem:unavailable};
+    let tab:WorkspaceStorage|null=null;
+    try{shared=window.localStorage;tab=window.sessionStorage;}catch{}
+    return makeHostedDraft(shared,entry,tab,volatile);
+  });
+  return <AppInner projectId={SHARED_PROJECT} catalog={reply.catalog} storage={draft.storage} mediaScope={draft.scope}
+    hosted={entry} hostedDraft={draft} hostedCatalog={reply} onHostedOpen={open} onHostedAction={act} onHostedRefresh={refresh} onHostedShareChanged={shareChanged} onHostedLock={lockProject}
+    projectsOpen={projectsOpen} onProjectsOpen={setProjectsOpen} onProjectAction={action=>action.kind==='edit'} onBackupRestored={()=>undefined}/>;
+}
+function HostedOwnerApp({owner,lockProject,volatile}:{owner:HostedOwnerState;lockProject:()=>void;volatile:VolatileHostedRecovery}){
+  const [entry,setEntry]=useState(owner.initial);
+  const [reply,setReply]=useState<HostedCatalogReply>(owner);
+  const [projectsOpen,setProjectsOpen]=useState(false);
+  const epoch=useRef(0), catalogRead=useRef(0);
+  const liveActive=useRef(owner.initial.workspace.workspaceId);
+  const latestReply=useRef<HostedCatalogReply>(owner);
+  useEffect(()=>()=>{epoch.current++;},[]);
+  const active=entry.workspace.workspaceId;
+  const publishCatalog=(current:HostedCatalogReply)=>{
+    const applied={...current,catalog:{...current.catalog,active:liveActive.current}};
+    latestReply.current=applied;
+    setReply(applied);
+  };
+  const refresh=async()=>{
+    const before=epoch.current, read=++catalogRead.current;
+    const current=await hostedRequest<HostedCatalogReply>('owner-catalog');
+    if(before===epoch.current&&read===catalogRead.current)publishCatalog(current);
+  };
+  const open=async(id:string,beforeLeave:()=>boolean)=>{
+    const target=authorizedHostedSelection(latestReply.current,id);
+    if(!target||target!==id)throw new HostedRequestError('workspace_unavailable',404);
+    const ticket=++epoch.current;
+    const {workspace}=await hostedRequest<{workspace:HostedWorkspace}>('workspace',undefined,undefined,id);
+    if(!checkHostedWorkspace(workspace)||workspace.workspaceId!==target)throw new HostedRequestError('workspace_unavailable',404);
+    if(ticket!==epoch.current)return;
+    if(authorizedHostedSelection(latestReply.current,id)!==id)throw new HostedRequestError('workspace_unavailable',404);
+    // Edits may finish while a slow GET is in flight. Snapshot immediately
+    // before replacing the workspace, not only before requesting it.
+    if(!beforeLeave())throw new HostedRequestError('local_draft_unsaved',409);
+    liveActive.current=workspace.workspaceId;
+    setEntry({workspace});
+    publishCatalog(latestReply.current);
+  };
+  const act=async(command:HostedCatalogAction,beforeLeave:()=>boolean)=>{
+    const ticket=++epoch.current;
+    const changed=await hostedRequest<HostedCatalogReply>('project-action',command);
+    if(ticket!==epoch.current)return;
+    const active=liveActive.current;
+    const desired=command.kind==='new-workspace'?changed.workspaceId??active:active;
+    const next=authorizedHostedSelection(changed,desired);
+    if(!next)throw new HostedRequestError('workspace_unavailable',503);
+    // Publish accepted metadata even if local persistence blocks navigation.
+    ++catalogRead.current;
+    publishCatalog(changed);
+    if(next!==active)await open(next,beforeLeave);
+  };
+  const shareChanged=(id:string,expiresAt:number|null)=>{
+    ++catalogRead.current;
+    const current=latestReply.current;
+    publishCatalog({...current,catalog:{...current.catalog,
+      workspaces:current.catalog.workspaces.map(w=>w.id===id?{...w,shareActive:expiresAt!==null,shareExpiresAt:expiresAt}:w)}});
+  };
+  const toggleProjects=useTileHandler((openPanel:boolean)=>{
+    setProjectsOpen(openPanel);
+    if(openPanel)void refresh().catch(()=>undefined);
+  });
+  return <>
+    <HostedWorkspaceShell key={'hosted-workspace:'+active} entry={entry} reply={reply} projectsOpen={projectsOpen}
+      setProjectsOpen={toggleProjects} open={open} act={act} refresh={refresh} shareChanged={shareChanged} lockProject={lockProject} volatile={volatile}/>
+    <EditorTooltips key={'hosted-tooltips:'+active}/>
+  </>;
+}
+
 export default function App() {
   const [hash,setHash]=useState(()=>location.hash);
-  const [linkedEditor,setLinkedEditor]=useState<{key:string;state:HostedEditorState}|null>(null);
+  const volatileHostedDrafts=useRef<VolatileHostedRecovery>(new Map());
   useEffect(()=>{
-    const change=()=>{setHash(location.hash);setLinkedEditor(null);};
+    const change=()=>setHash(location.hash);
     window.addEventListener('hashchange',change);
     return()=>window.removeEventListener('hashchange',change);
   },[]);
   const shareKey = readProjectShareRoute(hash);
   const reviewKey=readHostedReviewRoute(hash);
   if(reviewKey!==undefined){
-    if(!reviewKey)return <main className="sb-hosted-gate" data-theme="dark"><p role="alert">This review link is unavailable.</p></main>;
-    if(linkedEditor?.key===reviewKey)return <AuthoringApp key={'linked-editor:'+linkedEditor.state.workspace.workspaceId} hosted={linkedEditor.state}/>;
-    return <HostedReviewGate<HostedWorkspace> key={reviewKey} readKey={reviewKey} request={hostedRequest}
-      onEditor={(result,pending,board)=>setLinkedEditor({key:reviewKey,state:{workspace:result.workspace,readKey:reviewKey,pending,board}})}/>;
+    if(!reviewKey)return <main className="sb-hosted-gate sb-access-page" data-theme="dark"><p role="alert">This review link is unavailable.</p></main>;
+    return <HostedReviewGate key={reviewKey} readKey={reviewKey} request={hostedRequest}/>;
   }
-  // Old fragment links keep the read-only viewer. They can never issue a Review
-  // credential or implicitly mount/learn about another editor's workspace.
   if(shareKey!==undefined)return <ProjectShareViewer readKey={shareKey} />;
   if(localAuthoringHost(location.hostname))return <AuthoringApp />;
   return <HostedAccess demo={notice=><AuthoringApp key="hosted-demo" demo notice={notice}/>}
-    editor={workspace=><AuthoringApp key={'hosted-owner:'+workspace.workspaceId} hosted={{workspace}}/>} />;
+    editor={(owner,lockProject)=><HostedOwnerApp key={'hosted-owner:'+owner.anchorId} owner={owner} lockProject={lockProject} volatile={volatileHostedDrafts.current}/>} />;
 }

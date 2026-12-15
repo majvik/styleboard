@@ -1,7 +1,8 @@
+import { UNAVAILABLE_PROJECT_MEDIA } from './hosted-workspace.ts';
 import { makeExportZip } from './export-zip';
 import { validCanvasSize, type CanvasBoard, type CanvasSize } from './editor-artboard';
 import {
-  PROJECT_CATALOG_KEY, PROJECT_TOMBSTONE_PREFIX, WORKSPACE_VIEW_KEY, loadProjectCatalog,
+  PROJECT_TOMBSTONE_PREFIX, WORKSPACE_VIEW_KEY, readProjectCatalogForWrite,
   newProjectId, newWorkspaceId, projectStorageKey, type ProjectCatalog, type WorkspaceView,
 } from './projects';
 
@@ -46,6 +47,7 @@ export type ParsedProjectBackup = {
   assets: ReadonlyMap<string, Blob>;
   externalReferences: number;
   possiblyExpiringReferences: number;
+  unavailableMedia: number;
   localAssets: number;
 };
 export type ProjectBackupErrorCode = 'invalid' | 'limit' | 'missing-media' | 'storage' | 'changed';
@@ -169,14 +171,15 @@ function cards(project: BackupProjectInput) {
   return project.workspaces.flatMap(w => boardNames.flatMap(board => w.boards[board].items));
 }
 function externalStats(project: BackupProjectInput) {
-  let externalReferences = 0, possiblyExpiringReferences = 0;
+  let externalReferences = 0, possiblyExpiringReferences = 0, unavailableMedia = 0;
   for (const tile of cards(project)) {
     if (storedRef.test(tile.url)) continue;
+    if (tile.url === UNAVAILABLE_PROJECT_MEDIA) { unavailableMedia++; continue; }
     const url = webReference(tile.url);
     externalReferences++;
     if ([...url.searchParams.keys()].some(key => /token|expire|auth|signatur|^(?:sig|key)$|^x-(?:amz|goog)-/i.test(key))) possiblyExpiringReferences++;
   }
-  return { externalReferences, possiblyExpiringReferences };
+  return { externalReferences, possiblyExpiringReferences, unavailableMedia };
 }
 function bytesEntry(asset: AssetRecord) { return 'media/' + asset.id + '.bin'; }
 async function readOriginal(fn: (url: string) => Promise<Blob | null | undefined>, url: string, budget: number) {
@@ -193,6 +196,7 @@ async function readOriginal(fn: (url: string) => Promise<Blob | null | undefined
 export async function createProjectBackup(source: BackupProjectInput,
   readLocalMedia: (url: string) => Promise<Blob | null | undefined>) {
   const project = normalizeProject(source, (url, kind) => {
+    if (url === UNAVAILABLE_PROJECT_MEDIA) return;
     if (!isLocalSource(url)) { webReference(url); return; }
     if (kind === 'site') invalid('A site card cannot contain an attached media original.');
     if (url.length > 3 * PROJECT_BACKUP_LIMITS.fileBytes + 256) tooLarge();
@@ -312,6 +316,7 @@ export async function readProjectBackup(file: Blob): Promise<ParsedProjectBackup
   const used = new Set<string>();
   const project = normalizeProject(raw.project, (url, kind) => {
     const ref = storedRef.exec(url);
+    if (url === UNAVAILABLE_PROJECT_MEDIA) return;
     if (!ref) { webReference(url); return; }
     const asset = assets.get(ref[1]);
     if (!asset || kind === 'site') return invalid();
@@ -341,6 +346,7 @@ export async function restoreProjectBackup(backup: ParsedProjectBackup, { storag
   const expectedAssets = new Set<string>();
   const prepared = normalizeProject(backup.project, (url, kind) => {
     const ref = storedRef.exec(url);
+    if (url === UNAVAILABLE_PROJECT_MEDIA) return;
     if (!ref) { webReference(url); return; }
     const blob = backup.assets.get(ref[1]);
     if (!(blob instanceof Blob) || !blob.size || kind === 'site') return invalid();
@@ -349,8 +355,12 @@ export async function restoreProjectBackup(backup: ParsedProjectBackup, { storag
   });
   if (expectedAssets.size !== backup.assets.size) return invalid();
   const staged: { key: string; value: string }[] = [];
+  const freshWorkspaceIds=new Set<string>();
+  let publishing=false;
   let media: Awaited<ReturnType<BackupRestoreOptions['stageMedia']>> | undefined;
   try {
+    // A corrupt or changed catalog must not consume time/quota staging large media.
+    const starting=readProjectCatalogForWrite(storage);
     if (backup.assets.size) media = await stageMedia(backup.assets);
     const seenUrls = new Set<string>();
     for (const asset of backup.assets.keys()) {
@@ -358,20 +368,15 @@ export async function restoreProjectBackup(backup: ParsedProjectBackup, { storag
       if (!replacement || !idbRef.test(replacement) || seenUrls.has(replacement)) return storageError();
       seenUrls.add(replacement);
     }
-    const previous = storage.getItem(PROJECT_CATALOG_KEY);
-    if (previous !== null) {
-      let parsed: unknown;
-      try { parsed = JSON.parse(previous); } catch { return storageError(); }
-      const old = record(parsed);
-      if (old.version !== 2 || !Array.isArray(old.projects) || !Array.isArray(old.workspaces)) return storageError();
-    }
-    const prior = loadProjectCatalog(storage);
-    if (storage.getItem(PROJECT_CATALOG_KEY) !== previous) return changed();
+    if(!starting.matches())return changed();
+    const prior=starting.catalog;
+    const previous=starting.raw;
     const id = newProjectId();
     if (prior.projects.some(p => p.id === id)) return changed();
     const workspaces = prepared.workspaces.map(workspace => {
       const fresh = newWorkspaceId();
-      if (prior.workspaces.some(w => w.id === fresh) || storage.getItem(PROJECT_TOMBSTONE_PREFIX + fresh)) return changed();
+      if (prior.workspaces.some(w => w.id === fresh) || freshWorkspaceIds.has(fresh) || storage.getItem(PROJECT_TOMBSTONE_PREFIX + fresh)) return changed();
+      freshWorkspaceIds.add(fresh);
       const stage = (key: string, data: unknown) => {
         const full = projectStorageKey(fresh, key), value = JSON.stringify(data);
         if (storage.getItem(full) !== null) return changed();
@@ -393,9 +398,21 @@ export async function restoreProjectBackup(backup: ParsedProjectBackup, { storag
     });
     const next = { ...prior, projects: [...prior.projects, { name: prepared.name, pinned: prepared.pinned, id }],
       workspaces: [...prior.workspaces, ...workspaces] };
+    if(!starting.matches())return changed();
+    publishing=true;
     if (!commitCatalog(previous, next)) return changed();
     return next;
   } catch (error) {
+    if(publishing) {
+      // A writer can throw after publishing, or a different tab can preserve
+      // our new IDs in its own update. Never delete anything a catalog can see.
+      let mayBeReferenced=true;
+      try {
+        const current=readProjectCatalogForWrite(storage).catalog;
+        mayBeReferenced=current.workspaces.some(workspace=>freshWorkspaceIds.has(workspace.id));
+      } catch { /* An unreadable catalog cannot establish safe rollback. */ }
+      if(mayBeReferenced)throw new ProjectBackupError('changed','Restore was not confirmed. Check the project list before trying again; restored files were kept.');
+    }
     for (const { key, value } of staged) {
       try { if (storage.getItem(key) === value) storage.removeItem(key); } catch { /* No catalog ever points to failed staging. */ }
     }

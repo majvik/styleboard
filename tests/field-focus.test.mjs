@@ -30,7 +30,7 @@ test('Hosted Access already uses a Glisse password Input: the shell is a real pi
   const main = read('main.tsx');
   assert.ok(main.indexOf("import './field-focus.css'") > main.indexOf("import './styles.css'"));
   assert.ok(main.indexOf("import './field-focus.css'") > main.indexOf("import './App'"));
-  assert.match(read('styles.css'), /button:focus-visible,\s*label:has\(input\[type="file"\]:focus-visible\)/);
+  assert.match(read('chrome-theme.css'), /:is\(button, a\[href\], summary\):focus-visible,\s*label:has\(input\[type="file"\]:focus-visible\)/);
 });
 
 test('wrapped text fields get just one focus treatment, with Glisse keyboard fallback and high-contrast system colors', () => {
@@ -57,7 +57,7 @@ test('new field code reuses the same cascade; component rules must not reintrodu
   for (const name of authoredCss) {
     parse(read(name)).walkRules(rule => {
       const selector = rule.selector;
-      if (selector === 'button:focus-visible, label:has(input[type="file"]:focus-visible)') return;
+      if (name === 'chrome-theme.css' && selector.endsWith('label:has(input[type="file"]:focus-visible)')) return;
       if (/:focus|data-focus-ring/.test(selector) && /(?<![\w-])(?:input|textarea|select|\[contenteditable\]|\.lg-input|\.lg-select)(?![\w-])/.test(selector)) {
         assert.ok(!rule.nodes?.some(d => d.type === 'decl' && /^(?:outline|box-shadow|border-color|--tw-ring)/.test(d.prop)),
           name + ': use Glisse or the shared field shell instead of ' + selector);

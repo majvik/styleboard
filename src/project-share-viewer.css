@@ -1,11 +1,11 @@
 .sb-share-viewer {
   box-sizing: border-box;
   min-block-size: 100dvh;
-  background: #101013;
-  color: #eeedf0;
+  background: hsl(var(--background));
+  color: var(--lg-foreground);
   padding: clamp(14px, 3.2vw, 42px) max(clamp(14px, 3.2vw, 42px), env(safe-area-inset-right, 0px))
     44px max(clamp(14px, 3.2vw, 42px), env(safe-area-inset-left, 0px));
-  font: 400 .88rem/1.45 system-ui, sans-serif;
+  font-size: .88rem; line-height: 1.45;
 }
 .sb-share-header, .sb-share-bar, .sb-share-artboard, .sb-share-empty {
   inline-size: min(100%, 1150px);
@@ -19,8 +19,8 @@
   gap: 12px 20px;
 }
 .sb-share-name { max-inline-size: 100%; }
-.sb-share-name p, .sb-share-workspaces label { color: #a4a3ab; font-size: .73rem; }
-.sb-share-name h1, .sb-share-status h1 {
+.sb-share-name p, .sb-share-workspaces label { color: var(--lg-muted); font-size: .73rem; }
+.sb-share-name h1, .sb-share-status-card h1 {
   font-size: clamp(1.3rem, 3.4vw, 2rem);
   font-weight: 620;
   letter-spacing: -.024em;
@@ -28,26 +28,14 @@
 }
 .sb-share-workspaces { display: grid; align-content: end; gap: .22rem; max-inline-size: 100%; }
 .sb-share-bar { align-items: center; margin-block: 14px; }
-.sb-share-viewer :is(button, select, a) { border-radius: 7px; color: inherit; }
-.sb-share-viewer button:focus-visible, .sb-share-placeholder a:focus-visible {
-  outline: 2px solid #aebfe3; outline-offset: -2px;
-}
-.sb-share-workspaces select, .sb-share-tabs, .sb-share-external button {
-  min-block-size: 34px;
-  padding: 3px 8px;
-  border: 1px solid #37373d;
-  background: #222226;
-  color-scheme: dark;
-}
-.sb-share-tabs { display: inline-flex; gap: 2px; padding: 2px; border-radius: 9px; }
-.sb-share-tabs button { padding: .3rem .66rem; color: #b7b6be; }
-.sb-share-tabs button[aria-pressed="true"], .sb-share-tabs button:hover, .sb-share-external button:hover {
-  background: #36363d;
-  color: #fff;
-}
+.sb-share-workspaces .lg-select { max-inline-size: 100%; }
+.sb-share-workspaces select { max-inline-size: 100%; }
+.sb-share-tabs { --lg-tab-width: 94px; flex: none; }
 .sb-share-external { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 9px; }
-.sb-share-external button { font-size: .76rem; }
-.sb-share-external p { color: #afadb7; font-size: .71rem; }
+.sb-share-external p { color: var(--lg-muted); font-size: .71rem; }
+@media (pointer: coarse) {
+  .sb-share-viewer :is(.lg-button,.lg-select,.lg-segmented) { --lg-control-size: 44px; }
+}
 .sb-share-artboard {
   position: relative;
   overflow: hidden;
@@ -62,7 +50,7 @@
   background: #242429;
   border: 1px solid #38383e;
 }
-.sb-share-card[data-approved] { border-color: #10b981; }
+.sb-share-card[data-approved] { border-color: var(--sb-approved-color); }
 .sb-share-card :is(img, video) { display: block; inline-size: 100%; block-size: 100%; object-fit: cover; }
 .sb-share-card video { object-fit: contain; background: #0c0c0d; }
 .sb-share-placeholder { display: grid; place-items: center; inline-size: 100%; block-size: 100%; color: #bab9c2; }
@@ -70,11 +58,16 @@
   display: flex; align-items: center; gap: 5px;
   max-inline-size: 100%; padding: 3px 5px; font-size: .69rem;
 }
-.sb-share-placeholder > :is(button, a):hover { background: #3a3a43; color: white; }
+.sb-share-placeholder > :is(button, a) { border-radius: 999px; color: var(--lg-foreground); }
+.sb-share-placeholder > :is(button, a):hover { background: var(--lg-highlight); }
 .sb-share-placeholder svg { flex: none; }
-.sb-share-empty { color: #b8b7c1; margin-block-start: 10px; }
-.sb-share-status { display: grid; place-content: center; justify-items: start; gap: 8px; }
-.sb-share-status svg, .sb-share-status p { color: #b8b7c1; }
+.sb-share-empty { color: var(--lg-muted); margin-block-start: 10px; }
+.sb-share-viewer-status { display: grid; place-items: center; }
+.sb-share-status-card.lg-glass {
+  display: grid; justify-items: start; gap: .5rem; inline-size: min(100%, 28rem);
+  padding: clamp(1rem, 5vw, 2rem); border-radius: var(--lg-dialog-radius, 26px);
+}
+.sb-share-status-card :is(svg, p) { color: var(--lg-muted); }
 .sb-share-sr {
   position: absolute; inline-size: 1px; block-size: 1px; padding: 0;
   margin: -1px; overflow: hidden; white-space: nowrap; clip-path: inset(50%);

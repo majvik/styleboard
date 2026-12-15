@@ -23,6 +23,7 @@
   },
   "include": [
     "src",
-    "netlify/functions/api.ts"
+    "netlify/functions/api.ts",
+    "netlify/lib/**/*.ts"
   ]
 }

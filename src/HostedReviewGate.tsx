@@ -1,12 +1,15 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type FormEvent } from 'react';
 import { Button, Glass, Input, Modal, SegmentedControl } from 'glisse';
 import { Check, ExternalLink, Image, LockKeyhole, RotateCcw, Undo2 } from 'lucide-react';
 import { EditorTooltips } from './EditorTooltips';
+import { compactEditorMatches, subscribeCompactEditor, subscribeTabletEditor, tabletEditorMatches } from './compact-editor';
+import { CompactBoardControls, CompactButton } from './CompactBoardControls';
+import { HostedReviewHandoffError, navigateReviewToEditor, type ReviewBoard as Board, type ReviewCardRef } from './hosted-review-handoff';
 import { publicShareMediaUrl } from './project-share';
+import {hostedBrowserLocked,setHostedBrowserLocked} from './hosted-owner-lock';
 import './hosted-review.css';
 
-type Board = 'moodboard' | 'styleboard';
-export type ReviewCardRef = { board: Board; id: string; version: string };
+export type { ReviewCardRef } from './hosted-review-handoff';
 type Card = Omit<ReviewCardRef, 'board'> & {
   kind: 'image' | 'video' | 'site'; approved?: boolean; url?: string | null; privateMedia?: boolean;
   gx: number; gy: number; gw: number; gh: number;
@@ -18,11 +21,10 @@ type Review = {
   expiresAt?: string; includePrivateMedia?: boolean;
 };
 type SaveResult = { revision: number; approved: ReviewCardRef[]; alreadyApproved: ReviewCardRef[]; skipped: ReviewCardRef[] };
-type Editor<T> = { scope: 'editor'; workspace: T };
-type Props<T> = {
+type Editor = { scope: 'editor'; workspaceId: string };
+type Props = {
   readKey: string | null;
   request: (action: 'review-status' | 'review-read' | 'review-save' | 'review-unlock', payload?: unknown, readKey?: string) => Promise<unknown>;
-  onEditor: (result: Editor<T>, pending: ReviewCardRef[], board: Board) => void | Promise<void>;
 };
 
 const boards = ['moodboard', 'styleboard'] as const;
@@ -109,12 +111,14 @@ function expired(error: unknown, unlocking: boolean) {
 }
 
 // Separate identity boundary for every capability, even on a fragment-only change.
-export function HostedReviewGate<T>(props: Props<T>) {
+export function HostedReviewGate(props: Props) {
   return <ScopedReview key={props.readKey ?? 'invalid'} {...props}/>;
 }
 
-function ScopedReview<T>({ readKey, request, onEditor }: Props<T>) {
-  const [gate, setGate] = useState<'checking' | 'ready' | 'retry' | 'closed'>('checking');
+function ScopedReview({ readKey, request }: Props) {
+  const compact = useSyncExternalStore(subscribeCompactEditor,compactEditorMatches,()=>false);
+  const tablet = useSyncExternalStore(subscribeTabletEditor,tabletEditorMatches,()=>false);
+  const [gate, setGate] = useState<'checking' | 'ready' | 'retry' | 'closed' | 'redirecting'>('checking');
   const [review, setReview] = useState<Review>();
   const [readEpoch, setReadEpoch] = useState(0);
   const [board, setBoard] = useState<Board>('moodboard');
@@ -131,8 +135,6 @@ function ScopedReview<T>({ readKey, request, onEditor }: Props<T>) {
   const [attempt, setAttempt] = useState(0);
   const check = useRef(request);
   check.current = request;
-  const editorCallback = useRef(onEditor);
-  editorCallback.current = onEditor;
   const close = useCallback(() => {
     session.current++;
     setGate('closed'); setReview(undefined); setPending([]); setPassword(''); setPrompt(false); setError('');
@@ -151,13 +153,15 @@ function ScopedReview<T>({ readKey, request, onEditor }: Props<T>) {
           if (!Number.isFinite(deadline) || deadline <= Date.now()) { close(); return; }
           expiry.current = deadline;
         }
-        if (initial && status.editor === true) {
-          // Resume only this link's editor session, not an ordinary owner cookie.
+        if (initial && status.editor === true && !hostedBrowserLocked()) {
+          // A valid link and an existing instance editor session can open
+          // the normal editor without asking for the password again.
           try {
-            const editor = await check.current('review-unlock', { password:'' }, readKey) as Editor<T>;
+            const editor = await check.current('review-unlock', { password:'' }, readKey) as Editor;
             if (id !== session.current) return;
-            if (editor?.scope !== 'editor' || !editor.workspace) throw Error('unavailable');
-            await editorCallback.current(editor, [], 'moodboard');
+            if (editor?.scope !== 'editor') throw Error('unavailable');
+            navigateReviewToEditor(editor.workspaceId, 'moodboard', []);
+            setGate('redirecting');
             return;
           } catch (reason) {
             if (id !== session.current) return;
@@ -196,9 +200,11 @@ function ScopedReview<T>({ readKey, request, onEditor }: Props<T>) {
       const reply = await request(action, payload, readKey);
       if (id !== session.current) return;
       if (unlocking) {
-        const editor = reply as Editor<T>;
-        if (editor?.scope !== 'editor' || !editor.workspace) throw Error('unavailable');
-        await onEditor(editor, pending, board);
+        const editor = reply as Editor;
+        if (editor?.scope !== 'editor' || (review && review.workspaceId !== editor.workspaceId)) throw Error('unavailable');
+        navigateReviewToEditor(editor.workspaceId, board, pending);
+        setHostedBrowserLocked(false);
+        setGate('redirecting');
       } else if (action === 'review-read') {
         const wire = reply as Review & { boards?: Review['snapshot'] };
         const current = { ...wire, snapshot:wire?.boards ?? wire?.snapshot };
@@ -230,7 +236,8 @@ function ScopedReview<T>({ readKey, request, onEditor }: Props<T>) {
       if (expired(reason, unlocking)) close();
       else {
         const status = (reason as { status?: number } | null)?.status;
-        setError(unlocking && (status === 401 || status === 403) ? 'Incorrect password. Try again or continue in Review.'
+        setError(reason instanceof HostedReviewHandoffError ? 'Could not carry over your pending approvals. Save them in Review first, then open the editor.'
+          : unlocking && (status === 401 || status === 403) ? 'Incorrect password. Try again or continue in Review.'
           : status === 429 ? 'Too many requests. Try again later.'
             : action === 'review-save' ? 'Save was not confirmed. Your approvals are still pending. Try again.'
               : 'Could not open this workspace. Please try again.');
@@ -280,7 +287,7 @@ function ScopedReview<T>({ readKey, request, onEditor }: Props<T>) {
   const submit = (e: FormEvent) => { e.preventDefault(); void perform('review-unlock'); };
   const form = <form className="sb-dialog-form sb-review-form" onSubmit={submit}>
     <label>Editor password
-      <Input type="password" autoComplete="off" aria-label="Editor password" maxLength={512} autoFocus={prompt}
+      <Input type="password" autoComplete="off" aria-label="Editor password" maxLength={1024} autoFocus={prompt}
         value={password} onValueChange={setPassword} disabled={busy} />
     </label>
     {error && <p className="sb-review-error" role="alert">{error}</p>}
@@ -299,45 +306,41 @@ function ScopedReview<T>({ readKey, request, onEditor }: Props<T>) {
         <Glass role="region" aria-labelledby="hosted-review-title" variant="regular" className="sb-access-surface sb-review-box">
           <LockKeyhole size={21} strokeWidth={1.6} aria-hidden="true"/>
           <h1 id="hosted-review-title">{gate === 'closed' ? 'Review link unavailable' : 'Shared workspace'}</h1>
-          {gate === 'checking' ? <p className="sb-access-detail" role="status">Checking link…</p>
+          {gate === 'redirecting' ? <p className="sb-access-detail" role="status">Opening editor…</p>
+            : gate === 'checking' ? <p className="sb-access-detail" role="status">Checking link…</p>
             : gate === 'closed' ? <p className="sb-access-detail">This link is invalid, expired or revoked.</p>
             : gate === 'retry' ? <><p className="sb-access-error" role="alert">Could not verify this link.</p><Button variant="filled" onClick={() => {
               setGate('checking'); setAttempt(previous => previous + 1);
             }}>Try again</Button></>
-            : <><p className="sb-access-detail">Use the password to edit, or choose Review to approve shared references.</p>{form}</>}
+            : <><p className="sb-access-detail">Use the site’s password to open the editor, or choose Review to approve references in this shared workspace.</p>{form}</>}
         </Glass>
       </div>
     </main>;
   }
 
   const sheet = review.snapshot[board];
+  const saveApprovals = () => void perform('review-save');
+  const canSaveApprovals = !busy && pending.length > 0;
+  const selectBoard = (value: Board) => { setBoard(value); setActive(null); };
   const external = sheet.items.some(card => !card.privateMedia && !!publicShareMediaUrl(card.url));
-  return <main className="sb-review-page" data-theme="dark">
+  return <main className="sb-review-page" data-theme="dark" data-sb-tablet={tablet || undefined}>
     <EditorTooltips/>
     <div className="sb-review-top">
-      <div className="sb-mobile-board-controls" role="group" aria-label="Review boards">
-        <SegmentedControl aria-label="Boards" size="lg"
-          items={[{value:'moodboard',label:'Moodboard'},{value:'styleboard',label:'Styleboard'}]}
-          value={board} onValueChange={value => { setBoard(value as Board); setActive(null); }} />
-        <Button size="lg" icon={<RotateCcw size={16} strokeWidth={1.5} aria-hidden="true"/>}
-          aria-label="Reset" data-tooltip="Reset requires editor access" onClick={requestEditor} />
-      </div>
-      <Glass variant="clear" className="sb-toolbar-material sb-review-chrome" data-glisse-refraction="off">
+      {compact ? <div className="sb-review-compact-top" role="toolbar" aria-label="Review controls">
+        <CompactBoardControls value={board} onValueChange={selectBoard}
+          resetIcon={<RotateCcw size={16} strokeWidth={1.5} aria-hidden="true"/>} resetLabel="Reset"
+          resetTooltip="Reset requires editor access" onReset={requestEditor} />
+      </div> : <Glass variant="clear" className="sb-toolbar-material sb-review-chrome" data-glisse-refraction="off">
         <div className="sb-review-toolbar" role="group" aria-label="Review controls">
-          {boards.map(value => <button type="button" key={value} aria-pressed={board === value} onClick={() => {
-            setBoard(value); setActive(null);
-          }}>{value === 'moodboard' ? 'Moodboard' : 'Styleboard'}</button>)}
-          <button type="button" data-tooltip="Reset requires editor access" aria-label="Reset" onClick={requestEditor}>
-            <RotateCcw size={16} strokeWidth={1.5} aria-hidden="true"/>
-          </button>
-          <button type="button" className="sb-review-save" disabled={busy || !pending.length}
-            onClick={() => void perform('review-save')}>Save</button>
+          <SegmentedControl className="sb-review-board-tabs" aria-label="Boards"
+            items={boards.map(value=>({value,label:value==='moodboard'?'Moodboard':'Styleboard'}))}
+            value={board} onValueChange={value=>{if(value==='moodboard'||value==='styleboard')selectBoard(value);}} />
+          <Button type="button" data-tooltip="Reset requires editor access" aria-label="Reset"
+            icon={<RotateCcw size={16} strokeWidth={1.5} aria-hidden="true"/>} onClick={requestEditor} />
+          <Button type="button" className="sb-review-save" disabled={!canSaveApprovals}
+            tint="var(--lg-on)" onClick={saveApprovals}>Save</Button>
         </div>
-      </Glass>
-    </div>
-    <div className="sb-mobile-save">
-      <Button className="sb-glisse-save" size="lg" disabled={busy || !pending.length}
-        onClick={() => void perform('review-save')} tint="#30d158">Save</Button>
+      </Glass>}
     </div>
     <div className="sb-review-summary">
       <p role="status">{notice || (pending.length ? pending.length + ' pending · Save to share your approvals.' : 'Review · Select a checkmark to approve.')}</p>
@@ -349,18 +352,23 @@ function ScopedReview<T>({ readKey, request, onEditor }: Props<T>) {
       {sheet.items.map((card, index) => {
         const draft = pending.some(item => same(item, ref(board, card)));
         const label = card.approved ? 'Approved. Editor access required to change' : draft ? 'Undo approval' : 'Approve';
+        const approve = {className:'sb-review-approve', 'aria-label':label + ' · ' + card.kind + ' ' + (index + 1),
+          'aria-pressed':!!card.approved || draft, 'data-tooltip':label, disabled:busy, onClick:() => toggle(card)};
+        const icon = draft ? <Undo2 size={17} aria-hidden="true"/> : <Check size={18} aria-hidden="true"/>;
         return <article key={signature(ref(board, card))} className="sb-review-tile" data-approved={!!card.approved || draft}
           data-pending={draft || undefined} style={{ '--sb-card-aspect': card.gw / card.gh } as CSSProperties}
           onFocus={() => setActive(card.id)} onPointerDown={() => setActive(card.id)}>
           <ReviewMedia key={readEpoch} card={card}
             allowPrivate={review.includePrivateMedia === true} onRefresh={() => void perform('review-read')} />
-          <button className="sb-review-approve" type="button" aria-label={label + ' · ' + card.kind + ' ' + (index + 1)}
-            aria-pressed={!!card.approved || draft} data-tooltip={label} disabled={busy} onClick={() => toggle(card)}>
-            {draft ? <Undo2 size={17} aria-hidden="true"/> : <Check size={18} aria-hidden="true"/>}
-          </button>
+          {compact ? <CompactButton {...approve} icon={icon} tint={approve['aria-pressed'] ? 'var(--lg-on)' : undefined}/>
+            : <Button {...approve} icon={icon} tint={approve['aria-pressed'] ? 'var(--lg-on)' : undefined}/>}
         </article>;
       })}
     </section>
+    {compact && <div className="sb-review-mobile-save" role="group" aria-label="Save review">
+      <CompactButton className="sb-review-mobile-save-button" aria-label="Save review approvals"
+        disabled={!canSaveApprovals} onClick={saveApprovals} tint="var(--lg-on)">Save</CompactButton>
+    </div>}
     {/* Mount this form only when open. No idle rehearse pass, and no marked
         backdrop in the active review canvas for the modal to filter. */}
     {prompt && <Modal open onOpenChange={open => { if (!open) dismiss(); }}

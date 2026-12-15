@@ -1,4 +1,5 @@
-import type { ReactNode } from 'react';
+import type { AnchorHTMLAttributes, ReactNode } from 'react';
+import { Button } from 'glisse';
 import { ArrowUpRight, ChevronDown } from 'lucide-react';
 import type { DesignStatus } from './styleboard-ai';
 import './openrouter-settings.css';
@@ -6,6 +7,7 @@ import './openrouter-settings.css';
 type Props = {
   status: DesignStatus & { connected?: boolean };
   busy: boolean;
+  checking?: boolean;
   onConnect: () => void;
   onDisconnect: () => void;
 };
@@ -32,47 +34,56 @@ const copy = {
   unavailable: ['Service unavailable', 'The connection could not be checked. ZIP downloads still work.'],
 } satisfies Record<DesignStatus['state'], [string, string]>;
 
-function Link({ href, children }: { href: string; children: ReactNode }) {
-  return <a href={href} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer">
+// Glisse Button renders only a button; this keeps native anchor navigation
+// while using the same contained secondary glass as neighboring actions.
+export function SettingsActionLink({ className, ...props }: AnchorHTMLAttributes<HTMLAnchorElement>) {
+  return <a {...props} className={['lg-glass lg-button sb-settings-action-link',className].filter(Boolean).join(' ')}
+    data-size="sm" data-variant="glass" data-within="" />;
+}
+
+function ExternalLink({ href, children, action = false }: { href: string; children: ReactNode; action?: boolean }) {
+  const Element = action ? SettingsActionLink : 'a';
+  return <Element href={href} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer">
     {children}<ArrowUpRight aria-hidden="true" size={12} />
-  </a>;
+  </Element>;
 }
 
 function OwnerSetup() {
-  return <details className="sb-setup-details sb-or-owner">
+  return <details className="sb-or-owner">
     <summary>Site owner: Netlify setup <ChevronDown size={16} aria-hidden="true" /></summary>
-    <div className="sb-storage-guide">
-      <p>Open your project in the <Link href={refs.dashboard}>Netlify dashboard</Link>, then <strong>Project configuration → Environment variables</strong>. Make these values available to Functions for the deployment you use. Never put secrets in Vite variables or source control. <Link href={refs.netlify}>Netlify guide</Link></p>
+    <div className="sb-or-guide">
+      <p>Open your project in the <ExternalLink href={refs.dashboard}>Netlify dashboard</ExternalLink>, then <strong>Project configuration → Environment variables</strong>. Make these values available to Functions for the deployment you use. Never put secrets in Vite variables or source control. <ExternalLink href={refs.netlify}>Netlify guide</ExternalLink></p>
       <dl>
         <div><dt><code>STYLEBOARD_AI_ORIGIN</code></dt><dd>Your deployed HTTPS site origin only; no path or trailing slash. Plain HTTP localhost and standalone Vite cannot complete this sign-in.</dd></div>
         <div><dt><code>STYLEBOARD_AI_SESSION_SECRET</code></dt><dd>Generate a fresh 32-byte secret on your own computer, then paste its output directly into Netlify’s secret field. This is not an OpenRouter API key.
           <code className="sb-or-command">node -p "require('node:crypto').randomBytes(32).toString('base64url')"</code>
         </dd></div>
-        <div><dt><code>STYLEBOARD_OPENROUTER_MODEL</code></dt><dd>Choose an image-input model with text output from the <Link href={refs.models}>model catalog</Link>. Copy the exact model ID ending in <code>:free</code>, not its display name.</dd></div>
-        <div><dt><code>STYLEBOARD_OPENROUTER_PROVIDER</code></dt><dd>Check the model’s Providers tab and use the exact routing slug shown for its endpoint, not the model author. <Link href={refs.slugs}>Provider slug reference</Link>. <Link href={refs.providers}>Provider policies</Link></dd></div>
+        <div><dt><code>STYLEBOARD_OPENROUTER_MODEL</code></dt><dd>Choose an image-input model with text output from the <ExternalLink href={refs.models}>model catalog</ExternalLink>. Copy the exact model ID ending in <code>:free</code>, not its display name.</dd></div>
+        <div><dt><code>STYLEBOARD_OPENROUTER_PROVIDER</code></dt><dd>Check the model’s Providers tab and use the exact routing slug shown for its endpoint, not the model author. <ExternalLink href={refs.slugs}>Provider slug reference</ExternalLink>. <ExternalLink href={refs.providers}>Provider policies</ExternalLink></dd></div>
         <div><dt><code>STYLEBOARD_AI_PUBLIC_USE_VERIFIED</code></dt><dd>Set <code>true</code> only after checking that this specific free route permits your public use, supports zero data retention, and does not train on inputs. A free listing alone is not approval.</dd></div>
-        <div><dt>Existing Cloudflare D1</dt><dd><code>CLOUDFLARE_ACCOUNT_ID</code> and <code>D1_DATABASE_ID</code> identify the account and board database in <Link href={refs.d1}>Cloudflare D1</Link>. For <code>CLOUDFLARE_API_TOKEN</code>, use a server-side token with D1 read/write access for that account. <Link href={refs.token}>Create a scoped token</Link></dd></div>
+        <div><dt>Existing Cloudflare D1</dt><dd><code>CLOUDFLARE_ACCOUNT_ID</code> and <code>D1_DATABASE_ID</code> identify the account and board database in <ExternalLink href={refs.d1}>Cloudflare D1</ExternalLink>. For <code>CLOUDFLARE_API_TOKEN</code>, use a server-side token with D1 read/write access for that account. <ExternalLink href={refs.token}>Create a scoped token</ExternalLink></dd></div>
       </dl>
       <p>Redeploy after changing variables, then reopen Settings. No shared OpenRouter API key is required.</p>
     </div>
   </details>;
 }
 
-export function OpenRouterSettings({ status, busy, onConnect, onDisconnect }: Props) {
+export function OpenRouterSettings({ status, busy, checking = false, onConnect, onDisconnect }: Props) {
   const connected = status.connected ?? (status.state === 'ready' || status.state === 'generated');
-  const [label, description] = copy[status.state] ?? copy.unavailable;
+  const [label, description] = checking ? ['Checking connection', 'Checking this site’s OpenRouter configuration.']
+    : (copy[status.state] ?? copy.unavailable);
   const mayConnect = !connected && (status.state === 'connect' || status.state === 'daily' || status.state === 'rate');
-  return <section className="sb-or-settings" aria-label="OpenRouter account">
+  return <section className="sb-workspace-settings-section sb-or-settings" aria-label="OpenRouter account">
     <div className="sb-or-heading">
       <h2>OpenRouter</h2>
-      <span className="sb-or-status" data-connected={connected} role="status">{label}</span>
+      <span className="sb-or-status" data-connected={connected && !checking} role="status" aria-atomic="true">{label}</span>
     </div>
     <p>{description}</p>
-    {status.provider && (status.state === 'ready' || status.state === 'connect') && <p className="sb-or-provider">Route provider: {status.provider}</p>}
-    <div className="sb-or-actions">
-      <button className="sb-or-account-action" type="button" disabled={busy || (!connected && !mayConnect)}
-        onClick={connected ? onDisconnect : onConnect}>{connected ? 'Disconnect OpenRouter' : 'Connect OpenRouter'}</button>
-      <Link href={refs.account}>{connected ? 'Manage access' : 'Open my OpenRouter account'}</Link>
+    {!checking && status.provider && (status.state === 'ready' || status.state === 'connect') && <p className="sb-or-provider">Route provider: {status.provider}</p>}
+    <div className="sb-workspace-settings-actions">
+      <Button className="sb-or-account-action" size="sm" type="button" disabled={busy || checking || (!connected && !mayConnect)}
+        loading={busy} onClick={connected ? onDisconnect : onConnect}>{connected ? 'Disconnect OpenRouter' : 'Connect OpenRouter'}</Button>
+      <ExternalLink href={refs.account} action>{connected ? 'Manage access' : 'Open my OpenRouter account'}</ExternalLink>
     </div>
     <p className="sb-or-note">Connecting does not send media. Only previews of Approved media can be sent, after a separate export confirmation.</p>
     <OwnerSetup />

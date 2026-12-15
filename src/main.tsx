@@ -4,9 +4,9 @@ import '@fontsource-variable/geist'
 import '@fontsource-variable/geist-mono'
 import App from './App'
 import './styles.css'
-import './compact-board.css'
 import './scrollbars.css'
 import './field-focus.css'
+import './chrome-theme.css'
 import { installStyleboardScrollbars } from './scrollbars'
 
 const stopScrollbars = installStyleboardScrollbars(document)

@@ -29,8 +29,12 @@ Loopback dev remains the existing stand-alone local editor.
      Keep r2.dev/public/custom domain access off. Never reuse the legacy
      **R2_BUCKET** or **R2_PUBLIC_URL**. R2 CORS must allow the exact hosted
      origin, GET, PUT and Content-Type. CORS is not authentication.
-2. Run [the explicit schema](sql/hosted-workspace.sql) against the verified
-   intended D1. Provision a row in **sb_hosted_workspaces_v1** using that exact
+2. Against the verified intended D1 only, apply the [full schema](sql/hosted-workspace.sql)
+   for a new instance. An existing hosted instance must explicitly apply the
+   [additive catalog migration](sql/hosted-catalog.sql) before serving this
+   code. No migration runs on a request. The configured workspace ID anchors
+   that instance's owner catalog and remains a protected, default workspace.
+   Provision its row in **sb_hosted_workspaces_v1** using that exact
    configured id, revision zero and a reviewed snapshot. The JSON object
    contains **moodboard** and **styleboard**, each with **width**, **height**,
    and an **items** array. An intentionally new empty workspace can use
@@ -46,30 +50,60 @@ Loopback dev remains the existing stand-alone local editor.
    do not certify the Netlify environment. No live migration is performed
    by an app route or repository change.
 
-No board/media writes happen on entry. **Save** is the only editor action
-that uploads local originals or commits the whole workspace. A revision
+No board/media writes happen on entry. The ordinary editor lists only the
+workspaces assigned to this deployment; Projects actions edit that live
+catalog when explicitly requested. Archive and permanent deletion stop a
+workspace's active Review link; removing a folder does not delete its
+workspaces. Permanent workspace deletion removes its saved board records
+and share rows, not unrelated workspaces or R2 objects. The default
+workspace cannot be archived or deleted. **Save** is the only editor
+action that uploads local originals or commits the whole workspace; the
+last-edit date comes from persisted owner saves, not visits or shares. A revision
 check prevents stale overwrite; a failed save retains the local draft.
 Sessions are host-only Secure, HttpOnly and SameSite. Login abuse counters
 are not board edits. An interrupted Save can leave unattached staged objects;
 define an operator retention policy for orphan uploads before release.
 
+## Approved ZIP export
+
+The owner editor can include original private R2 files for Approved
+Styleboard cards. For previously uploaded media, save approval changes
+first. The server authorizes the current saved Approved occurrence, and the
+browser downloads each original directly from the private bucket using a
+short-lived URL and the bucket's exact-origin GET CORS rule. The archive
+contains original bytes, not those URLs or the owner's session. Unavailable,
+changed, or oversize originals are skipped and counted. Never grant a
+public R2 policy to make export work.
+
+Private R2 originals are available only for the owner ZIP, not for
+OpenRouter previews. Approved public website links go to `links.md` only
+when present. At the design generation limit, ZIP export still works
+without `design.md`.
+
 ## Review links
 
-From hosted editor Settings create a link for the exact saved revision.
-Review exposes only originally published cards from both boards. Private R2
-media is withheld unless explicitly opted in; signed media URLs expire in
-at most 120 seconds and no later than the link. Revocation stops new signed
-URLs but cannot claw back a previously downloaded file or unexpired URL.
-The keyed browser fragment is not sent in ordinary requests; the key travels
-only in an authorization header to the scoped review function.
+From the workspace row in Projects, choose **Share workspace** for that
+workspace's saved Moodboard and Styleboard. A pending local draft and other
+workspaces are not shared. Private originals are omitted unless explicitly
+selected; short-lived R2 URLs expire no later than the link. The key is a
+fragment in the URL and goes only to the scoped same-origin review API.
+An eye by the name represents a currently active link, based on server
+metadata (not on a locally remembered key). **Stop sharing** revokes it
+server-side without affecting other workspaces. It cannot claw back files
+downloaded before revocation.
 
-Review can Approve existing cards, undo its own unsaved approvals, and Save
-without a password. Writes add approvals only and skip deleted/replaced
-cards by content version. A blocked action such as Reset prompts for the
-password, but is not automatically run even after successful upgrade.
-A scoped editor carries Pending approvals into the local editor draft.
+Review can Approve existing cards in the linked workspace, undo its own
+unsaved approvals, and Save those approvals without a password. Writes
+only add approvals; deleted or replaced cards are skipped and reported.
+A blocked action such as Reset prompts for the password but is never
+automatically run. The right WRITE_PASSWORD for **this deployment**
+creates the regular global editor session and navigates out of the share
+route, without the key. The server-authorized linked workspace is selected
+when available, with ordinary navigation to all other authorized workspaces.
+Remaining version-bound approvals can transfer once into that workspace
+draft in the same tab, not straight into the cloud. A wrong password stays
+in Review or its gate and reveals nothing about other workspaces.
 
 New **#review=…** links support this flow. Older **#project=…** links remain
-read-only and never upgrade; publish a new link to use Review. Retain the
-revocation credential in the owner's editor browser. An absent revoke key
-requires an authorized storage operator, not a read-key bypass.
+read-only and never upgrade. Review can never use editor or catalog
+endpoints without a separate valid owner session.

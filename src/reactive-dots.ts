@@ -106,27 +106,42 @@ export function attachReactiveDots(viewport: HTMLElement, canvas: HTMLCanvasElem
     queue();
   };
   const passive = { passive: true } as const;
-  viewport.addEventListener('pointermove', move, passive);
   const clearEvents = ['pointerleave', 'pointercancel', 'pointerdown'] as const;
-  for (const name of clearEvents) viewport.addEventListener(name, clear, passive);
-  doc.addEventListener('visibilitychange', clear);
-  win.addEventListener('blur', clear); win.addEventListener('resize', measure);
-  win.addEventListener('scroll', clear, { capture: true, passive: true });
-  reduce.addEventListener('change', clear); hover.addEventListener('change', clear);
-  const observer = typeof IntersectionObserver === 'undefined' ? null : new IntersectionObserver(entries => {
-    intersecting = entries[0]?.isIntersecting ?? true;
-    if (!intersecting) clear();
-  });
-  observer?.observe(viewport);
-  const box = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
-  box?.observe(viewport);
+  let unbind: (() => void) | null = null;
+  const updateMotionPolicy = () => {
+    if (disposed || reduce.matches || !hover.matches) {
+      unbind?.();
+      unbind = null;
+      return;
+    }
+    if (unbind) return;
+    viewport.addEventListener('pointermove', move, passive);
+    for (const name of clearEvents) viewport.addEventListener(name, clear, passive);
+    doc.addEventListener('visibilitychange', clear);
+    win.addEventListener('blur', clear); win.addEventListener('resize', measure);
+    win.addEventListener('scroll', clear, { capture: true, passive: true });
+    intersecting = true;
+    const observer = typeof IntersectionObserver === 'undefined' ? null : new IntersectionObserver(entries => {
+      intersecting = entries[0]?.isIntersecting ?? true;
+      if (!intersecting) clear();
+    });
+    observer?.observe(viewport);
+    const box = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
+    box?.observe(viewport);
+    unbind = () => {
+      clear(); observer?.disconnect(); box?.disconnect();
+      viewport.removeEventListener('pointermove', move);
+      for (const name of clearEvents) viewport.removeEventListener(name, clear);
+      doc.removeEventListener('visibilitychange', clear);
+      win.removeEventListener('blur', clear); win.removeEventListener('resize', measure);
+      win.removeEventListener('scroll', clear, true);
+    };
+  };
+  // A reduced-motion/no-hover desktop watches only inputs that can re-enable it.
+  reduce.addEventListener('change', updateMotionPolicy); hover.addEventListener('change', updateMotionPolicy);
+  updateMotionPolicy();
   return { refresh, dispose() {
-    disposed = true; clear(); observer?.disconnect(); box?.disconnect();
-    viewport.removeEventListener('pointermove', move);
-    for (const name of clearEvents) viewport.removeEventListener(name, clear);
-    doc.removeEventListener('visibilitychange', clear);
-    win.removeEventListener('blur', clear); win.removeEventListener('resize', measure);
-    win.removeEventListener('scroll', clear, true);
-    reduce.removeEventListener('change', clear); hover.removeEventListener('change', clear);
+    disposed = true; updateMotionPolicy();
+    reduce.removeEventListener('change', updateMotionPolicy); hover.removeEventListener('change', updateMotionPolicy);
   } };
 }

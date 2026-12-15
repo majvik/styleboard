@@ -41,6 +41,7 @@ test('the initial workspace SQL works against the bundled schema and cannot over
 });
 
 test('Board storage provides setup without connecting legacy cloud', () => {
-  const app = read('src/App.tsx');
-  assert.match(app, /<h3>Board storage<\/h3>\s*\{!hosted\?\.readKey && <details[^>]*>\s*<summary>Run your own Styleboard[\s\S]*?href="\/self-hosting\.html" target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer"/);
+  const app = read('src/WorkspaceSettingsContent.tsx');
+  assert.match(app, /if \(role === 'review'\) return null/);
+  assert.match(app, /<h2>Board storage<\/h2>\s*<details[^>]*>\s*<summary>Run your own Styleboard[\s\S]*?href="\/self-hosting\.html" target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer"/);
 });

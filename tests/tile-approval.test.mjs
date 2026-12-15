@@ -38,7 +38,7 @@ test('the green perimeter is distinct from selection and swap feedback, and is n
     assert.match(css.slice(index, css.indexOf('}', index)), /inset: var\(--sb-approval-width, 0px\)/);
   }
   assert.match(app, /data-approved=\{(?:isMoodboard && )?item\.approved \? "true" : undefined\}/);
-  assert.match(app, /aria-pressed=\{item\.approved\}[^\n]*onClick=\{\(\) => onApprove\(item\.id\)\}/);
+  assert.match(app, /'aria-pressed':item\.approved[^\n]*onClick:\(\)=>onApprove\(item\.id\)/);
 });
 
 test('Styleboard and Moodboard use the same approval styling, not an extra outline or a corner badge', () => {

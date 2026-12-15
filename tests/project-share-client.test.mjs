@@ -63,12 +63,12 @@ test('the actual App drafts only the selected folder and dispatches any share ro
   const rootSource = app.slice(app.lastIndexOf('export default function App()')).replace('export default ','');
   for(const [hash, expected] of [['', 'Editor'], ['#project='+readKey,'Viewer'], ['#project=broken','Viewer']]){
     const root=runInNewContext(compile(rootSource+'\nApp;'),{
-      useState:init=>[typeof init==="function"?init():init,()=>{}],useEffect:()=>{},readProjectShareRoute,readHostedReviewRoute:()=>undefined,localAuthoringHost:()=>true,location:{hash},
+      useRef:value=>({current:value}),useState:init=>[typeof init==="function"?init():init,()=>{}],useEffect:()=>{},readProjectShareRoute,readHostedReviewRoute:()=>undefined,localAuthoringHost:()=>true,location:{hash},
       React:{createElement:el},ProjectShareViewer:'Viewer',AuthoringApp:'Editor',
     });
     assert.equal(root().type,expected);
   }
-  const planSource=app.slice(app.indexOf('  function prepareShareDialog'),app.indexOf('  async function projectCommand'));
+  const planSource=app.slice(app.indexOf('  function prepareShareDialog'),app.indexOf('  const canProjectCommand'));
   let ui;
   const reads=[];
   const apply=runInNewContext(compile(planSource+'\nprepareShareDialog;'),{

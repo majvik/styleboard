@@ -147,8 +147,9 @@ test('actual export button function sends only after consent and cannot retry a 
   const fn = app.match(/  async function exportApprovedDesign\(\) \{[\s\S]*?\n  \}\n/)?.[0];
   const js = transpileModule(fn + '\nexportApprovedDesign;', { compilerOptions: { target: ScriptTarget.ES2020 } }).outputText;
   const downloads = [], clicks = [], calls = [], notices = [];
-  let consent = true;
+  let consent = true, daily = false, generatedInputs;
   const ctx = {
+    hosted:undefined,
     boardRef: { current: 'styleboard' }, exportTaskRef: { current: { epoch: 0, busy: false } },
     itemsRef: { current: [card('offscreen', 'idb://media', 'image', { gy: 120 }), card('link', 'https://link.example/site', 'site')] },
     canvasByBoardRef: { current: { styleboard: { w: 3840, h: 3840 } } }, exportFileRef: { current: null },
@@ -156,11 +157,13 @@ test('actual export button function sends only after consent and cannot retry a 
     workspaceLive: { current: true }, askEditor: async () => consent ? 'confirmed' : null,
     effectiveMediaKind: item => item.kind, hasApprovedStyleboardReferences, makeExportZip, collectStyleboardExport,
     styleboardArchiveEntries, designMode: 'design', setDesignStatus: status => {
-      if (status.state === 'daily') ctx.designMode = 'archive';
+      if ((typeof status==='function'?status({state:'ready',connected:true}):status).state === 'daily') ctx.designMode = 'archive';
     },
-    designAiRequest: async op => {
+    designAiRequest: async (op,input) => {
       calls.push(op);
-      return op === 'status' ? { state: 'ready' } : { state: 'generated', markdown: '# Synthesized direction\n' };
+      if (input) generatedInputs=input;
+      return op === 'status' ? {state:'ready'} : daily ? {state:'daily'}
+        : {state:'generated',markdown:'# Synthesized direction\n'};
     },
     prepareDesignPreviews: async entries => ({ previews: entries.filter(x => x.path.startsWith('media/')), available: 1 }),
     mediaScope:undefined, idFromIdbUrl: url => url.slice(6), idbGetBlob: async () => new Blob([GIF]),
@@ -187,4 +190,51 @@ test('actual export button function sends only after consent and cannot retry a 
   assert.doesNotMatch(bytes, /design\.md|Synthesized direction/);
   assert.match(bytes, /media\/[\s\S]*links\.md/);
   assert.equal(clicks.length, 3);
+  assert.ok(clicks.every(([,name])=>name==='styleboard.zip'));
+
+  // The server can report the limit after a ready status (another tab won
+  // the slot). The actual click still downloads GIF/MP4+links without design.
+  ctx.designMode='design';
+  ctx.hosted={workspace:{workspaceId:'fixture'}};
+  ctx.collectStyleboardExport=(board,items,opts)=>collectStyleboardExport(board,items,{...opts,fetchImpl:async url=>{assert.equal(url,'https://public.example/reference.gif');return new Response(GIF);}});
+  ctx.itemsRef.current=[...ctx.itemsRef.current,card('public','https://public.example/reference.gif','image',{gx:26}),card('private','', 'video',{
+    gx:20,version:'private-fixture-version',mediaKey:'hosted/fixture/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+  })];
+  let originalRequests=0;
+  ctx.makeHostedOriginalResolver=(workspace,items)=>{
+    assert.equal(workspace,'fixture');
+    assert.equal(items.at(-1).id,'private');
+    return async item=>{assert.equal(item.id,'private');originalRequests++;return new Response(MP4);};
+  };
+  daily=true;
+  await action();
+  assert.deepEqual(calls,['status','status','generate','status','generate']);
+  assert.equal(originalRequests,1);
+  assert.equal(generatedInputs.previews.length,1,'hosted MP4 bytes never become an AI input after consent');
+  assert.match(generatedInputs.previews[0].path,/-image.gif$/);
+  const capped=await blobBytes(downloads.at(-1));
+  assert.match(capped.toString(),/media\/\d+-video.mp4/);
+  assert.ok(capped.includes(MP4));
+  assert.doesNotMatch(capped.toString(),/design\.md|hosted\/fixture|private-fixture-version/);
+  assert.match(notices.at(-1),/Daily design already used.*Media and links ZIP ready/);
+  // Nothing in the item array changes when approval is saved elsewhere or R2 becomes available.
+  // A partial archive must therefore not be mistaken for a completed repeat.
+  ctx.designMode='archive';
+  ctx.exportFileRef.current=null;
+  let available=false,attempts=0;
+  ctx.makeHostedOriginalResolver=()=>async()=>{attempts++;return available?new Response(MP4):null;};
+  await action();
+  assert.equal(ctx.exportFileRef.current.missing,1);
+  assert.match(notices.at(-1),/Some hosted originals could not be downloaded/);
+  assert.equal((await blobBytes(downloads.at(-1))).includes(MP4),false);
+  available=true;
+  await action();
+  assert.equal(attempts,2);
+  assert.equal((await blobBytes(downloads.at(-1))).includes(MP4),true);
+  assert.equal(ctx.exportFileRef.current.missing,0);
+  await action();
+  assert.equal(clicks.length,7,'immediate archive retry invokes the browser download again');
+  assert.equal(clicks.at(-1)[0],clicks.at(-2)[0]);
+  assert.equal(originalRequests,1,'the first complete archive only signed once');
+  assert.equal(attempts,2,'the complete retry does not fetch or authorize a third download');
 });

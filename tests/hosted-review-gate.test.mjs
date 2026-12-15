@@ -4,6 +4,7 @@ import ts from 'typescript';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { publicShareMediaUrl } from '../src/project-share.ts';
+import { HostedReviewHandoffError, consumeHostedReviewHandoff, navigateReviewToEditor } from '../src/hosted-review-handoff.ts';
 
 const source = readFileSync(new URL('../src/HostedReviewGate.tsx', import.meta.url), 'utf8');
 const css = readFileSync(new URL('../src/hosted-review.css', import.meta.url), 'utf8');
@@ -27,11 +28,19 @@ const fixture = () => {
 const defaults = { 'review-status': () => ({valid:true}), 'review-read': fixture, 'review-unlock': () => reject(401) };
 
 // Exercise the actual handlers and effects without a browser, network or persisted data.
-function mount(answers = {}, key = readKey) {
-  const events = new Map(), calls = [], entries = [];
+function mount(answers = {}, key = readKey, { storageDenied = false, compact = false, tablet = false, browserLocked = false } = {}) {
+  const events = new Map(), calls = [], navigations = [], storage = new Map();
+  const browser = {
+    location:{replace:url=>navigations.push(url)},
+    get sessionStorage(){
+      if(storageDenied)throw Error('storage denied');
+      return {getItem:key=>storage.get(key)??null,setItem:(key,value)=>storage.set(key,value),removeItem:key=>storage.delete(key)};
+    },
+  };
   const slots = [], effects = [];
   let pointer = 0, tree, timer;
   const react = {
+    useSyncExternalStore(_subscribe,getSnapshot) { return getSnapshot(); },
     useState(initial) {
       const slot = pointer++;
       if (!(slot in slots)) slots[slot] = initial;
@@ -56,6 +65,10 @@ function mount(answers = {}, key = readKey) {
       'react/jsx-runtime':{jsx:element,jsxs:element},react,
       glisse:{Button:'Button',Glass:'Glass',Input:'Input',Modal:'Modal',SegmentedControl:'SegmentedControl'},
       'lucide-react':{},'./EditorTooltips':{EditorTooltips:'Tooltips'},'./project-share':{publicShareMediaUrl},'./hosted-review.css':{},
+      './CompactBoardControls':{CompactBoardControls:'CompactBoardControls',CompactButton:'CompactButton'},
+      './compact-editor':{compactEditorMatches:()=>compact,tabletEditorMatches:()=>tablet,subscribeCompactEditor:()=>{},subscribeTabletEditor:()=>{}},
+      './hosted-review-handoff':{HostedReviewHandoffError,navigateReviewToEditor:(...args)=>navigateReviewToEditor(...args,browser)},
+      './hosted-owner-lock':{hostedBrowserLocked:()=>browserLocked,setHostedBrowserLocked:next=>{browserLocked=next;}},
     })[name] ?? assert.fail(name),
   });
   const props = {
@@ -65,7 +78,6 @@ function mount(answers = {}, key = readKey) {
       calls.push({action, payload:payload && plain(payload)});
       return (answers[action] ?? defaults[action] ?? (()=>assert.fail('unexpected '+action)))(payload);
     },
-    onEditor:(result,pending,board) => entries.push(plain({result,pending,board})),
   };
   const root = exports.HostedReviewGate(props);
   const render = () => {
@@ -77,9 +89,12 @@ function mount(answers = {}, key = readKey) {
   const all = (node = tree) => !node || typeof node !== 'object' ? []
     : Array.isArray(node) ? node.flatMap(n=>all(n??null)) : [node,...all(node.props?.children??null)];
   const find = (type, text) => all().find(n=>n.type===type && (!text || n.props.children === text || n.props['aria-label']?.startsWith(text)));
-  const action = (label) => find('button',label) ?? find('Button',label) ?? assert.fail('Control missing: '+label);
+  const action = (label) => find('button',label) ?? find('Button',label) ?? find('CompactButton',label) ?? assert.fail('Control missing: '+label);
   const flush = async () => { await tick(); render(); await tick(); render(); };
   const click = async label => {
+    const tabs=find('SegmentedControl','Boards');
+    const board=tabs?.props.items.find(item=>item.label===label);
+    if(board){tabs.props.onValueChange(board.value);await flush();return;}
     const node=action(label);
     assert.ok(!node.props.disabled,label+' unexpectedly disabled');
     node.props.onClick();await flush();
@@ -101,7 +116,8 @@ function mount(answers = {}, key = readKey) {
     return result;
   };
   render();
-  return { all, calls, entries, flush, click, action, submit, keydown, find, media, recheck:async()=>{timer();await flush();},
+  return { all, calls, navigations, storage, flush, click, action, submit, keydown, find, media, recheck:async()=>{timer();await flush();},
+    consume:workspaceId=>consumeHostedReviewHandoff(workspaceId,Date.now(),browser),
     text:()=>JSON.stringify(tree, (k,v)=>k==='key'?undefined:v) };
 }
 
@@ -124,7 +140,7 @@ test('Review gate validates the new capability before showing either role, no fa
   await ui.submit('not-the-password');
   assert.match(ui.text(),/Incorrect password/);
   assert.equal(ui.find('Input').props.value,'');
-  assert.equal(ui.entries.length,0);
+  assert.equal(ui.navigations.length,0);
   await ui.click('Review');
   assert.equal(ui.calls.at(-1).action,'review-read');
   assert.equal(ui.calls.at(-1).payload,undefined);
@@ -161,7 +177,7 @@ test('Save sends only version-bound positive approvals from both boards, skips c
 });
 
 test('Reset and keyboard editing require editor auth; retry preserves pending and does not execute the blocked action',async()=>{
-  const editor = {scope:'editor',workspace:{workspaceId:'one',revision:3}};
+  const editor = {scope:'editor',workspaceId:'one'};
   const ui=mount({'review-unlock':body=>body.password==='synthetic-good'?editor:reject(401)});
   await ui.flush();await ui.click('Review');await ui.click('Styleboard');await ui.click('Approve ·');
   assert.equal(await ui.keydown('0',{target:{closest:()=>true}}),false);
@@ -176,18 +192,23 @@ test('Reset and keyboard editing require editor auth; retry preserves pending an
     assert.ok(ui.find('Modal'));await ui.click('Back to Review');
   }
   await ui.click('Reset');await ui.submit('synthetic-good');
-  assert.deepEqual(ui.entries,[{result:editor,board:'styleboard',pending:[{board:'styleboard',id:'first',version:'first-immutable-version'}]}]);
+  assert.deepEqual(ui.navigations,['/?workspace=one']);
+  assert.match(ui.text(),/Opening editor/);
+  assert.doesNotMatch([...ui.storage.values()].join(''),/r2_Q|synthetic-good|image\.example/);
+  assert.deepEqual(ui.consume('one'),{board:'styleboard',pending:[{board:'styleboard',id:'first',version:'first-immutable-version'}]});
+  assert.equal(ui.consume('one'),null);
   assert.deepEqual(ui.calls.map(c=>c.action),['review-status','review-read','review-unlock','review-unlock']);
 });
 
-test('only a matching session resumes implicitly; expiration during resume stays at gate; revocation closes an active review',async()=>{
+test('a valid link with an existing instance-editor session hard-navigates; expiration during resume stays at gate',async()=>{
   let status={valid:true,editor:true};
-  const ui=mount({'review-status':()=>status,'review-unlock':()=>({scope:'editor',workspace:{workspaceId:'one'}})});
+  const ui=mount({'review-status':()=>status,'review-unlock':()=>({scope:'editor',workspaceId:'one'})});
   await ui.flush();
   assert.deepEqual(ui.calls.at(-1),{action:'review-unlock',payload:{password:''}});
-  assert.equal(ui.entries.length,1);
+  assert.deepEqual(ui.navigations,['/?workspace=one']);
+  assert.deepEqual(ui.consume('one'),{board:'moodboard',pending:[]});
   const stale=mount({'review-status':()=>status});
-  await stale.flush();assert.ok(stale.find('Input'));assert.equal(stale.entries.length,0);
+  await stale.flush();assert.ok(stale.find('Input'));assert.equal(stale.navigations.length,0);
   await stale.click('Review');await stale.click('Approve ·');
   status={valid:false};await stale.recheck();
   assert.match(stale.text(),/Review link unavailable/);assert.equal(stale.find('article'),undefined);
@@ -221,27 +242,94 @@ test('media policy, icon Reset, touch targets and phone-width chrome remain scop
   assert.equal(ui.media({card,allowPrivate:true}).props.referrerPolicy,'no-referrer');
   assert.equal(ui.media({card:{kind:'site',url:'javascript:alert(1)'}}).type,'span');
   const menu=ui.all().find(n=>n.props?.['aria-label']==='Review controls');
-  assert.deepEqual(menu.props.children.flat(Infinity).map(x=>x.props['aria-label']||x.props.children).join('|'),'Moodboard|Styleboard|Reset|Save');
+  assert.deepEqual(menu.props.children.flat(Infinity).map(x=>x.props['aria-label']||x.props.children).join('|'),'Boards|Reset|Save');
+  assert.deepEqual(plain(ui.find('SegmentedControl','Boards').props.items.map(item=>item.label)),['Moodboard','Styleboard']);
+  assert.equal(ui.action('Reset').type,'Button');
+  assert.equal(ui.action('Save').type,'Button');
+  assert.equal(ui.all().find(n=>n.props?.['aria-label']==='Save review'),undefined);
+  assert.ok(ui.all().some(n=>n.type==='Glass' && n.props?.className?.includes('sb-review-chrome')));
   assert.match(css,/width: fit-content/);
-  assert.match(css,/sb-review-approve \{[\s\S]*?inline-size: 2\.625rem/);
+  assert.match(css,/@media \(max-width: 600px\)[\s\S]*?sb-review-mobile-save\s+\.sb-review-mobile-save-button\.lg-button\[data-size\] \{ inline-size: 100%/);
+  assert.match(css,/sb-review-approve\.lg-button \{ --lg-control-size: 42px; \}/);
   assert.doesNotMatch(source,/localStorage|sessionStorage|indexedDB|\.innerHTML|<iframe/);
 });
 
-test('compact Review switches the active board and saves only approvals, Reset still requires editor access',async()=>{
-  const ui=mount({'review-save':({approvals})=>({revision:4, approved:approvals, alreadyApproved:[], skipped:[]})});
-  await ui.flush(); await ui.click('Review');
-  const controls=()=>ui.all().find(n=>n.props?.className==='sb-mobile-board-controls').props.children;
-  const save=()=>ui.all().find(n=>n.props?.className==='sb-mobile-save').props.children;
-  assert.equal(controls()[0].props.value, 'moodboard');
-  controls()[0].props.onValueChange('styleboard'); await ui.flush();
-  assert.equal(ui.find('section').props['aria-label'],'Styleboard');
-  assert.equal(controls()[0].props.value, 'styleboard');
-  assert.equal(save().props.disabled, true);
-  await ui.click('Approve ·');
-  assert.equal(save().props.disabled, false);
-  save().props.onClick(); await ui.flush();
-  assert.deepEqual(ui.calls.at(-1).payload,{approvals:[{board:'styleboard',id:'first',version:'first-immutable-version'}]});
-  assert.equal(save().props.disabled, true);
-  controls()[1].props.onClick(); await ui.flush();
-  assert.ok(ui.find('Modal'));
+
+test('both compact modes keep the bare lower Save and the same version-bound Review approval route', async () => {
+  for (const tablet of [true,false]) {
+    const ui=mount({'review-save':body=>({revision:4,approved:body.approvals,alreadyApproved:[],skipped:[]})},readKey,{compact:true,tablet});
+    await ui.flush(); await ui.click('Review');
+    assert.ok(ui.find('CompactBoardControls'));
+    assert.equal(ui.find('main').props['data-sb-tablet'],tablet || undefined);
+    assert.equal(ui.all().some(n=>n.type==='Glass' && n.props?.className?.includes('sb-review-chrome')),false);
+    const bottom=ui.all().find(n=>n.props?.['aria-label']==='Save review');
+    assert.equal(bottom.type,'div');
+    assert.equal(bottom.props.children.type,'CompactButton');
+    assert.equal(bottom.props.children.props.disabled,true);
+    assert.equal(ui.find('button','Save'),undefined);
+    assert.equal(ui.find('button','Approve ·'),undefined);
+    assert.equal(ui.find('CompactButton','Approve ·').props['aria-pressed'],false);
+    const controls = () => ui.find('CompactBoardControls').props;
+    assert.equal(controls().value,'moodboard');
+    controls().onValueChange('styleboard'); await ui.flush();
+    assert.equal(controls().value,'styleboard');
+    assert.equal(ui.find('section').props['aria-label'],'Styleboard');
+    await ui.click('Approve ·');
+    assert.equal(ui.find('CompactButton','Undo approval').props['aria-pressed'],true);
+    await ui.click('Save review approvals');
+    assert.deepEqual(ui.calls.at(-1),{action:'review-save',payload:{approvals:[
+      {board:'styleboard',id:'first',version:'first-immutable-version'},
+    ]}});
+    assert.equal(ui.find('CompactButton','Save review approvals').props.disabled,true);
+    await ui.find('CompactBoardControls').props.onReset(); await ui.flush();
+    assert.ok(ui.find('Modal'),'Review Reset must remain gated by the password');
+  }
+});
+
+test('only a scoped Editor response for the expected workspace starts a hard editor navigation',async()=>{
+  const success={scope:'editor',workspaceId:'one'};
+  const fresh=mount({'review-unlock':()=>success});
+  await fresh.flush();await fresh.submit('synthetic-password');
+  assert.deepEqual(fresh.navigations,['/?workspace=one']);
+  assert.deepEqual(fresh.calls.map(c=>c.action),['review-status','review-unlock']);
+  assert.doesNotMatch(fresh.text(),/synthetic-password|r2_Q/);
+  for(const response of [
+    {scope:'review',workspaceId:'one'}, {scope:'editor',workspace:{workspaceId:'one'}},
+    {scope:'editor',workspaceId:'//other.test'}, {scope:'editor',workspaceId:'another'},
+  ]){
+    const retained=mount({'review-unlock':()=>response});
+    await retained.flush();await retained.click('Review');await retained.click('Approve ·');
+    await retained.click('Reset');await retained.submit('synthetic-password');
+    assert.deepEqual(retained.navigations,[]);
+    assert.equal(retained.storage.size,0);
+    assert.ok(retained.find('Modal'));
+    await retained.click('Back to Review');
+    assert.equal(retained.action('Undo approval').props['aria-pressed'],true);
+    assert.doesNotMatch(retained.text(),/another|other\.test/);
+  }
+});
+
+test('storage denial never silently drops pending approvals, but allows a draft-free transition',async()=>{
+  const ui=mount({'review-unlock':()=>({scope:'editor',workspaceId:'one'}),
+    'review-save':body=>({revision:4,approved:body.approvals,alreadyApproved:[],skipped:[]})},readKey,{storageDenied:true});
+  await ui.flush();await ui.click('Review');await ui.click('Approve ·');
+  await ui.click('Reset');await ui.submit('synthetic-password');
+  assert.deepEqual(ui.navigations,[]);
+  assert.match(ui.text(),/Save them in Review first/);
+  await ui.click('Back to Review');
+  assert.equal(ui.action('Undo approval').props['aria-pressed'],true);
+  await ui.click('Save');await ui.click('Reset');await ui.submit('synthetic-password');
+  assert.deepEqual(ui.navigations,['/?workspace=one']);
+  assert.equal(ui.storage.size,0);
+});
+
+test('an explicitly locked browser never enters from an existing cookie until the password is entered',async()=>{
+  const ui=mount({'review-status':()=>({valid:true,editor:true}),
+    'review-unlock':({password})=>password==='synthetic-password'?{scope:'editor',workspaceId:'one'}:reject(401)},
+    readKey,{browserLocked:true});
+  await ui.flush();
+  assert.deepEqual(ui.calls.map(call=>call.action),['review-status']);
+  assert.deepEqual(ui.navigations,[]);
+  await ui.click('Review');await ui.click('Reset');await ui.submit('synthetic-password');
+  assert.deepEqual(ui.navigations,['/?workspace=one']);
 });

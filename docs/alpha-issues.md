@@ -23,3 +23,24 @@ does not clear unrelated user-reported issues.
 No password, sign-in, workspace action, data or deployment was used. The
 deployed commit SHA was not verified. This does not authorize further
 browser activity, sign-in, release or changes to that deployment.
+
+Deployed baseline, later on 2026-12-11: the public HTML and its same-origin
+entry script returned HTTP 200 in a read-only fetch. The bundle was
+/assets/index-BUKoNzcQ.js, SHA-256
+384cdbd86b3a73dc5020ba331508bb6f103753c603af8d0cc327083fd5accf56.
+It contains the namespaced React workspace keys, the rounded Glisse gate
+and fading scrollbar markers. No live commit SHA or authenticated workspace
+behavior was verified. The separate 661-line user console attachment again
+contained browser-extension background, frame, back-forward cache and port
+errors, not Styleboard, Netlify, or asset errors in that attachment. This
+does not close the reported settings or mobile layout problems.
+
+
+Local alpha work in progress for this baseline: reduce phone chrome to board
+tabs and Reset with a full-width Save row, omit desktop shortcut help on
+phone, restore role-appropriate OpenRouter/setup and backup in Settings,
+and route the workspace sidebar to real authenticated catalog operations.
+The stop/share eye uses server expiry; outside dismissal only follows a
+completed blank-surface tap. CSS/DOM fixtures and mocked/in-memory storage
+checks do not prove visual behavior or deployed data. A separate explicit
+catalog migration is required before anyone authorizes a future deployment.
