@@ -93,4 +93,10 @@ class OperatorTests(unittest.TestCase):
             with self.assertRaises(launcher.Stop):
                 launcher.ports(port)
             self.assertEqual(sock.getsockname()[1], port)
-            self.assertTrue(sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN))
+            # SO_ACCEPTCONN reports ENOPROTOOPT on some Darwin versions.
+            # Prove the existing listener, not a socket option, survived.
+            sock.settimeout(1)
+            with socket.create_connection(("127.0.0.1", port), timeout=1):
+                accepted, _ = sock.accept()
+                with accepted:
+                    self.assertEqual(accepted.getsockname()[1], port)
