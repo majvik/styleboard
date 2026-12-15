@@ -1,0 +1,80 @@
+/* Both the editor and shared Review use Glisse's own standalone controls.
+   A single control size drives the buttons, active lens and duplicate label. */
+.sb-mobile-board-controls, .sb-mobile-save { display: none; }
+
+@media (max-width: 1024px), (pointer: coarse) {
+  :is(.sb-app, .sb-review-page) {
+    --sb-compact-left: calc(16px + env(safe-area-inset-left, 0px));
+    --sb-compact-right: calc(16px + env(safe-area-inset-right, 0px));
+    --sb-compact-top: calc(16px + env(safe-area-inset-top, 0px));
+    --sb-compact-bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+    --sb-compact-size: 44px;
+    --sb-compact-gap: 10px;
+  }
+
+  .sb-app .sb-editor-chrome .sb-shell-corner.lg-glass,
+  .sb-editor-top > .sb-toolbar-position,
+  .sb-editor-bottom > .sb-dock-position,
+  .sb-review-top > .sb-review-chrome.lg-glass { display: none; }
+
+  .sb-editor-chrome .sb-editor-top,
+  .sb-editor-chrome .sb-editor-bottom,
+  .sb-review-page > .sb-mobile-save {
+    inset-inline: var(--sb-compact-left) var(--sb-compact-right);
+    inline-size: auto;
+    max-inline-size: none;
+    margin-inline: 0;
+  }
+  .sb-editor-chrome .sb-editor-top,
+  .sb-review-page .sb-review-top { inset-block-start: var(--sb-compact-top); }
+  .sb-editor-chrome .sb-editor-bottom,
+  .sb-review-page > .sb-mobile-save { inset-block-end: var(--sb-compact-bottom); }
+
+  .sb-review-page {
+    padding-inline: var(--sb-compact-left) var(--sb-compact-right);
+    padding-block: var(--sb-compact-top) calc(var(--sb-compact-bottom) + var(--sb-compact-size) + 16px);
+  }
+  .sb-review-page > .sb-mobile-save { position: fixed; z-index: 5; }
+
+  .sb-mobile-board-controls, .sb-mobile-save {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--sb-compact-gap);
+    pointer-events: none;
+  }
+  .sb-mobile-save { justify-content: flex-end; }
+
+  .sb-mobile-board-controls > :is(.lg-segmented, .lg-button)[data-size],
+  .sb-mobile-save > .lg-button[data-size] {
+    --lg-control-size: var(--sb-compact-size);
+    flex: none;
+    pointer-events: auto;
+  }
+  .sb-mobile-board-controls > .lg-segmented {
+    --lg-tab-width: min(116px, calc((100vw - var(--sb-compact-left) - var(--sb-compact-right) - var(--sb-compact-size) - var(--sb-compact-gap)) / 2));
+  }
+  .sb-mobile-board-controls :is(.lg-tab, .lg-tab-copy) { font-size: 14px; }
+  .sb-mobile-save > .lg-button.sb-glisse-save {
+    height: var(--lg-control-size);
+    min-height: var(--lg-control-size);
+    min-inline-size: 96px;
+    padding-inline: 24px;
+  }
+
+  .sb-app .sb-tile-hud:not(.sb-tile-hud-bottom-right),
+  .sb-app .sb-tile-hud button:not(.sb-tile-approve),
+  .sb-app .sb-resize-handle { display: none; }
+  .sb-app .sb-compact-tile-hud {
+    background: none;
+    box-shadow: none;
+    padding: 0;
+    pointer-events: none;
+    overflow: visible;
+  }
+  .sb-app .sb-tile-hud .sb-tile-approve { --sb-hud-button-size: 44px; }
+}
+
+@media (max-width: 600px), (max-height: 500px) and (pointer: coarse) {
+  .sb-mobile-save > .lg-button { inline-size: 100%; }
+}

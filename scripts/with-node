@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+node_version=$(cat "$project_dir/.nvmrc")
+node_bin="$project_dir/.node-runtime/versions/node/v$node_version/bin"
+
+if [ ! -x "$node_bin/node" ]; then
+  printf 'Project Node.js %s is missing from %s\n' "$node_version" "$node_bin" >&2
+  exit 1
+fi
+
+export PATH="$node_bin:$PATH"
+exec "$@"

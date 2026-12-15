@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta name="color-scheme" content="dark light">
+  <title>Run your own Styleboard</title>
+  <style>
+    :root { color-scheme: dark light; font: 100%/1.58 system-ui, sans-serif; }
+    body { margin: 0 auto; max-width: 46rem; padding: 2rem clamp(1rem, 5vw, 3rem) 4rem; overflow-wrap: anywhere; }
+    h1, h2, h3 { line-height: 1.16; font-weight: 600; letter-spacing: -.025em; }
+    h1 { font-size: clamp(2rem, 6vw, 3rem); margin: .6rem 0 1.25rem; }
+    h2 { font-size: 1.4rem; margin-block: 0 .75rem; }
+    h3 { font-size: 1.08rem; margin-block: 1.5rem .5rem; }
+    a { color: LinkText; text-underline-offset: .2em; }
+    a:focus-visible { outline: 2px solid currentColor; outline-offset: .2rem; border-radius: .2rem; }
+    nav { display: flex; flex-wrap: wrap; gap: .5rem 1.25rem; }
+    section { border-top: 1px solid color-mix(in srgb, CanvasText 18%, transparent); margin-top: 2rem; padding-top: 1.4rem; }
+    pre, code { font: .9em/1.6 ui-monospace, monospace; }
+    pre { white-space: pre-wrap; padding: 1rem; border-radius: .9rem; background: color-mix(in srgb, CanvasText 7%, Canvas); }
+    pre code { font: inherit; }
+    dt { font-weight: 600; margin-block-start: .9rem; }
+    dd { margin: .1rem 0; }
+    ol, ul { padding-inline-start: 1.3rem; }
+    li + li { margin-block-start: .45rem; }
+    @media print { :root { color-scheme: light; } nav { display: none; } pre { break-inside: avoid; } }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <a href="/">Styleboard</a> / Setup guide
+      <h1>Run your own Styleboard</h1>
+      <p>Collect references on Moodboard and arrange the selected work on Styleboard.
+        Use <strong>local mode</strong> to keep drafts in one browser. Choose <strong>hosted mode</strong>
+        to share a saved workspace and reopen it on another device. Neither requires OpenRouter.</p>
+      <nav aria-label="Guide sections">
+        <a href="#local">Local setup</a><a href="#hosted">Netlify</a><a href="#storage">Cloudflare</a>
+        <a href="#variables">Variables</a><a href="#check">Verification</a><a href="#help">Troubleshooting</a>
+      </nav>
+    </header>
+    <section id="local">
+      <h2>Run locally</h2>
+      <p>Use your authorized checkout of <a href="https://github.com/majvik/styleboard">Styleboard</a>.
+        This setup guide does not grant a license to redistribute the source.
+        In the repository root, use the Node version from <code>.nvmrc</code>. With nvm:</p>
+      <pre><code>nvm install
+nvm use
+npm ci
+npm run dev:local</code></pre>
+      <p>Open the loopback address Vite prints (normally <code>http://localhost:5173</code>).
+        No cloud account or <code>.env</code> is needed. Keep using the same browser profile and origin to see your work.
+        Before clearing site data, download a project backup in Settings and test restoration as a separate project.</p>
+      <p>For local Functions development only, create a private <code>.env</code> from <code>.env.example</code>
+        if one does not already exist. Use isolated test credentials. Stop the local Vite process first, then run
+        <code>npm run dev</code> (Vite plus Functions on port 9999). Loopback still opens the local editor;
+        it does not prove HTTPS owner login works.</p>
+    </section>
+    <section id="hosted">
+      <h2>1. Create a Netlify site</h2>
+      <p>In the <a href="https://app.netlify.com/">Netlify team dashboard</a>, choose
+        <strong>Add new project → Import a Git repository</strong>. Select your Git provider and grant access to
+        your own repository. Use the project root and your intended production branch.
+        Keep <code>netlify.toml</code>: its build checks the lockfile, runs <code>npm run release:check</code>,
+        publishes <code>dist</code> and packages <code>netlify/functions</code>. A static upload of <code>dist</code> alone
+        has no login or cloud storage. Check site visibility, then confirm with <strong>Publish</strong>.
+        <a href="https://docs.netlify.com/start/quickstarts/deploy-from-repository/">Netlify import walkthrough</a></p>
+      <p>Choose your permanent HTTPS origin, for example <code>https://your-site.netlify.app</code>.
+        Use this same origin below. The site's cloud project will not open until setup and redeployment are complete.
+        Protect the site during setup. Do not copy secret settings into previews.</p>
+    </section>
+    <section id="storage">
+      <h2>2. Set up Cloudflare storage</h2>
+      <h3>D1: both boards and workspace metadata</h3>
+      <p>Create an <strong>empty</strong> D1 database in your <a href="https://dash.cloudflare.com/">Cloudflare account</a>.
+        Record its database name, database ID and account ID. Create a
+        <a href="https://developers.cloudflare.com/fundamentals/api/get-started/create-token/">scoped API token</a>
+        with D1 edit access for that account.</p>
+      <p>For a <strong>new database only</strong>, run the schema bundled with the matching checkout.
+        With <a href="https://developers.cloudflare.com/d1/cli-commands/">Wrangler</a>, sign in and verify the account and
+        database ID first. Replace <code>YOUR_NEW_DB</code> with the database name. The last command writes to D1.</p>
+      <pre><code>npx wrangler login
+npx wrangler d1 list
+npx wrangler d1 execute YOUR_NEW_DB --remote --file=docs/sql/hosted-workspace.sql</code></pre>
+      <p>In the new database's D1 Console, run the following once. This example creates the initial workspace
+        <code>studio</code>. Keep its ID identical to the Netlify variable below.</p>
+      <pre><code id="seed">INSERT INTO sb_hosted_workspaces_v1 (id, revision, snapshot, updated_at)
+VALUES ('studio', 0,
+  '{"moodboard":{"width":3840,"height":2160,"items":[]},"styleboard":{"width":3840,"height":3840,"items":[]}}',
+  0);
+SELECT id, revision FROM sb_hosted_workspaces_v1 WHERE id = 'studio';</code></pre>
+      <p>Expect one row at revision 0. <strong>Existing database?</strong> Do not seed, replace rows or change the assigned ID.
+        Back up D1 and R2 first. Review <code>docs/hosted-workspace.md</code> in your exact revision for required
+        migrations and get the owner's approval before applying any. Deploying code does not perform those migrations.</p>
+      <h3>R2: private image and video originals</h3>
+      <p>Create a dedicated private bucket in the same account. Keep public access off. Create
+        <a href="https://developers.cloudflare.com/r2/api/tokens/">R2 Object Read &amp; Write credentials</a>
+        scoped to this bucket. These are separate from the D1 token. In the bucket's
+        <a href="https://developers.cloudflare.com/r2/buckets/cors/">CORS settings</a>, replace the example origin with yours:</p>
+      <pre><code id="cors">[{
+  "AllowedOrigins": ["https://your-site.netlify.app"],
+  "AllowedMethods": ["GET", "PUT"],
+  "AllowedHeaders": ["Content-Type"]
+}]</code></pre>
+      <p>CORS allows browser requests, not public access. Never expose the bucket to fix an upload error.</p>
+    </section>
+    <section id="variables">
+      <h2>3. Configure Netlify Functions</h2>
+      <p>In <a href="https://docs.netlify.com/build/environment-variables/get-started/">Project configuration → Environment variables</a>,
+        set these values for the intended deploy context, with Functions access. Mark credentials as secrets.
+        Never put them in the client bundle, <code>VITE_*</code>, source control, or this guide.</p>
+      <dl>
+        <dt><code>STYLEBOARD_HOSTED_ORIGIN</code></dt><dd>Your exact HTTPS origin, without a path or trailing slash.</dd>
+        <dt><code>STYLEBOARD_HOSTED_WORKSPACE_ID</code></dt><dd>The initial D1 row ID, e.g. <code>studio</code>. Use 1–96 letters, digits, underscores or hyphens.</dd>
+        <dt><code>WRITE_PASSWORD</code></dt><dd>A unique, strong password. Anyone with this password has editor access to the instance. Do not use it as a review key.</dd>
+        <dt><code>STYLEBOARD_HOSTED_SESSION_SECRET</code></dt><dd>A separate random signing value of at least 32 characters. Generate privately, e.g. with <code>openssl rand -hex 32</code>.</dd>
+        <dt><code>CLOUDFLARE_ACCOUNT_ID</code></dt><dd>Cloudflare account ID, not your zone ID.</dd>
+        <dt><code>D1_DATABASE_ID</code></dt><dd>The database ID, not its name or the workspace ID.</dd>
+        <dt><code>CLOUDFLARE_API_TOKEN</code></dt><dd>The D1 API token for the selected account.</dd>
+        <dt><code>STYLEBOARD_HOSTED_R2_BUCKET</code></dt><dd>Your private bucket name, not a URL. Never reuse the legacy <code>R2_BUCKET</code>.</dd>
+        <dt><code>R2_ACCESS_KEY_ID</code> and <code>R2_SECRET_ACCESS_KEY</code></dt><dd>The two S3-compatible credentials issued for that private bucket.</dd>
+      </dl>
+      <p>Leave legacy cloud disabled. No public media URL or shared AI key is required.
+        Redeploy the intended revision after changing settings. If using a custom domain later, update both the origin and CORS.</p>
+      <details>
+        <summary>Which features are optional?</summary>
+        <p><code>hosted-workspace</code> handles owner login, saves, media and workspace Review.
+          No additional share flags are needed for this route.</p>
+        <p><strong>OpenRouter</strong> uses the separate design routes in <code>api</code> and the visitor's account.
+          Only enable a verified free route. See Settings → OpenRouter or the repository README for
+          <code>STYLEBOARD_AI_ORIGIN</code>, <code>STYLEBOARD_AI_SESSION_SECRET</code>,
+          <code>STYLEBOARD_OPENROUTER_MODEL</code>, <code>STYLEBOARD_OPENROUTER_PROVIDER</code> and
+          <code>STYLEBOARD_AI_PUBLIC_USE_VERIFIED</code>. ZIP export works without this integration.</p>
+        <p><strong>Older read-only snapshots</strong> use <code>project-share</code> and its scheduled cleanup,
+          not workspace Review. Keep <code>STYLEBOARD_SHARE_ENABLED</code>, <code>STYLEBOARD_SHARE_ORIGIN</code>
+          and <code>STYLEBOARD_SHARE_RATE_SECRET</code> unset unless deliberately enabling that service.
+          The separate legacy board API should stay off: leave <code>STYLEBOARD_LEGACY_CLOUD_ENABLED</code> unset.</p>
+      </details>
+    </section>
+    <section id="check">
+      <h2>4. Verify the deployment</h2>
+      <ol>
+        <li>Confirm that the published commit matches your checkout. In a fresh browser profile, open your site.
+          Before login, <code>/.netlify/functions/hosted-workspace?op=workspace</code> should return <strong>401</strong>, not board data.</li>
+        <li>Try <strong>Access demo</strong>. It saves on this device only. Reopen the site and use <strong>Open project</strong> with your password.</li>
+        <li>In an isolated test workspace, add a small test image and a URL, edit both boards and click <strong>Save</strong>.
+          In another fresh profile, sign in and check the boards, original image and approval marks. A cached draft is not proof of a cloud save.</li>
+        <li>Keep separate backups of D1 and private R2 originals. The project ZIP is not a complete hosted media backup.
+          The Approved media ZIP is an export, not a restorable project.</li>
+      </ol>
+    </section>
+    <section id="help">
+      <h2>When something doesn't open</h2>
+      <dl>
+        <dt>403: wrong site</dt><dd>Compare the browser origin with the hosted origin. A preview or alternate hostname is a different origin.</dd>
+        <dt>503: project unavailable</dt><dd>Check Functions scope, D1 token, schema and the initial row. Do not overwrite or re-seed an existing project. The legacy <code>/api/health</code> is not the hosted readiness check.</dd>
+        <dt>409: newer revision</dt><dd>Preserve your local draft before reloading. Compare with the saved version instead of forcing an overwrite.</dd>
+        <dt>Images fail on Save or reopen</dt><dd>Verify the private bucket name, R2 key scope and exact-origin CORS. Keep D1 and R2 credentials separate.</dd>
+      </dl>
+    </section>
+  </main>
+</body>
+</html>

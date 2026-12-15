@@ -2433,13 +2433,6 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     <div className="sb-app bg-black text-neutral-200 select-none" data-theme="dark"
       style={chromeFrame ? { '--sb-frame-top': `${chromeFrame.y}px` } as React.CSSProperties : undefined}>
       <div className="sb-editor-chrome">
-        <Glass variant="clear" className="sb-toolbar-material sb-mobile-board-controls" role="toolbar" aria-label="Board controls">
-          <SegmentedControl className="sb-tabs" aria-label="Boards"
-            items={[{value:'moodboard',label:'Moodboard'},{value:'styleboard',label:'Styleboard'}]}
-            value={board} onValueChange={value=>switchBoard(value as BoardKey)} size="sm" />
-          <Button size="sm" icon={<StyleboardIcon name="reset"/>} aria-label="Reset artboard view" onClick={resetView} />
-          <Button size="sm" disabled={hostedBusy} aria-label={saveLabel} onClick={saveExplicit} tint="#30d158">Save</Button>
-        </Glass>
         <Glass className="sb-toolbar-material sb-shell-corner sb-shell-corner-left" variant="clear">
           <Button ref={projectsButtonRef} icon={<Folder size={17} strokeWidth={1.5} aria-hidden="true" />}
             aria-label="Projects" aria-controls="sb-projects-panel" aria-expanded={projectsOpen}
@@ -2452,6 +2445,12 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
             data-tooltip="Settings" onClick={() => setSettingsOpen(true)} />
         </Glass>
         <div className="sb-editor-top" ref={topChromeRef}>
+          <div className="sb-mobile-board-controls" role="group" aria-label="Board controls">
+            <SegmentedControl aria-label="Boards" size="lg"
+              items={[{value:'moodboard',label:'Moodboard'},{value:'styleboard',label:'Styleboard'}]}
+              value={board} onValueChange={value=>switchBoard(value as BoardKey)} />
+            <Button size="lg" icon={<StyleboardIcon name="reset"/>} aria-label="Reset artboard view" onClick={resetView} />
+          </div>
           <Glass variant="clear" className="sb-toolbar-material sb-toolbar-position">
       <Toolbar
         className="sb-toolbar"
@@ -2483,6 +2482,10 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
       </Glass>
         </div>
         <div className="sb-editor-bottom" ref={bottomChromeRef}>
+          <div className="sb-mobile-save">
+            <Button className="sb-glisse-save" size="lg" disabled={hostedBusy} aria-label={saveLabel}
+              onClick={saveExplicit} tint="#30d158">Save</Button>
+          </div>
           <Glass variant="clear" className="sb-toolbar-material sb-dock-position">
       <Toolbar
         className="sb-tool-dock"
@@ -2697,6 +2700,13 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
           onConnect={() => void changeOpenRouterConnection(true)} onDisconnect={() => void changeOpenRouterConnection(false)} />}
         <section className="sb-settings-storage" aria-label="Board storage">
           <h3>Board storage</h3>
+          {!hosted?.readKey && <details className="sb-setup-details">
+            <summary>Run your own Styleboard <ChevronDown size={16} aria-hidden="true" /></summary>
+            <div className="sb-storage-guide">
+              <p>Run locally in one browser without cloud credentials, or deploy with Netlify Functions, Cloudflare D1 and a private R2 bucket.</p>
+              <p><a className="underline" href="/self-hosting.html" target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer">Open the step-by-step setup guide ↗</a></p>
+            </div>
+          </details>}
           <p>{hosted?'Edits stay in the local draft until you click Save. The cloud workspace is assigned by the server.':
             'Saved on this device. A full project backup includes both boards, archived workspaces and available local originals. External URLs remain references; treat the ZIP as private.'}</p>
           <div className="sb-backup-settings-actions">
@@ -2764,6 +2774,13 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   );
 }
 
+
+// CSS hides all but Approve on compact displays. Skip the hidden controls
+// when moving keyboard focus between a small tile and its portal.
+function visibleHudButtons(parent: HTMLElement) {
+  return Array.from(parent.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'))
+    .filter(button => button.getClientRects().length > 0);
+}
 
 const Tile = React.memo(function Tile({
   item, mediaScope, tileStorage, displayWidth, displayHeight, onDelete, onApprove, onMediaView, spaceHeld, ctrlHeld, isMoodboard,
@@ -3045,7 +3062,7 @@ const Tile = React.memo(function Tile({
       onDoubleClick={event => { if (!moveMode && !panMode && kind === "site" && !(event.target as Element).closest('.sb-tile-hud')) onActiveMediaChange(item.id, !iframeActive); }}
       onKeyDown={event => {
         if (event.key === 'Tab' && !event.shiftKey && event.target === event.currentTarget && compactHud && selected) {
-          const first = compactControlsRef.current?.querySelector<HTMLButtonElement>('button:not(:disabled)');
+          const first = compactControlsRef.current && visibleHudButtons(compactControlsRef.current)[0];
           if (first) { event.preventDefault(); first.focus({ preventScroll: true }); }
         }
         if (event.key === 'Enter' && event.target === event.currentTarget && kind === 'site' && !moveMode && !panMode) {
@@ -3068,7 +3085,7 @@ const Tile = React.memo(function Tile({
               maxHeight: compactHudAnchor.height }}
             role="group" aria-label="Selected tile controls" data-tile-id={item.id}
             onKeyDown={event => {
-              const buttons = event.currentTarget.querySelectorAll('button:not(:disabled)');
+              const buttons = visibleHudButtons(event.currentTarget);
               if (event.key === 'Tab' && event.shiftKey && event.target === buttons[0]) {
                 event.preventDefault();
                 rootRef.current?.focus({ preventScroll: true });

@@ -60,8 +60,5 @@
 .sb-review-tile[data-pending] .sb-review-approve { border-style: dashed; }
 .sb-review-page button:focus-visible, .sb-review-page a:focus-visible { outline: 2px solid #d3dde8; outline-offset: -3px; }
 @media (max-width: 640px) {
-  .sb-review-top .sb-review-chrome.lg-glass { width: 100%; }
-  .sb-review-toolbar { grid-template-columns: repeat(2,minmax(0,1fr)) 2.625rem minmax(3.35rem,.62fr); }
-  .sb-review-toolbar button { font-size: clamp(.72rem, 3.45vw, .88rem); padding-inline: 0; }
   .sb-review-cards { grid-template-columns: repeat(auto-fit,minmax(min(100%,10.5rem),1fr)); }
 }

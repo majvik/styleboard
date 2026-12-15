@@ -54,7 +54,7 @@ function mount(answers = {}, key = readKey) {
     document:{...eventTarget,hidden:false},
     require:name=>({
       'react/jsx-runtime':{jsx:element,jsxs:element},react,
-      glisse:{Button:'Button',Glass:'Glass',Input:'Input',Modal:'Modal'},
+      glisse:{Button:'Button',Glass:'Glass',Input:'Input',Modal:'Modal',SegmentedControl:'SegmentedControl'},
       'lucide-react':{},'./EditorTooltips':{EditorTooltips:'Tooltips'},'./project-share':{publicShareMediaUrl},'./hosted-review.css':{},
     })[name] ?? assert.fail(name),
   });
@@ -222,7 +222,26 @@ test('media policy, icon Reset, touch targets and phone-width chrome remain scop
   assert.equal(ui.media({card:{kind:'site',url:'javascript:alert(1)'}}).type,'span');
   const menu=ui.all().find(n=>n.props?.['aria-label']==='Review controls');
   assert.deepEqual(menu.props.children.flat(Infinity).map(x=>x.props['aria-label']||x.props.children).join('|'),'Moodboard|Styleboard|Reset|Save');
-  assert.match(css,/width: fit-content/);assert.match(css,/@media \(max-width: 640px\)[\s\S]*?width: 100%/);
+  assert.match(css,/width: fit-content/);
   assert.match(css,/sb-review-approve \{[\s\S]*?inline-size: 2\.625rem/);
   assert.doesNotMatch(source,/localStorage|sessionStorage|indexedDB|\.innerHTML|<iframe/);
+});
+
+test('compact Review switches the active board and saves only approvals, Reset still requires editor access',async()=>{
+  const ui=mount({'review-save':({approvals})=>({revision:4, approved:approvals, alreadyApproved:[], skipped:[]})});
+  await ui.flush(); await ui.click('Review');
+  const controls=()=>ui.all().find(n=>n.props?.className==='sb-mobile-board-controls').props.children;
+  const save=()=>ui.all().find(n=>n.props?.className==='sb-mobile-save').props.children;
+  assert.equal(controls()[0].props.value, 'moodboard');
+  controls()[0].props.onValueChange('styleboard'); await ui.flush();
+  assert.equal(ui.find('section').props['aria-label'],'Styleboard');
+  assert.equal(controls()[0].props.value, 'styleboard');
+  assert.equal(save().props.disabled, true);
+  await ui.click('Approve ·');
+  assert.equal(save().props.disabled, false);
+  save().props.onClick(); await ui.flush();
+  assert.deepEqual(ui.calls.at(-1).payload,{approvals:[{board:'styleboard',id:'first',version:'first-immutable-version'}]});
+  assert.equal(save().props.disabled, true);
+  controls()[1].props.onClick(); await ui.flush();
+  assert.ok(ui.find('Modal'));
 });

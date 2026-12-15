@@ -1,6 +1,8 @@
 # Hosted workspace on Netlify
 
-**Closed-alpha planning reference only.** Do not apply this setup or execute its migration without separate, explicit deployment approval. See the [alpha checklist](closed-alpha.md).
+For the full walkthrough, open **Settings → Board storage → Run your own Styleboard** on desktop or open [the setup guide](../public/self-hosting.html) in a browser. The guide is bundled at `/self-hosting.html`; no sign-in is required. It includes the fresh-database SQL, private R2 CORS example, Functions variables and verification steps.
+
+This reference does not authorize changes to an existing installation. Obtain explicit owner approval for migrations. See the [alpha checklist](closed-alpha.md).
 
 A deployed origin starts at **WRITE_PASSWORD / Open project / Access demo**
 before loading either board. A bad password opens that browser's local Demo
@@ -26,7 +28,7 @@ Loopback dev remains the existing stand-alone local editor.
      use a separately provisioned private R2 bucket with bucket-scoped keys.
      Keep r2.dev/public/custom domain access off. Never reuse the legacy
      **R2_BUCKET** or **R2_PUBLIC_URL**. R2 CORS must allow the exact hosted
-     origin, PUT and Content-Type. CORS is not authentication.
+     origin, GET, PUT and Content-Type. CORS is not authentication.
 2. Run [the explicit schema](sql/hosted-workspace.sql) against the verified
    intended D1. Provision a row in **sb_hosted_workspaces_v1** using that exact
    configured id, revision zero and a reviewed snapshot. The JSON object

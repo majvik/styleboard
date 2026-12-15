@@ -50,11 +50,20 @@ test('key only in fragment; responsive tools are board tabs, icon Reset and text
   assert.equal(readHostedReviewRoute('#review=invalid'),null);
   assert.equal(makeHostedReviewUrl('https://styleboard.example/?secret=x',key),'https://styleboard.example/#review='+key);
   const app=readFileSync(new URL('../src/App.tsx',import.meta.url),'utf8');
-  const css=readFileSync(new URL('../src/hosted-access.css',import.meta.url),'utf8');
-  const block=app.match(/className="sb-toolbar-material sb-mobile-board-controls"[\s\S]+?<\/Glass>/)?.[0];
-  assert.match(block,/Moodboard[\s\S]+Styleboard[\s\S]+aria-label="Reset artboard view"[\s\S]+>Save<\/Button>/);
-  assert.doesNotMatch(block,/Add media|Projects|Settings|Recalc/);
-  assert.match(css,/1024px[\s\S]+sb-editor-top[\s\S]+width:max-content/);
-  assert.match(css,/600px[\s\S]+width:calc\(100%/);
+  const css=readFileSync(new URL('../src/compact-board.css',import.meta.url),'utf8');
+  const top=app.match(/className="sb-mobile-board-controls"[\s\S]+?<\/div>/)?.[0];
+  const bottom=app.match(/className="sb-mobile-save"[\s\S]+?<\/div>/)?.[0];
+  assert.match(top,/Moodboard[\s\S]+Styleboard[\s\S]+aria-label="Reset artboard view"/);
+  assert.doesNotMatch(top,/Add media|Projects|Settings|Recalc|>Save</);
+  assert.match(bottom,/onClick=\{saveExplicit\}[\s\S]+>Save<\/Button>/);
+  assert.match(css,/max-width: 1024px[\s\S]+pointer: coarse/);
+  assert.match(css,/max-width: 600px[\s\S]+inline-size: 100%/);
+  // Glisse uses one variable for the label, lens, thumb, and icon button.
+  assert.match(css,/--sb-compact-size: 44px/);
+  assert.match(css,/--lg-control-size: var\(--sb-compact-size\)/);
+  assert.match(css,/--lg-tab-width: min\(116px/);
+  for(const edge of ['left','right','top','bottom']) assert.ok(css.includes('env(safe-area-inset-'+edge));
+  assert.match(css,/sb-tile-hud button:not\(\.sb-tile-approve\)[\s\S]+display: none/);
+  assert.doesNotMatch(css,/sb-mobile-board-controls button\s*\{[^}]*min-height/);
   assert.match(app,/onApprove=\{approveTile\}/);
 });

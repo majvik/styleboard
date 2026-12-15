@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type FormEvent } from 'react';
-import { Button, Glass, Input, Modal } from 'glisse';
+import { Button, Glass, Input, Modal, SegmentedControl } from 'glisse';
 import { Check, ExternalLink, Image, LockKeyhole, RotateCcw, Undo2 } from 'lucide-react';
 import { EditorTooltips } from './EditorTooltips';
 import { publicShareMediaUrl } from './project-share';
@@ -315,6 +315,13 @@ function ScopedReview<T>({ readKey, request, onEditor }: Props<T>) {
   return <main className="sb-review-page" data-theme="dark">
     <EditorTooltips/>
     <div className="sb-review-top">
+      <div className="sb-mobile-board-controls" role="group" aria-label="Review boards">
+        <SegmentedControl aria-label="Boards" size="lg"
+          items={[{value:'moodboard',label:'Moodboard'},{value:'styleboard',label:'Styleboard'}]}
+          value={board} onValueChange={value => { setBoard(value as Board); setActive(null); }} />
+        <Button size="lg" icon={<RotateCcw size={16} strokeWidth={1.5} aria-hidden="true"/>}
+          aria-label="Reset" data-tooltip="Reset requires editor access" onClick={requestEditor} />
+      </div>
       <Glass variant="clear" className="sb-toolbar-material sb-review-chrome" data-glisse-refraction="off">
         <div className="sb-review-toolbar" role="group" aria-label="Review controls">
           {boards.map(value => <button type="button" key={value} aria-pressed={board === value} onClick={() => {
@@ -327,6 +334,10 @@ function ScopedReview<T>({ readKey, request, onEditor }: Props<T>) {
             onClick={() => void perform('review-save')}>Save</button>
         </div>
       </Glass>
+    </div>
+    <div className="sb-mobile-save">
+      <Button className="sb-glisse-save" size="lg" disabled={busy || !pending.length}
+        onClick={() => void perform('review-save')} tint="#30d158">Save</Button>
     </div>
     <div className="sb-review-summary">
       <p role="status">{notice || (pending.length ? pending.length + ' pending · Save to share your approvals.' : 'Review · Select a checkmark to approve.')}</p>

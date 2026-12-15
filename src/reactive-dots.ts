@@ -46,7 +46,7 @@ export function nearbyDots(grid: DotGrid, x: number, y: number,
 export function attachReactiveDots(viewport: HTMLElement, canvas: HTMLCanvasElement, getGrid: () => DotGrid) {
   const doc = canvas.ownerDocument, win = doc.defaultView;
   if (!win) return { refresh() {}, dispose() {} };
-  const reduce = win.matchMedia('(prefers-reduced-motion: reduce)'), hover = win.matchMedia('(any-hover: hover)');
+  const reduce = win.matchMedia('(prefers-reduced-motion: reduce)'), hover = win.matchMedia('(min-width: 1025px) and (pointer: fine) and (any-hover: hover)');
   let frame: number | null = null, rect: DOMRect | null = null, ctx: CanvasRenderingContext2D | null = null;
   let latestX = 0, latestY = 0, active = false, visible = false, disposed = false, intersecting = true;
   let bg = '', ink = '', backing = 0;

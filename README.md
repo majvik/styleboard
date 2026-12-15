@@ -1,6 +1,8 @@
-# Website Styleboard — Local (macOS)
+# Website Styleboard
 
-Тёмный минималистичный мудборд/стайлборд для локального запуска.
+Собирайте референсы в Moodboard и выстраивайте композиции в Styleboard. Можно работать в одном браузере без аккаунтов и ключей или развернуть свой экземпляр с облачным сохранением.
+
+**Как развернуть у себя:** откройте **Settings → Board storage → Run your own Styleboard**. Полная инструкция доступна и без входа: на своём сайте откройте `/self-hosting.html` или откройте [локальную копию](public/self-hosting.html) в браузере.
 
 **Статус: закрытая альфа.** Офлайн-сборка не означает готовность к публикации. Для пуша, деплоя и миграции нужно отдельное подтверждение. [Порядок проверки](docs/closed-alpha.md) · [Журнал проблем](docs/alpha-issues.md).
 
@@ -32,9 +34,15 @@ npm run dev:local
 
 `npm run release:check` выполняет офлайн-тесты, проверку типов и production-сборку. Это тот же набор проверок, который выполняют GitHub CI и Netlify перед успешной публикацией. [Чеклист закрытой альфы](docs/closed-alpha.md).
 
-## Hosted Netlify mode
+## Свой экземпляр: Netlify + Cloudflare
 
-The [future Netlify deployment guide](docs/hosted-workspace.md) documents the hosted workspace, private media and review roles. The closed alpha does not authorize setup or deployment. Loopback development remains local.
+1. Подключите свою копию репозитория к Netlify, сохранив параметры из `netlify.toml`. Достаточно корня проекта: статика из `dist` и серверные функции из `netlify/functions`. Публикация одного `dist` не даст входа и сохранения в облако.
+2. Для новой пустой D1 примените [схему из этой версии](docs/sql/hosted-workspace.sql). Добавьте исходную строку workspace по образцу из инструкции. Для существующей базы **не добавляйте и не заменяйте строку**: сначала проверьте [порядок обновления](docs/hosted-workspace.md) и резервные копии.
+3. Создайте отдельный закрытый R2-бакет. Разрешите в CORS только свой HTTPS-источник, методы `GET`, `PUT` и заголовок `Content-Type`. При ошибках не открывайте публичный доступ к бакету.
+4. В Netlify задайте [переменные Functions](docs/hosted-workspace.md#deploy-in-order) для нужного окружения. `STYLEBOARD_HOSTED_WORKSPACE_ID` должен совпасть с ID строки в D1; `STYLEBOARD_HOSTED_ORIGIN` указывается без пути и завершающего слеша. Пароль редактора и секрет подписи сессий должны быть разными. Не публикуйте секреты в Git или `VITE_*`.
+5. После изменения переменных пересоберите сайт. В новом профиле до входа запрос `/.netlify/functions/hosted-workspace?op=workspace` должен вернуть `401`. Нажмите **Open project**, авторизуйтесь и проверьте **Save** на тестовом workspace с маленьким изображением. В другом чистом профиле войдите повторно и сверяйте обе доски. **Access demo** сохраняет только в браузере.
+
+Старый Shared и OpenRouter не нужны для облачного хранения. Храните отдельные копии D1 и оригиналов R2: экспорт Approved и ZIP проекта не заменяют бэкап облака.
 
 ## Projects and Settings
 
@@ -64,7 +72,7 @@ The existing D1 settings are required. The flag does not enable any paid model. 
 
 [OpenRouter PKCE](https://openrouter.ai/docs/guides/overview/auth/oauth) · [Provider routing](https://openrouter.ai/docs/guides/routing/provider-selection) · [Google Labs DESIGN.md reference](https://github.com/google-labs-code/design.md/blob/main/docs/spec.md).
 
-## Cloudflare storage setup
+## Legacy Shared only (not the hosted workspace)
 
 Legacy Shared cloud access is off by default. To enable it in an approved, isolated environment only, set `STYLEBOARD_LEGACY_CLOUD_ENABLED=true`, `STYLEBOARD_LEGACY_CLOUD_ORIGIN` to the exact HTTPS origin, and the server-side passphrase in `WRITE_PASSWORD`. The browser does not restore the legacy passphrase after reload. Legacy R2 upload signing is disabled; already-public media links remain public. The API has no Supabase or PostgreSQL runtime fallback. Configure only the storage variables needed by the selected optional features; all stay server-side:
 
