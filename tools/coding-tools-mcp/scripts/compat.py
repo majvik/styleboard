@@ -27,6 +27,9 @@ def launcher(release, node):
     """Absolute, quoted, immutable targets. No module lookup in the workspace or PYTHONPATH."""
     python = release / "venv/bin/python"
     code = ("import os,sys;sys.argv[0]='coding-tools-mcp';"
+            "forbidden=('--opengsd','--opengsd-role','--opengsd-actor','--opengsd-state','--opengsd-model','--controller-coding-tools');"
+            "any(arg.split('=',1)[0] in forbidden for arg in sys.argv[1:]) and "
+            "sys.exit('OpenGSD is configured automatically by this launcher. Remove explicit OpenGSD arguments.');"
             f"sys.path.insert(0,{str(release)!r});"
             f"os.environ['PATH']={str(node)!r}+os.pathsep+os.environ.get('PATH',os.defpath);"
             "from coding_tools_mcp.compat import main;raise SystemExit(main())")
@@ -148,9 +151,17 @@ def desktop_probe(executable, tmp):
     print("PASS clean stop and removal of temporary credentials")
 
 
-def install():
+def desktop_launcher(app: Path):
+    return HEADER + "exec " + shlex.join(["/usr/bin/open", "-a", str(app)]) + "\n"
+
+
+def install(app=None):
     need(sys.flags.isolated and sys.version_info >= (3, 12), "Use python3 (3.12+) -I scripts/compat.py install")
     os.umask(0o077)
+    if app is not None:
+        app = app.resolve(strict=True)
+        need(sys.platform == "darwin" and app.is_dir() and app.suffix == ".app"
+             and (app / "Contents/Info.plist").is_file(), "Choose the installed macOS Desktop .app.")
     home = Path.home().resolve()
     root = private(private(home / ".styleboard-mcp") / "core")
     lock = os.open(root / "install.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
@@ -161,7 +172,7 @@ def install():
             raise Stop("Another installer is already running.") from None
         tmp = Path(work)
         ws = private(tmp / "fixture")
-        release, bindir = API["install"](root, ws, True)
+        release, bindir = API["install"](root, ws, True, private_node=True)
         need((release / "coding_tools_mcp/compat.py").is_file(), "Incomplete Desktop Core release.")
         body = launcher(release, bindir)
         candidate = release / "coding-tools-mcp"
@@ -173,14 +184,20 @@ def install():
         print("PASS synthetic only; no tunnel or native model. Desktop settings unchanged.")
         print("Use existing Core:")
         print(selected)
+        if app is not None:
+            shortcut = root / "open-coding-tools-desktop"
+            publish(shortcut, desktop_launcher(app))
+            print("Open Desktop with its saved workspace settings:")
+            print(shortcut)
 
 
 if __name__ == "__main__":
     command = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     command.add_argument("command", choices=["install"])
-    command.parse_args()
+    command.add_argument("--desktop-app", type=Path, help="install a command to open this macOS Desktop app")
+    args = command.parse_args()
     try:
-        install()
+        install(args.desktop_app)
     except Stop as exc:
         sys.exit("STOP: " + str(exc))
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:

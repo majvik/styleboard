@@ -25,6 +25,11 @@ import urllib.request
 from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parents[1]
+CODING_TOOLS = {
+    "server_info", "check_exec_environment", "read_file", "list_dir", "list_files", "search_text",
+    "apply_patch", "apply_changes", "exec_command", "write_stdin", "kill_command", "read_output",
+    "git_status", "git_diff", "git_log", "git_show", "git_blame", "view_image",
+}
 ROLES = {"controller": "controller", "worker": "worker", "reviewer-a": "reviewer", "reviewer-b": "reviewer"}
 LOOPBACK = "127.0.0.1"
 NODE = "v24.24.0"
@@ -138,9 +143,9 @@ def versions(directory, home):
             run([node, npm.resolve(), "--version"], home, env, "npm version", 10) == NPM)
 
 
-def node_bin(root, ws, fetch):
+def node_bin(root, ws, fetch, *, private_node=False):
     home = private(root / "install-home")
-    local = shutil.which("node")
+    local = None if private_node else shutil.which("node")
     if local:
         path = Path(local).resolve().parent
         if not any((path / x).resolve().is_relative_to(parent) for x in ("node", "npm")
@@ -167,7 +172,7 @@ def node_bin(root, ws, fetch):
     return target / "bin"
 
 
-def install(root, ws, fetch):
+def install(root, ws, fetch, *, private_node=False):
     files = {}
     for rel in [*PINS, *sorted(str(path.relative_to(SOURCE)) for path in (SOURCE / "coding_tools_mcp").glob("*.py"))]:
         path = SOURCE / rel
@@ -176,7 +181,7 @@ def install(root, ws, fetch):
         if rel in PINS:
             need(sha(files[rel]) == PINS[rel], f"Dependency lock digest mismatch: {rel}")
     need("coding_tools_mcp/server.py" in files, "Incomplete fork release.")
-    bindir = node_bin(root, ws, fetch)
+    bindir = node_bin(root, ws, fetch, private_node=private_node)
     info(f"Python {platform.python_version()}, Node {NODE}, npm {NPM}, Core 1.24.0, PyJWT 2.13.0")
     release = sha(json.dumps([sys.version, str(Path(sys.executable).resolve()), str(bindir),
                               {name: sha(data) for name, data in files.items()}], sort_keys=True).encode())
@@ -273,7 +278,7 @@ class Client:
     def job(self, action, **args):
         return self.call("opengsd_jobs", action, **args)
 
-    def verify(self, other):
+    def verify(self, other, *, controller_coding_tools=False):
         self.request("tools/list", {}, auth="")
         self.request("tools/list", {}, auth=other)
         self.request("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
@@ -283,12 +288,14 @@ class Client:
         expected = {"opengsd_jobs"}
         if self.actor == "controller":
             expected.update({"opengsd_read", "opengsd_write"})
+            if controller_coding_tools:
+                expected.update(CODING_TOOLS)
         need(tools == expected, f"{self.actor}: unexpected tool catalog.")
         self.job("list")
 
 
 @contextlib.contextmanager
-def servers(release, bindir, ws, folder, endpoints):
+def servers(release, bindir, ws, folder, endpoints, *, controller_coding_tools=False):
     roles = private(folder / "credentials")
     state = private(folder / "state")
     tokens = {name: secret(roles / (name + ".token")) for name in ROLES}
@@ -304,6 +311,8 @@ def servers(release, bindir, ws, folder, endpoints):
                         "--host", LOOPBACK, "--port", str(endpoints[actor]), "--permission-mode", "safe",
                         "--workspace", ws, "--opengsd-state", state, "--opengsd-actor", actor,
                         "--opengsd-role", role, "--opengsd-model", "gpt-6.3-astra"]
+                if actor == "controller" and controller_coding_tools:
+                    args.append("--controller-coding-tools")
                 child = subprocess.Popen(args, cwd=release, env=env, stdin=subprocess.DEVNULL,
                                          stdout=subprocess.DEVNULL, stderr=err)
                 clients[actor] = Client(child, endpoints[actor], actor, tokens[actor])
@@ -314,11 +323,13 @@ def servers(release, bindir, ws, folder, endpoints):
                          f"{actor} did not bind. Check port, permissions and fork version.")
                     time.sleep(.05)
             for actor, client in clients.items():
-                client.verify(next(v for k, v in tokens.items() if k != actor))
+                client.verify(next(v for k, v in tokens.items() if k != actor),
+                              controller_coding_tools=controller_coding_tools)
             status = clients["controller"].call("opengsd_read", "status")
             need(status["backend"]["version"] == "1.24.0" and status["native_model_launched"] is False,
                  "Unexpected OpenGSD backend.")
-            info("PASS loopback HTTP: 4 actors, 4x missing + 4x cross-role bearer denied, catalogs 3/1/1/1, Core 1.24.0")
+            controller_count = 3 + len(CODING_TOOLS) if controller_coding_tools else 3
+            info(f"PASS loopback HTTP: 4 actors, 4x missing + 4x cross-role bearer denied, catalogs {controller_count}/1/1/1, Core 1.24.0")
             yield clients
         finally:
             children = [c.process for c in clients.values()]
@@ -350,13 +361,15 @@ def run_all(root, ws, args):
         with tempfile.TemporaryDirectory(prefix="preflight-", dir=root) as tmp:
             fixture = private(Path(tmp) / "workspace")
             release, bindir = install(root, ws or fixture, args.fetch_node)
-            with servers(release, bindir, fixture, Path(tmp), ports(0)) as clients:
+            with servers(release, bindir, fixture, Path(tmp), ports(0),
+                         controller_coding_tools=args.controller_coding_tools) as clients:
                 smoke = runpy.run_path(str(SOURCE / "scripts" / "accept_operator.py"))["accept"]
                 smoke(clients, fixture, need, info)
         info("SELFTEST PASS (synthetic only; native model not launched)")
         if not ws:
             return
-        with servers(release, bindir, ws, root, live_ports) as clients:
+        with servers(release, bindir, ws, root, live_ports,
+                     controller_coding_tools=args.controller_coding_tools) as clients:
             for actor, port in live_ports.items():
                 info(f"{actor} http://{LOOPBACK}:{port}/mcp  credential file: {root / 'credentials' / (actor + '.token')}")
             info("READY: read-only preflight passed. No tunnel, deployment or native model. Ctrl-C stops this set only.")
@@ -371,6 +384,8 @@ def main():
     test = sub.add_parser("selftest", allow_abbrev=False)
     start = sub.add_parser("start", allow_abbrev=False)
     for cmd in (test, start):
+        cmd.add_argument("--controller-coding-tools", action="store_true",
+                         help="also expose the 18 safe-mode coding tools to the operator controller")
         cmd.add_argument("--fetch-node", action="store_true", help="allow verified private Node if local pair mismatches")
     start.add_argument("--workspace", type=Path, required=True)
     start.add_argument("--runtime", type=Path, help="override private directory, must be 0700")

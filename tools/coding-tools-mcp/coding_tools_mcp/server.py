@@ -1594,6 +1594,7 @@ class Runtime:
         transport: str = "stdio",
         command_manager: WorkspaceCommandManager | None = None,
         enable_opengsd: bool = False,
+        controller_coding_tools: bool = False,
         opengsd_state: Path | None = None,
         opengsd_role: str | None = None,
         opengsd_actor: str | None = None,
@@ -1623,6 +1624,8 @@ class Runtime:
                     opengsd_model if opengsd_model is not None else roles.MODELS[0], transport, auth_token,
                 )
                 project_context = ProjectContext((), (), ())
+        if controller_coding_tools and (not self.endpoint or self.endpoint.role != "controller"):
+            raise roles.denied("Coding tools require the operator controller profile.")
         self.workspace_mutation = workspace_mutation or WorkspaceMutationPolicy()
         if self.workspace_mutation.mode not in WORKSPACE_MUTATION_CHOICES:
             raise ToolFailure(
@@ -1650,7 +1653,7 @@ class Runtime:
             for name, spec in TOOL_REGISTRY.items()
             if spec.gated_by is None or getattr(self, spec.gated_by)
         ]
-        if self.endpoint:
+        if self.endpoint and not controller_coding_tools:
             self._exposed_tool_names = (["opengsd_read", "opengsd_write", "opengsd_jobs"]
                                         if self.endpoint.role == "controller" else ["opengsd_jobs"])
         self._exposed_tool_name_set = frozenset(self._exposed_tool_names)
@@ -7630,6 +7633,7 @@ def build_runtime(
         transport=transport,
         command_manager=command_manager,
         enable_opengsd=getattr(args, "opengsd", False),
+        controller_coding_tools=getattr(args, "controller_coding_tools", False),
         opengsd_state=getattr(args, "opengsd_state", None),
         opengsd_actor=getattr(args, "opengsd_actor", None),
         opengsd_role=getattr(args, "opengsd_role", None),
@@ -7844,6 +7848,8 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"bind port; defaults to {ENV_PREFIX}_PORT or 8000",
     )
     parser.add_argument("--opengsd", action="store_true", help="enable the pinned OpenGSD bridge")
+    parser.add_argument("--controller-coding-tools", action="store_true",
+                        help="also expose safe-mode coding tools to the operator controller")
     parser.add_argument("--opengsd-role", choices=roles.ROLES, help="fixed process role for the job bridge")
     parser.add_argument("--opengsd-actor", help="operator-provisioned role identity; never a model attestation")
     parser.add_argument("--opengsd-state", type=Path, help="absolute private 0700 state directory; disables legacy tools")
@@ -7967,6 +7973,8 @@ def main(argv: list[str] | None = None) -> int:
     if any(v is not None for v in (args.opengsd_role, args.opengsd_actor, args.opengsd_model, args.opengsd_state)):
         if not (args.opengsd and args.opengsd_role and args.opengsd_actor and args.opengsd_state):
             parser.error("job mode requires --opengsd, --opengsd-state, --opengsd-role and --opengsd-actor")
+    if args.controller_coding_tools and not (args.opengsd_state and args.opengsd_role == "controller"):
+        parser.error("--controller-coding-tools requires a stateful OpenGSD controller")
     install_sigterm_handler()
     return run_stdio(args) if args.stdio else run_http(args)
 
