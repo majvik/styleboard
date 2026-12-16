@@ -1,5 +1,6 @@
 import { useLayoutEffect, useState } from 'react';
 import { createPressureSampler, type MediaBudget, type MediaPressure } from './media-pressure';
+import { watchMoodboardPressure } from './moodboard-pressure';
 
 // Browser preference, never a property of a workspace, card, ZIP or review link.
 const key = 'sb:editor-autoplay-off:v1';
@@ -13,7 +14,7 @@ function readDisabled() {
 const motionQuery = () => window.matchMedia?.('(prefers-reduced-motion: reduce)');
 
 /** Idle on image-only boards and when no visible tile requests autoplay. */
-export function useMediaPressure(hasDemand: boolean) {
+export function useMediaPressure(hasDemand: boolean, moodboard: boolean) {
   const [disabled, setDisabled] = useState(readDisabled);
   const [dismissed, setDismissed] = useState(false);
   const enabled = hasDemand && !disabled;
@@ -40,6 +41,7 @@ export function useMediaPressure(hasDemand: boolean) {
     typeof window === 'undefined' || document.hidden || motionQuery()?.matches ? 'suspended' : 0);
   useLayoutEffect(() => {
     const motion = motionQuery();
+    if (moodboard) return watchMoodboardPressure(enabled, motion, setBudget);
     let request = 0;
     let observer: PerformanceObserver | undefined;
     let pressure: MediaPressure = 0;
@@ -81,7 +83,7 @@ export function useMediaPressure(hasDemand: boolean) {
       document.removeEventListener('visibilitychange',refresh);
       motion?.removeEventListener('change',refresh);
     };
-  },[enabled]);
+  },[enabled,moodboard]);
   useLayoutEffect(() => {
     if (!enabled || budget === 0) setDismissed(false);
   },[budget,enabled]);

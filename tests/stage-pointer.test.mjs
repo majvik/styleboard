@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
-import { isStageControl, isStageVideo, wantsStagePan } from '../src/stage-pointer.ts';
+import { isStageControl, isStageVideo, isStageComment, wantsStagePan } from '../src/stage-pointer.ts';
 
 const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
 const css = readFileSync(new URL('../src/styles.css', import.meta.url), 'utf8');
@@ -50,7 +50,7 @@ test('Space owns both edges over native tile video and starts a pan without cons
   const source = app.slice(start, app.indexOf('    const reset = () => {', start));
   let modal = false;
   const onKey = runInNewContext(source.replace('event: KeyboardEvent', 'event') + '\nonKey', {
-    isStageControl, isStageVideo, modifiersRef, setSpaceHeld() {}, setCtrlHeld() {},
+    isStageControl, isStageVideo, isStageComment, modifiersRef, setSpaceHeld() {}, setCtrlHeld() {},
     document: { querySelector: () => modal },
   });
   const space = (type, target) => {
@@ -84,6 +84,12 @@ test('native touch controls and the compact HUD do not lose input; background an
   assert.deepEqual(touch.calls, ['play']);
   assert.ok(isStageControl({parentElement:hit('button')}));
   assert.equal(wantsStagePan({target:hit('button','.sb-compact-tile-hud'),pointerType:'mouse',button:1,ctrlKey:false},true),false);
+  const pin = hit('button','.sb-card-comments');
+  assert.equal(wantsStagePan({target:pin,pointerType:'mouse',button:0,ctrlKey:false},false),false);
+  assert.equal(wantsStagePan({target:pin,pointerType:'mouse',button:0,ctrlKey:false},true),true);
+  assert.equal(wantsStagePan({target:pin,pointerType:'mouse',button:0,ctrlKey:true},false),true);
+  assert.equal(wantsStagePan({target:pin,pointerType:'mouse',button:1,ctrlKey:false},false),true);
+  assert.equal(wantsStagePan({target:pin,pointerType:'touch',button:0,ctrlKey:false},true),false);
   for (const [target, button, ctrlKey, space] of [[hit('.sb-tile'),0,false,true],[hit('.sb-tile'),0,true,false],[hit('button'),1,false,false]]) {
     const {click,calls,modifiersRef,mouseGestureRef} = route();
     modifiersRef.current.space = space;
@@ -112,4 +118,16 @@ test('source geometry first pixel of a top HUD button is above its resize corner
     .filter(([inside])=>inside).sort((a,b)=>b[1]-a[1])[0][2];
   assert.equal(hits(inset,inset),'button');
   assert.equal(hits(1,1),'resize');
+});
+
+test('comment keyboard Space can pan on pointer-down without suppressing a native point activation',()=>{
+  const { click, calls, mouseGestureRef, modifiersRef } = route();
+  modifiersRef.current.space = false;
+  const pin=hit('button','.sb-card-comments');
+  click(pin,()=>calls.push('comment'));
+  assert.deepEqual(calls,['comment']);
+  modifiersRef.current.commentSpace=true;
+  click(pin,()=>calls.push('unexpected comment'));
+  assert.equal(mouseGestureRef.current?.kind,'pan');
+  assert.deepEqual(calls,['comment','prevent default','stop','stage focus','stage capture']);
 });

@@ -1,0 +1,143 @@
+.sb-comments-launch.lg-button {
+  pointer-events: auto;
+  --lg-control-size: 44px;
+  min-block-size: 44px;
+  min-inline-size: 44px;
+}
+.sb-review-summary .sb-comments-launch { margin-block-start: .7rem; }
+.sb-app .sb-comments-launch.lg-button {
+  border-radius: 50%;
+  padding: 0;
+}
+@media (min-width: 1025px) and (not (pointer: coarse)) {
+  .sb-editor-chrome > .sb-mobile-board-top:has(.sb-comments-launch) {
+    position: absolute;
+    display: flex;
+    inset-block-start: var(--sb-command-top);
+    inset-inline-end: var(--sb-top-reserve-end);
+    z-index: 85;
+  }
+  .sb-app .sb-comments-launch.lg-button {
+    --lg-control-size: var(--sb-command-size);
+    inline-size: var(--sb-command-size);
+    block-size: var(--sb-command-size);
+  }
+  .sb-app:has(.sb-comments-launch) .sb-editor-chrome > .sb-editor-top {
+    --sb-comments-reserve: calc(var(--sb-command-size) + var(--sb-chrome-gap));
+    max-inline-size: max(0px, calc(100% - var(--sb-top-reserve-start) - var(--sb-top-reserve-end) - 2 * var(--sb-comments-reserve)));
+  }
+}
+@media (max-width: 1024px), (pointer: coarse) {
+  .sb-app .sb-mobile-board-top:has(.sb-comments-launch) .sb-tabs.lg-segmented {
+    --lg-tab-width: min(116px, (100vw - var(--sb-mobile-inset-start) - var(--sb-mobile-inset-end)) / 2 - var(--sb-compact-size) - var(--sb-compact-gap));
+  }
+}
+.sb-comments { --lg-modal-width: 28rem; }
+.sb-comments-content, .sb-comments-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: .75rem; }
+.sb-comments-context { display: grid; gap: .2rem; }
+.sb-comments-context span, .sb-comments-actions small, .sb-comments-empty,
+.sb-comments-list li > div, .sb-comments-content > [role="status"] {
+  font-size: .8rem;
+  color: var(--lg-muted);
+}
+.sb-comments-list {
+  max-block-size: min(32dvh, 17rem);
+  overflow: auto;
+  overscroll-behavior: contain;
+  user-select: text;
+}
+.sb-comments-list li { padding-block: .6rem; overflow-wrap: anywhere; }
+.sb-comments-list li + li { border-block-start: 1px solid var(--lg-surface-edge); }
+.sb-comments-list li > div { display: flex; flex-wrap: wrap; align-items: baseline; gap: .4rem; }
+.sb-comments-list strong { color: var(--lg-foreground); }
+.sb-comments-list time { margin-inline-start: auto; }
+.sb-comments-list p { white-space: pre-wrap; margin-block-start: .25rem; font-size: .9rem; }
+.sb-comments-form .lg-combobox { max-width: none; min-inline-size: 0; inline-size: 100%; }
+.sb-comments-form :is(input,textarea) { font-size: 1rem; }
+.sb-comments-message.lg-glass { border-radius: 1rem; padding: .65rem .85rem; }
+.sb-comments-message textarea {
+  display: block;
+  inline-size: 100%;
+  resize: none;
+  background: transparent;
+  color: var(--lg-foreground);
+  line-height: 1.4;
+}
+.sb-comments-actions { display: flex; justify-content: space-between; align-items: center; gap: .5rem; flex-wrap: wrap; }
+
+.sb-card-comment-notice.lg-glass {
+  width: fit-content;
+  max-width: 100%;
+  margin: .6rem auto 0;
+  display: flex;
+  gap: .75rem;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  border-radius: 9999px;
+  padding: .375rem .75rem;
+  font-size: .79rem;
+  line-height: 1.35;
+  color: var(--lg-foreground);
+}
+.sb-card-comment-notice > [role="status"] {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+  text-align: center;
+}
+/* Stack the actions deliberately when the notice cannot fit its usual
+   single row. Retain the same font size and leave the text-only pill alone. */
+@media (max-width: 360px) {
+  .sb-card-comment-notice.lg-glass:has(> button) {
+    flex-direction: column;
+    gap: .5rem;
+    border-radius: 1.25rem;
+  }
+}
+.sb-app > .sb-moodboard-comment-status {
+  position: absolute;
+  inset-block-start: var(--sb-frame-top,4.5rem);
+  inset-inline: max(16px, env(safe-area-inset-left, 0px)) max(16px, env(safe-area-inset-right, 0px));
+  z-index: 81;
+  pointer-events: none;
+}
+.sb-app:has(.sb-autoplay-notice) > .sb-moodboard-comment-status { margin-block-start: 3.75rem; }
+.sb-app .sb-card-comment-notice button { pointer-events: auto; }
+.sb-card-comments {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  contain: layout style;
+}
+.sb-card-comment-target {
+  position: absolute;
+  inset: 0;
+  inline-size: 100%;
+  block-size: 100%;
+  cursor: crosshair;
+  background: transparent;
+  touch-action: manipulation;
+}
+.sb-card-comment-pin, .sb-card-comment-key-point {
+  position: absolute;
+  inline-size: 30px;
+  block-size: 30px;
+  display: grid;
+  place-items: center;
+  translate: -50% -50%;
+  border-radius: 50%;
+  color: #141626;
+  background: #e2e5ff;
+  border: 1px solid #252b49;
+  box-shadow: 0 0 0 1px #e2e5ff70;
+  font-size: .75rem;
+  font-weight: 650;
+}
+.sb-card-comment-key-point { visibility: hidden; pointer-events: none; background: transparent; border: 2px solid #e2e5ff; }
+.sb-card-comment-target:focus-visible .sb-card-comment-key-point { visibility: visible; }
+.sb-card-comments[data-internal-scale] :is(.sb-card-comment-pin,.sb-card-comment-key-point) {
+  scale: var(--tile-inverse-scale,1);
+}
+@media (pointer:coarse) {
+  .sb-card-comment-pin { inline-size: 44px; block-size: 44px; }
+}

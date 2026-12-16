@@ -65,6 +65,10 @@ function mount(answers = {}, key = readKey, { storageDenied = false, compact = f
       'react/jsx-runtime':{jsx:element,jsxs:element},react,
       glisse:{Button:'Button',Glass:'Glass',Input:'Input',Modal:'Modal',SegmentedControl:'SegmentedControl'},
       'lucide-react':{},'./EditorTooltips':{EditorTooltips:'Tooltips'},'./project-share':{publicShareMediaUrl},'./hosted-review.css':{},
+      './MoodboardComments':{useMoodboardComments:props=>({
+        launcher:props.enabled?element('MoodComments',props):null,cardLayer:()=>null,
+      })},
+      './WorkspaceComments':{WorkspaceComments:'WorkspaceComments'},
       './CompactBoardControls':{CompactBoardControls:'CompactBoardControls',CompactButton:'CompactButton'},
       './compact-editor':{compactEditorMatches:()=>compact,tabletEditorMatches:()=>tablet,subscribeCompactEditor:()=>{},subscribeTabletEditor:()=>{}},
       './hosted-review-handoff':{HostedReviewHandoffError,navigateReviewToEditor:(...args)=>navigateReviewToEditor(...args,browser)},
@@ -73,7 +77,8 @@ function mount(answers = {}, key = readKey, { storageDenied = false, compact = f
   });
   const props = {
     readKey:key,
-    request:async (action,payload,token) => {
+    request:async (action,payload,token,workspaceId) => {
+      if(action==='review-comments')assert.equal(workspaceId, 'one');
       assert.equal(token,key);
       calls.push({action, payload:payload && plain(payload)});
       return (answers[action] ?? defaults[action] ?? (()=>assert.fail('unexpected '+action)))(payload);
@@ -332,4 +337,27 @@ test('an explicitly locked browser never enters from an existing cookie until th
   assert.deepEqual(ui.navigations,[]);
   await ui.click('Review');await ui.click('Reset');await ui.submit('synthetic-password');
   assert.deepEqual(ui.navigations,['/?workspace=one']);
+});
+
+
+test('only Moodboard receives point comments; Styleboard keeps existing comments. Access is scoped to the open Review, not the password gate or the approval payload',async()=>{
+  const ui=mount({'review-comments':()=>({comments:[],shareExpiresAt:Date.now()+60000})});
+  await ui.flush();
+  assert.equal(ui.find('WorkspaceComments'),undefined);
+  assert.equal(ui.find('MoodComments'),undefined);
+  await ui.click('Review');
+  const comments=ui.find('MoodComments').props;
+  assert.equal(ui.find('WorkspaceComments'),undefined);
+  assert.equal(comments.mode,'guest');
+  await comments.request({board:'moodboard'});
+  assert.equal(ui.calls.at(-1).action,'review-comments');
+  await ui.click('Styleboard');
+  assert.equal(ui.find('MoodComments'),undefined);
+  assert.equal(ui.find('WorkspaceComments').props.board,'styleboard');
+  await ui.click('Moodboard');
+  assert.equal(ui.find('WorkspaceComments'),undefined);
+  assert.ok(ui.find('MoodComments'));
+  comments.onRevoked();await ui.flush();
+  assert.equal(ui.find('WorkspaceComments'),undefined);
+  assert.match(ui.text(),/Review link unavailable/);
 });

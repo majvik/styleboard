@@ -49,6 +49,25 @@ test('responsive overlay panels wrap without horizontal scrolling and preserve s
   assert.match(declarations('.sb-media-popover').get('--sb-popover-start'), /safe-area-inset-left/);
 });
 
+test('the playback load strip is a bottom-left status, not a modal or a measured percentage', () => {
+  const strip = declarations('.sb-autoplay-strip');
+  assert.match(strip.get('inset-block-end'), /--sb-frame-bottom-edge/);
+  assert.match(strip.get('inset-inline-start'), /--sb-safe-start/);
+  assert.equal(strip.get('border-block-start'), '2px solid #c5a65d');
+  assert.equal(strip.get('pointer-events'), 'none');
+  assert.equal(declarations('.sb-autoplay-link').get('pointer-events'), 'auto');
+  assert.doesNotMatch(readFileSync(new URL('../src/styles.css', import.meta.url), 'utf8'), /\.sb-autoplay-link:focus-visible/);
+  const markup = app.slice(app.indexOf('{showLoadStrip &&'), app.indexOf('{showAutoplayNotice && !showLoadStrip'));
+  assert.match(markup, /role="status"[\s\S]*?<button type="button"/);
+  assert.match(markup, /disableAll\(disable\)/);
+  assert.match(markup, /Enable Autoplay/);
+  assert.doesNotMatch(markup, /<Glass|<CompactButton|Dismiss Autoplay|progressbar/);
+  assert.match(app, /showLoadStrip = showAutoplayNotice && board === 'moodboard'/);
+  assert.match(app, /showAutoplayNotice && !showLoadStrip && <div className="sb-autoplay-notice"/);
+  assert.match(readFileSync(new URL('../src/useVisibleTiles.ts', import.meta.url), 'utf8'),
+    /useMediaPressure\(.*sceneKey === 'moodboard'\)/);
+});
+
 test('toolbar and dock preserve original controls and order, with keyboard Reset view', () => {
   const toolbar = app.slice(app.indexOf('aria-label="Workspace controls"'), app.indexOf('aria-label="Board tools"'));
   const dock = app.slice(app.indexOf('aria-label="Board tools"'), app.indexOf('ref={containerRef}', app.indexOf('aria-label="Board tools"')));

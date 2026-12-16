@@ -8,14 +8,6 @@
   padding: calc(48px + .625rem) var(--sb-settings-inset) var(--sb-settings-section-space);
   scroll-padding-block-start: calc(48px + .625rem);
 }
-.sb-settings-window .lg-modal-card > .lg-modal-bar.lg-sheet-bar {
-  grid-template-columns: minmax(0, 1fr) auto;
-  padding-inline: var(--sb-settings-inset);
-  column-gap: var(--sb-settings-row-gap);
-}
-.sb-settings-window .lg-modal-bar > .sb-settings-title { grid-column: 1; }
-.sb-settings-window .lg-modal-bar > .lg-sheet-close { grid-column: 2; }
-.sb-settings-window .sb-settings-title:focus { outline: none; }
 .sb-settings-window .lg-modal-footer {
   padding: .25rem var(--sb-settings-inset) var(--sb-settings-inset);
 }
@@ -59,7 +51,7 @@
 
 @media (pointer: coarse) {
   .sb-workspace-settings-actions > .lg-button,
-  .sb-settings-window :is(.lg-modal-bar, .lg-modal-footer) .lg-button { --lg-control-size: 44px; }
+  .sb-settings-window .lg-modal-footer .lg-button { --lg-control-size: 44px; }
 }
 @media (max-width: 420px) {
   .sb-workspace-settings-actions {

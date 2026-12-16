@@ -2,6 +2,10 @@ import { PlaybackButtons, useTilePlayback } from './MediaPlaybackControls';
 import { createPlaybackSession, type PlaybackSession } from './playback-session';
 import { playbackFields, putPlaybackBlob, type PlaybackState } from './media-playback';
 import { attachSiteScroll, siteFrameUrl } from './site-resume';
+import { useMoodboardComments } from './MoodboardComments';
+import { localCardComments } from './comment-anchors';
+import { WorkspaceComments } from './WorkspaceComments';
+import { localWorkspaceComments } from './workspace-comments';
 import { HostedAccess } from './HostedAccess';
 import { HostedReviewGate } from './HostedReviewGate';
 import { HOSTED_BOARDS,UNAVAILABLE_PROJECT_MEDIA,authorizedHostedSelection,buildHostedSave,checkHostedWorkspace,hostedBackupReferences,hostedSaveAcknowledged,hostedRequest,hostedUpload,HostedRequestError,localAuthoringHost,makeHostedDraft,makeHostedReviewUrl,readHostedReviewRoute,scopedStorage,type HostedCatalogAction,type HostedCatalogReply,type HostedEditorState,type HostedOwnerState,type HostedReviewRecord,type HostedWorkspace,type VolatileHostedRecovery,type WorkspaceStorage } from './hosted-workspace';
@@ -31,7 +35,7 @@ import { useVisibleTiles } from './useVisibleTiles';
 import { ViewportOverview } from './ViewportOverview';
 import { screenToWorld, worldToScreen, zoomAtScreenPoint } from './viewport-engine';
 import { computeResizeDraft, type Dir } from './resize';
-import { isStageControl, isStageVideo, wantsStagePan } from './stage-pointer';
+import { isStageControl, isStageVideo, isStageComment, wantsStagePan } from './stage-pointer';
 import { compactEditorMatches, placeCompactApproval, subscribeCompactEditor, subscribeTabletEditor, tabletEditorMatches } from './compact-editor';
 import { CompactBoardControls, CompactButton } from './CompactBoardControls';
 import { BOARD_CARD_LIMIT, MAX_LOCAL_MEDIA_BYTES, boardExternalUrl, boardPasteTarget, localMediaKind,
@@ -799,6 +803,13 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   useEffect(() => { workspaceLive.current = true; return () => { workspaceLive.current = false; }; }, []);
   const [savedView] = useState(() => loadWorkspaceView(localStorage, projectId));
   const [board, setBoard] = useState<BoardKey>(() => new URLSearchParams(location.search).has('styleboardAi') ? 'styleboard' : savedView.board);
+  const commentsAllowed=!demo && (hosted ? !hosted.readKey : localAuthoringHost(location.hostname));
+  const moodComments=useMoodboardComments({enabled:commentsAllowed&&board==='moodboard', mode:hosted?'owner':'local',
+    onPointerStart:()=>containerRef.current?.focus({preventScroll:true}),
+    request:(scope,draft)=>hosted ? hostedRequest('comments',draft,undefined,hosted.workspace.workspaceId,draft?undefined:scope)
+      : localCardComments(localStorage,projectId,scope,draft,navigator.locks)});
+  const confirmedBoard=board==='moodboard'&&moodComments.on ? hostedDraft?.latest().boards.moodboard : undefined;
+  const confirmedCards=React.useMemo(()=>new Map(confirmedBoard?.items.map(card=>[card.id,card])),[confirmedBoard]);
   const [workspaceDisk] = useState(() => makeWorkspaceWriteGuard(
     key => localStorage.getItem(projectStorageKey(projectId,key)),
     (key,value) => saveProjectValue(localStorage,projectId,key,value)));
@@ -1411,21 +1422,28 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   const mobileTopChromeRef = useRef<HTMLDivElement | null>(null);
   const mobileBottomChromeRef = useRef<HTMLDivElement | null>(null);
   const compactHudHostRef = useRef<HTMLDivElement | null>(null);
-  const [chromeFrame, setChromeFrame] = useState<StageFrame | null>(null);
+  const [chromeFrame, setChromeFrame] = useState<(StageFrame & { dockStart: number }) | null>(null);
   const measureChromeFrame = () => {
     const stage = containerRef.current;
     const mobileTop = mobileTopChromeRef.current;
     const mobileBottom = mobileBottomChromeRef.current;
-    const topPanel = mobileTop?.getClientRects().length ? mobileTop : topChromeRef.current;
+    // On desktop the top wrapper still holds the Comments launcher, not the toolbar.
+    const topPanel = mobileBottom?.getClientRects().length && mobileTop?.getClientRects().length ? mobileTop : topChromeRef.current;
     const bottomPanel = mobileBottom?.getClientRects().length ? mobileBottom : bottomChromeRef.current;
-    return stage ? frameBetweenChrome(stage.getBoundingClientRect(),
-      topPanel?.getBoundingClientRect(), bottomPanel?.getBoundingClientRect()) : null;
+    if (!stage) return null;
+    const stageRect = stage.getBoundingClientRect();
+    const bottomRect = bottomPanel?.getBoundingClientRect();
+    return {
+      ...frameBetweenChrome(stageRect, topPanel?.getBoundingClientRect(), bottomRect),
+      dockStart: bottomRect ? bottomRect.left - stageRect.left : 0,
+    };
   };
   useLayoutEffect(() => {
     const measure = () => {
       const next = measureChromeFrame();
       setChromeFrame(previous => previous?.x === next?.x && previous?.y === next?.y
-        && previous?.width === next?.width && previous?.height === next?.height ? previous : next);
+        && previous?.width === next?.width && previous?.height === next?.height
+        && previous?.dockStart === next?.dockStart ? previous : next);
     };
     measure();
     const observer = new ResizeObserver(measure);
@@ -1444,9 +1462,14 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     useVisibleTiles(displayItems, cam, GRID, containerRef, selectedId, effectiveMediaKind, activeMediaId, contentBounds, board, displayEdge, true);
   // Reserve the warning's row for card controls only. Never move or reframe the board.
   const showAutoplayNotice = autoplayPolicy.showNotice && settingsRole !== 'review';
-  const noticeSpace = showAutoplayNotice && chromeFrame ? Math.min(60, Math.max(0,chromeFrame.height-60)) : 0;
-  const controlFrame = chromeFrame && noticeSpace
-    ? {...chromeFrame, y:chromeFrame.y + noticeSpace, height:chromeFrame.height - noticeSpace}
+  const showLoadStrip = showAutoplayNotice && board === 'moodboard';
+  const noticeBesideDock = (chromeFrame?.dockStart ?? 0) >= 280;
+  const stripSpace = showLoadStrip && chromeFrame && !noticeBesideDock
+    ? Math.min(30, Math.max(0, chromeFrame.height - 60)) : 0;
+  const noticeSpace = showAutoplayNotice && !showLoadStrip && chromeFrame
+    ? Math.min(60, Math.max(0, chromeFrame.height - 60)) : 0;
+  const controlFrame = chromeFrame && (noticeSpace || stripSpace)
+    ? {...chromeFrame, y: chromeFrame.y + noticeSpace, height: chromeFrame.height - noticeSpace - stripSpace}
     : chromeFrame;
   const panelBlankHit=useTileHandler((event:Pick<MouseEvent,'target'|'clientX'|'clientY'>)=>
     blankEditorPanelHit(event,containerRef.current,point=>pickTileAt(point)));
@@ -1505,7 +1528,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   }, []);
   const [swapTargetId, setSwapTargetId] = useState<string | null>(null);
   const focusedTileRef = useRef<string | null>(null);
-  const modifiersRef = useRef({ space: false, ctrl: false });
+  const modifiersRef = useRef({ space: false, commentSpace: false, ctrl: false });
 
 
   function resetView() {
@@ -1913,7 +1936,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   const onBoardKey = useTileHandler((e: KeyboardEvent) => {
     const meta = e.metaKey || e.ctrlKey;
     const target = e.target as HTMLElement | null;
-    if (target?.closest('.sb-project-panel, .sb-project-action-popup, .sb-shell-corner, input, textarea, select, [contenteditable]:not([contenteditable="false"])')
+    if ((moodComments.on && target?.closest('.sb-card-comments')) || target?.closest('.sb-project-panel, .sb-project-action-popup, .sb-shell-corner, input, textarea, select, [contenteditable]:not([contenteditable="false"])')
       || document.querySelector('dialog[open]')) return;
 
     if (e.key === 'Escape') {
@@ -2000,6 +2023,9 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
       if (event.code === 'Space') {
         const held = event.type === 'keydown';
         const video = isStageVideo(event.target);
+        // A focused pin/point still gets its native keyboard activation on
+        // Space, unless a subsequent pointer-down starts an intentional pan.
+        modifiersRef.current.commentSpace = held && isStageComment(event.target) && !document.querySelector('dialog[open]');
         // Own both edges of a pan shortcut, even if dragging moved focus off the video.
         const ownsSpace = held
           ? !document.querySelector('dialog[open]') && (video || !isStageControl(event.target))
@@ -2014,7 +2040,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
       setCtrlHeld(event.ctrlKey);
     };
     const reset = () => {
-      modifiersRef.current = { space: false, ctrl: false };
+      modifiersRef.current = { space: false, commentSpace: false, ctrl: false };
       setSpaceHeld(false);
       setCtrlHeld(false);
     };
@@ -2146,7 +2172,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
       }else if(command.kind==='delete-workspace'){
         if(!info||id===hostedCatalog.anchorId)return;
         const confirmation=await askEditor({title:'Permanently delete workspace?',danger:true,accept:'Delete workspace',
-          detail:'This removes both saved boards and stops its Review link. It does not delete other workspaces. Type '+info.name+' to confirm.',
+          detail:'This removes both saved boards and their comments and stops the Review link. It does not delete other workspaces. Type '+info.name+' to confirm.',
           field:{name:'Workspace name'}});
         if(confirmation?.trim()!==info.name||!workspaceLive.current)return;
         resolved={kind:command.kind,id,name:info.name,revision:info.revision};
@@ -2474,7 +2500,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   }
 
   function onStagePointerDownCapture(event: React.PointerEvent<HTMLDivElement>) {
-    if (mouseGestureRef.current || editGestureRef.current || !wantsStagePan(event, modifiersRef.current.space)) return;
+    if (mouseGestureRef.current || editGestureRef.current || !wantsStagePan(event, modifiersRef.current.space || modifiersRef.current.commentSpace)) return;
     event.preventDefault();
     event.stopPropagation();
     const stage = event.currentTarget;
@@ -2698,10 +2724,17 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     <div className="sb-app select-none" data-theme="dark"
       data-sb-tablet={tablet || undefined}
       style={chromeFrame ? { '--sb-frame-top': `${chromeFrame.y}px`,
-        '--sb-frame-bottom-edge': `${chromeFrame.y + chromeFrame.height}px` } as React.CSSProperties : undefined}>
+        '--sb-frame-bottom-edge': `${chromeFrame.y + chromeFrame.height}px`,
+        '--sb-autoplay-strip-reserve': `${stripSpace}px`, '--sb-bottom-dock-start': `${chromeFrame.dockStart}px` } as React.CSSProperties : undefined}>
       <div className="sb-editor-chrome">
         <div ref={mobileTopChromeRef} className="sb-mobile-board-controls sb-mobile-board-top"
           role="toolbar" aria-label="Board controls">
+          {moodComments.launcher}
+          {commentsAllowed && board==='styleboard' &&
+            <WorkspaceComments key={board} mode={hosted ? 'owner' : 'local'} board={board}
+              request={draft => hosted
+                ? hostedRequest('comments', draft, undefined, hosted.workspace.workspaceId)
+                : localWorkspaceComments(localStorage, projectId, draft, navigator.locks)} />}
           {compactEditor && <CompactBoardControls value={board} onValueChange={switchBoard}
             resetIcon={<StyleboardIcon name="reset"/>} resetLabel="Reset artboard view" onReset={resetView} />}
         </div>
@@ -2812,7 +2845,19 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
         </div>
       </div>
 
-      {showAutoplayNotice && <div className="sb-autoplay-notice">
+      {moodComments.notice && <div className="sb-moodboard-comment-status">{moodComments.notice}</div>}
+      {moodComments.dialog}
+      {showLoadStrip && <div className="sb-autoplay-strip" data-autoplay-off={autoplayPolicy.disabled || undefined}
+        data-beside-dock={noticeBesideDock || undefined}>
+        <span role="status">{autoplayPolicy.disabled ? 'Autoplay off' : 'High load'}</span>
+        <button type="button" className="sb-autoplay-link" onClick={() => {
+          const disable = !autoplayPolicy.disabled;
+          if (!autoplayPolicy.disableAll(disable)) showToast(disable
+            ? 'Autoplay turned off for this tab only.' : 'Autoplay enabled for this tab only.', 'err');
+        }}>{autoplayPolicy.disabled ? 'Enable Autoplay' : 'Turn off all Autoplay'}</button>
+      </div>}
+
+      {showAutoplayNotice && !showLoadStrip && <div className="sb-autoplay-notice">
         {autoplayPolicy.disabled
           ? <CompactButton aria-label="Enable Autoplay" onClick={() => {
               if (!autoplayPolicy.disableAll(false)) showToast('Autoplay enabled for this tab only.', 'err');
@@ -2875,6 +2920,11 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
             {visibleTiles.map(it => {
               const { width, height } = getTileDisplayExtent(it);
               const isSelected = selectedId === it.id;
+              const confirmedCard=confirmedCards.get(it.id);
+              const mediaKey=it.mediaKey??uploadCache.current.get(it.url);
+              const commentVersion=confirmedCard?.kind===it.kind &&
+                (mediaKey ? confirmedCard.mediaKey===mediaKey : !confirmedCard.mediaKey && confirmedCard.url===it.url)
+                  ? confirmedCard.version : undefined;
               const screenTile = chromeFrame && (compactEditor || isSelected || effectiveMediaKind(it) !== 'image')
                 ? { ...worldToScreen(itemWorldRect(it), cam), width: width * scale, height: height * scale }
                 : null;
@@ -2892,6 +2942,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
                 playbackSession={playbackSession}
                 displayWidth={width}
                 displayHeight={height}
+                commentLayer={moodComments.cardLayer({...it,version:hosted?commentVersion:undefined},true)}
                 spaceHeld={spaceHeld}
                 ctrlHeld={ctrlHeld}
                 isMoodboard={board === 'moodboard'}
@@ -3011,7 +3062,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
         size="md" className="sb-site-dialog sb-settings-window" data-glisse-refraction="off">
         <Modal.Header>
           <Modal.Title ref={focusSettingsTitle} className="sb-settings-title" tabIndex={-1}>Settings</Modal.Title>
-          <Modal.Close data-side="far" />
+          <Modal.Close data-side="far" data-tooltip="Close" />
         </Modal.Header>
         <Modal.Body>
           <WorkspaceSettingsContent role={settingsRole}
@@ -3038,12 +3089,16 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
         </Modal.Body>
         <Modal.Footer><Modal.Close>Done</Modal.Close></Modal.Footer>
       </Modal>}
-      {workspaceSharePrompt&&<Modal open title={'Share '+workspaceSharePrompt.name} size="md"
+      {workspaceSharePrompt&&<Modal open dismissible={!hostedBusy} size="md"
         className="sb-site-dialog" data-glisse-refraction="off"
         onOpenChange={visible=>{if(!visible&&!hostedBusy)setWorkspaceSharePrompt(null);}}
         footer={<><Button disabled={hostedBusy} onClick={()=>setWorkspaceSharePrompt(null)}>Cancel</Button>
           <Button variant="filled" disabled={hostedBusy} onClick={()=>void publishHostedReview()}>Create Review link</Button></>}>
-        <p className="sb-dialog-detail">Anyone with the key can review the saved Moodboard and Styleboard in this workspace and add approvals. Unsaved changes and other workspaces stay private.</p>
+        <Modal.Header>
+          <Modal.Title>{'Share '+workspaceSharePrompt.name}</Modal.Title>
+          <Modal.Close data-side="far" data-tooltip="Close" disabled={hostedBusy} />
+        </Modal.Header>
+        <p className="sb-dialog-detail">Anyone with the key can review the saved Moodboard and Styleboard in this workspace, approve references and post comments, including point comments on Moodboard cards. New comments will be visible to everyone with this link. Earlier discussions, unsaved changes and other workspaces stay private.</p>
         <label className="sb-share-review-option"><Checkbox checked={hostedSharePrivate}
           disabled={hostedBusy} onCheckedChange={setHostedSharePrivate}/> Include private originals</label>
       </Modal>}
@@ -3100,9 +3155,9 @@ const Tile = React.memo(function Tile({
   item, mediaScope, playbackSession, displayWidth, displayHeight, onDelete, onApprove, onMediaView, spaceHeld, ctrlHeld, isMoodboard,
   selected, swapTarget, compactEditor, inlineApproval, approvalX, approvalY,
   compactHud: detachedHud, videoScale, canResize, compactHudAnchor, compactHudHostRef, notify,
-  mediaAllowed, autoplayAllowed, localPreviewPool, mediaActive, onActiveMediaChange, onSelect, onStartResize, onStartSwap
+  mediaAllowed, autoplayAllowed, localPreviewPool, mediaActive, onActiveMediaChange, onSelect, onStartResize, onStartSwap, commentLayer
 }: {
-  item: SBItem; mediaScope?:string; playbackSession:PlaybackSession;
+  item: SBItem; mediaScope?:string; playbackSession:PlaybackSession; commentLayer?:React.ReactNode;
   displayWidth: number;
   displayHeight: number;
   onDelete: (id:string)=>void;
@@ -3403,7 +3458,9 @@ const Tile = React.memo(function Tile({
       tabIndex={0}
       aria-label={`${kind} tile`}
       onFocus={() => onSelect(item.id)}
-      onPointerDownCapture={event => { if (event.pointerType !== 'touch' && event.button === 0 && !spaceHeld && !ctrlHeld) onSelect(item.id); }}
+      onPointerDownCapture={event => {
+        if (commentLayer && (event.target as Element).closest('.sb-card-comments')) return;
+        if (event.pointerType !== 'touch' && event.button === 0 && !spaceHeld && !ctrlHeld) onSelect(item.id); }}
       aria-description={kind === 'image' ? undefined
         : compactEditor ? 'Double tap for the preview action.' : 'Press P for the preview action.'}
       onDoubleClick={event => {
@@ -3554,6 +3611,7 @@ const Tile = React.memo(function Tile({
         {resizeHandle('left', 'up')}{resizeHandle('right', 'up')}
         {resizeHandle('left', 'down')}{resizeHandle('right', 'down')}
       </>}
+      {commentLayer}
     </div>
   );
 });

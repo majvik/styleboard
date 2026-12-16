@@ -1,0 +1,37 @@
+/* One header contract for native Glisse modals. Keep the 48px scroll edge,
+   the glass material and the footer buttons independent of the icon size. */
+.lg-dialog.lg-modal .lg-modal-card > .lg-modal-bar.lg-sheet-bar {
+  grid-template-columns: minmax(0, 1fr) auto;
+  padding-inline: var(--sb-settings-inset, 20px);
+  column-gap: 10px;
+}
+.lg-modal .lg-modal-bar > .lg-sheet-title { grid-column: 1; min-inline-size: 0; }
+.lg-modal .lg-modal-bar > .lg-sheet-close { grid-column: -2; justify-self: end; }
+/* Static dialog names can receive scripted opening focus, never a Tab stop. */
+.lg-modal .lg-modal-bar > .lg-sheet-title[autofocus][tabindex="-1"] { outline: none; }
+
+/* An explicit leading action, never Glisse's automatic near-side X. */
+.lg-dialog.lg-modal .lg-modal-card > .lg-modal-bar.lg-sheet-bar:has(> .sb-modal-refresh) {
+  grid-template-columns: auto minmax(0, 1fr) auto;
+}
+.lg-modal .lg-modal-bar > .sb-modal-refresh { grid-column: 1; }
+.lg-modal .lg-modal-bar > .sb-modal-refresh + .lg-sheet-title { grid-column: 2; }
+
+.lg-modal .lg-modal-bar > :is(.lg-sheet-close, .sb-modal-refresh) {
+  --lg-control-size: 28px;
+  outline-offset: var(--sb-control-focus-offset, -2px);
+}
+.lg-modal .lg-modal-bar > :is(.lg-sheet-close, .sb-modal-refresh) > svg {
+  inline-size: 15px;
+  block-size: 15px;
+}
+
+/* ::after belongs to Glisse's press highlight. Extend only hit testing, not
+   the glass or the focus ring. The 44px target fits inside the 48px header. */
+@media (any-pointer: coarse) {
+  .lg-modal .lg-modal-bar > :is(.lg-sheet-close, .sb-modal-refresh)::before {
+    content: "";
+    position: absolute;
+    inset: -8px;
+  }
+}

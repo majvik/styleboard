@@ -280,6 +280,24 @@ export function createHostedReview({ query, now = Date.now, anchorId }: { query:
       const [row] = await run(checkLink,bound([hashedRead(readKey),scope,scope,now()]));
       return infoFrom(row);
     },
+    // For comments, the authenticated owner sees this workspace's history.
+    // Guests see only the live generation issued to their exact Review key.
+    // Return a SQL relation, not a preflight result: expiry, rotation, archive,
+    // anchor membership and deletion are checked at the actual read/write.
+    commentScope(workspaceId: string, access: {readKey:string} | {ownerUntil:number}) {
+      if (!anchorId || !validID(workspaceId, WORKSPACE_ID)) throw missing();
+      const guest = 'readKey' in access;
+      const clause = guest ? 'l.read_hash=?' : `?>${cutoff}`;
+      const proof = guest ? [hashedRead(access.readKey)] : [access.ownerUntil,now()];
+      return {
+        sql:`SELECT w.id, w.revision, w.snapshot, l.expires_at AS generation FROM ${hosted} w
+          LEFT JOIN ${table} l ON l.workspace_id=w.id AND l.read_hash IS NOT NULL
+            AND l.revoked_at IS NULL AND l.expires_at>${cutoff}
+          WHERE w.id=? AND ${clause} ${guard('w.id')}
+          ORDER BY l.expires_at DESC LIMIT 1`,
+        params:bound([now(),workspaceId,...proof]),
+      };
+    },
     // Use ONLY after a password-authenticated editor grant AND restrict the
     // editor's target row to this same workspaceId. This predicate is applied
     // in the same SQL statement as the editor's revision-checked mutation.

@@ -2,6 +2,8 @@ import { exportCardRefs,hostedExportOriginals } from './hosted-export-originals.
 import { createHash,createHmac,randomUUID,timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
 import { createHostedReview } from './hosted-review.ts';
+import { anchoredHostedComments } from './hosted-card-comments.mjs';
+import { hostedComments } from './hosted-comments.mjs';
 import { createHostedCatalog,memberGuard } from './hosted-catalog.mjs';
 
 export const HOSTED_BOARD_NAMES=['moodboard','styleboard'];
@@ -43,16 +45,16 @@ export function hostedConfiguration(env){
   if(url.protocol!=='https:'||url.origin!==origin||!dbIDPattern.test(workspaceId||'')||typeof secret!=='string'||secret.length<32||!password)return null;
   return {origin,workspaceId,secret,password};
 }
-async function body(request){
+async function body(request,limit=maxBody){
   if(request.headers.get('content-type')?.split(';',1)[0].trim().toLowerCase()!=='application/json'||
     (request.headers.has('content-encoding')&&request.headers.get('content-encoding')!=='identity'))throw invalid();
   const length=request.headers.get('content-length');
   if(length!==null&&!/^\d+$/.test(length))throw invalid();
-  if(length!==null&&Number(length)>maxBody)throw problem(413,'too_large');
+  if(length!==null&&Number(length)>limit)throw problem(413,'too_large');
   if(!request.body)throw invalid();
   const reader=request.body.getReader();let size=0;const chunks=[];
   try{
-    while(true){const read=await reader.read();if(read.done)break;size+=read.value.byteLength;if(size>maxBody){await reader.cancel();throw problem(413,'too_large');}chunks.push(read.value);}
+    while(true){const read=await reader.read();if(read.done)break;size+=read.value.byteLength;if(size>limit){await reader.cancel();throw problem(413,'too_large');}chunks.push(read.value);}
     const parsed=JSON.parse(Buffer.concat(chunks).toString('utf8'));
     if(!isObj(parsed))throw invalid();
     return parsed;
@@ -276,6 +278,23 @@ export function createHostedWorkspace({env,db,r2,r2ForWorkspace,now=nowSec}){
         }
         const workspace=ownerView(await loadWorkspace(db,{workspaceId:anchorId,anchorId}));
         return safeResponse({scope:'editor',workspace,expiresAt:(time+idle)*1000,serverTime:time*1000},200,headers);
+      }
+      if(op==='comments'||op==='review-comments'){
+        const guest=op==='review-comments';
+        if(guest&&!auth)throw gone();
+        if(!guest&&!haveSession)throw denied();
+        if(!guest&&request.headers.has('authorization'))throw problem(403,'forbidden');
+        const workspaceId=url.searchParams.get('workspace');
+        const selectors=['board','cardId','cardVersion','threadId'];
+        const keys=isGet?['op','workspace',...selectors]:['op','workspace'];
+        if(!dbIDPattern.test(workspaceId||'')||[...url.searchParams.keys()].some(k=>!keys.includes(k)||url.searchParams.getAll(k).length!==1))throw invalid();
+        const access=guest?{readKey:auth}:{ownerUntil:ownerExpiry*1000};
+        const input=isGet?undefined:await body(request,16_384);
+        const target=Object.fromEntries(selectors.filter(k=>url.searchParams.has(k)).map(k=>[k,url.searchParams.get(k)]));
+        const anchored=Object.keys(target).length>0||input?.board==='moodboard';
+        const params={db,review,workspaceId,access,input,target,now:now()*1000};
+        const service=anchored?anchoredHostedComments:hostedComments;
+        return safeResponse(await service(params),isGet?200:201);
       }
       if(op==='review-status'&&isGet){
         if(!auth)throw gone();

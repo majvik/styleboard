@@ -31,8 +31,8 @@ Loopback dev remains the existing stand-alone local editor.
      origin, GET, PUT and Content-Type. CORS is not authentication.
 2. Against the verified intended D1 only, apply the [full schema](sql/hosted-workspace.sql)
    for a new instance. An existing hosted instance must explicitly apply the
-   [additive catalog migration](sql/hosted-catalog.sql) before serving this
-   code. No migration runs on a request. The configured workspace ID anchors
+   [additive catalog migration](sql/hosted-catalog.sql) if not already present,
+   then [board comments](sql/hosted-comments.sql) and [Moodboard pin threads](sql/hosted-card-comments.sql) if not already present, before serving this code. No migration runs on a request. The configured workspace ID anchors
    that instance's owner catalog and remains a protected, default workspace.
    Provision its row in **sb_hosted_workspaces_v1** using that exact
    configured id, revision zero and a reviewed snapshot. The JSON object
@@ -93,7 +93,7 @@ server-side without affecting other workspaces. It cannot claw back files
 downloaded before revocation.
 
 Review can Approve existing cards in the linked workspace, undo its own
-unsaved approvals, and Save those approvals without a password. Writes
+unsaved approvals, and Save those approvals without a password. Review Save writes
 only add approvals; deleted or replaced cards are skipped and reported.
 A blocked action such as Reset prompts for the password but is never
 automatically run. The right WRITE_PASSWORD for **this deployment**
@@ -107,3 +107,29 @@ in Review or its gate and reveals nothing about other workspaces.
 New **#review=…** links support this flow. Older **#project=…** links remain
 read-only and never upgrade. Review can never use editor or catalog
 endpoints without a separate valid owner session.
+
+## Moodboard comments
+
+On **Moodboard**, turn on **Comments**, choose a point on a card, type or
+choose a display name, and post. A card can have multiple pins. Open a pin
+to read or reply to its own conversation; the relative position stays fixed
+on the card when it moves, resizes or is viewed at another zoom. Names are
+labels, not verified accounts. Only the server assigns Owner or Guest.
+Styleboard retains its existing board-level comment behavior.
+
+On localhost, Moodboard comments stay in the current browser and workspace,
+and are not published when an editor goes online. Hosted comments are stored
+separately in D1 when posted. They are not board edits, and do not require
+**Save**. Save a newly added card before pinning it on a hosted board.
+Removing a card or replacing its media hides old pins rather than attaching
+them to the replacement. Existing unanchored Moodboard comments are never
+assigned to cards or exposed to new Review recipients.
+
+A pin created without active sharing remains owner-only. Pins posted while
+the Review link is active are visible to the owner and anyone holding
+that link; do not post secrets. Stop sharing, archive or expiry closes guest
+access. A new link starts a new conversation and does not disclose prior
+threads or names. Owner replies to an earlier pin remain private; the
+interface never automatically resends after the audience changes. Permanent
+workspace deletion removes its comments. Demo and legacy project snapshot
+links have no shared comment access.

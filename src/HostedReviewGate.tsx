@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type FormEvent } from 'react';
 import { Button, Glass, Input, Modal, SegmentedControl } from 'glisse';
 import { Check, ExternalLink, Image, LockKeyhole, RotateCcw, Undo2 } from 'lucide-react';
+import { useMoodboardComments } from './MoodboardComments';
+import type { Scope as CommentScope } from './comment-anchors';
+import { WorkspaceComments } from './WorkspaceComments';
 import { EditorTooltips } from './EditorTooltips';
 import { compactEditorMatches, subscribeCompactEditor, subscribeTabletEditor, tabletEditorMatches } from './compact-editor';
 import { CompactBoardControls, CompactButton } from './CompactBoardControls';
@@ -24,7 +27,7 @@ type SaveResult = { revision: number; approved: ReviewCardRef[]; alreadyApproved
 type Editor = { scope: 'editor'; workspaceId: string };
 type Props = {
   readKey: string | null;
-  request: (action: 'review-status' | 'review-read' | 'review-save' | 'review-unlock', payload?: unknown, readKey?: string) => Promise<unknown>;
+  request: (action: 'review-status' | 'review-read' | 'review-save' | 'review-unlock' | 'review-comments', payload?: unknown, readKey?: string, workspaceId?: string, scope?:CommentScope) => Promise<unknown>;
 };
 
 const boards = ['moodboard', 'styleboard'] as const;
@@ -139,6 +142,10 @@ function ScopedReview({ readKey, request }: Props) {
     session.current++;
     setGate('closed'); setReview(undefined); setPending([]); setPassword(''); setPrompt(false); setError('');
   }, []);
+  const moodComments=useMoodboardComments({
+    enabled:gate==='ready'&&!!review&&!!readKey&&board==='moodboard',mode:'guest',onRevoked:close,
+    request:(scope,draft)=>request('review-comments',draft,readKey??undefined,review?.workspaceId,draft?undefined:scope),
+  });
   useEffect(() => {
     if (!readKey || !matchKey.test(readKey)) { close(); return; }
     const id = ++session.current;
@@ -263,7 +270,7 @@ function ScopedReview({ readKey, request }: Props) {
     if (!review || prompt) return;
     const key = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing || (e.target as HTMLElement | null)?.closest?.(
-        'input,textarea,select,dialog,[contenteditable]:not([contenteditable="false"])')) return;
+        '.sb-card-comments,input,textarea,select,dialog,[contenteditable]:not([contenteditable="false"])')) return;
       const command = e.metaKey || e.ctrlKey;
       const letter = e.key.toLowerCase();
       if (command && letter === 's') { e.preventDefault(); if (!e.repeat) void perform('review-save'); return; }
@@ -312,7 +319,7 @@ function ScopedReview({ readKey, request }: Props) {
             : gate === 'retry' ? <><p className="sb-access-error" role="alert">Could not verify this link.</p><Button variant="filled" onClick={() => {
               setGate('checking'); setAttempt(previous => previous + 1);
             }}>Try again</Button></>
-            : <><p className="sb-access-detail">Use the site’s password to open the editor, or choose Review to approve references in this shared workspace.</p>{form}</>}
+            : <><p className="sb-access-detail">Use the site’s password to open the editor, or choose Review to comment and approve references in this shared workspace.</p>{form}</>}
         </Glass>
       </div>
     </main>;
@@ -346,6 +353,11 @@ function ScopedReview({ readKey, request }: Props) {
       <p role="status">{notice || (pending.length ? pending.length + ' pending · Save to share your approvals.' : 'Review · Select a checkmark to approve.')}</p>
       {error && !prompt && <p className="sb-review-error" role="alert">{error}</p>}
       {external && <p>Opening external media may reveal your IP to its host.</p>}
+      {moodComments.launcher}
+      {moodComments.notice}
+      {moodComments.dialog}
+      {board==='styleboard' && readKey && <WorkspaceComments key={board} board={board} mode="guest" onRevoked={close}
+        request={draft => request('review-comments', draft, readKey, review.workspaceId)} />}
     </div>
     <section className={'sb-review-cards sb-review-' + board} aria-label={board === 'moodboard' ? 'Moodboard' : 'Styleboard'}>
       {!sheet.items.length && <p className="sb-review-empty">No references on this board.</p>}
@@ -362,6 +374,7 @@ function ScopedReview({ readKey, request }: Props) {
             allowPrivate={review.includePrivateMedia === true} onRefresh={() => void perform('review-read')} />
           {compact ? <CompactButton {...approve} icon={icon} tint={approve['aria-pressed'] ? 'var(--lg-on)' : undefined}/>
             : <Button {...approve} icon={icon} tint={approve['aria-pressed'] ? 'var(--lg-on)' : undefined}/>}
+          {moodComments.cardLayer(card)}
         </article>;
       })}
     </section>
@@ -372,7 +385,11 @@ function ScopedReview({ readKey, request }: Props) {
     {/* Mount this form only when open. No idle rehearse pass, and no marked
         backdrop in the active review canvas for the modal to filter. */}
     {prompt && <Modal open onOpenChange={open => { if (!open) dismiss(); }}
-      title="Editor access required" size="md" className="sb-review-dialog">
+      dismissible={!busy} size="md" className="sb-review-dialog">
+      <Modal.Header>
+        <Modal.Title>Editor access required</Modal.Title>
+        <Modal.Close data-side="far" data-tooltip="Close" disabled={busy} />
+      </Modal.Header>
       <p className="sb-dialog-detail">This tool is for editors. Your unsaved approvals will be kept.</p>
       {form}
     </Modal>}

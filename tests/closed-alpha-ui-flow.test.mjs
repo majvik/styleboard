@@ -283,6 +283,8 @@ test('the same Review draft crosses desktop, tablet and phone without exposing a
     react:h.react,'./EditorTooltips':{EditorTooltips:()=>null},
     './compact-editor':{compactEditorMatches:()=>screen.compact,tabletEditorMatches:()=>screen.tablet,
       subscribeCompactEditor:()=>()=>{},subscribeTabletEditor:()=>()=>{}},
+    './MoodboardComments':{useMoodboardComments:()=>({cardLayer:()=>null})},
+    './WorkspaceComments':{WorkspaceComments:()=>null},
     './CompactBoardControls':compact,
     './hosted-review-handoff':{navigateReviewToEditor:()=>assert.fail('no password was submitted'),HostedReviewHandoffError:Error},
     './project-share':{publicShareMediaUrl:()=>null},

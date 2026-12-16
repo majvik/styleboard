@@ -1,0 +1,8 @@
+/* A latched mode, not the momentary Glisse press. Keep the existing button
+   material and keyboard ring; the three-dot glyph also works without color. */
+.sb-moodboard-comment-toggle.lg-button[aria-pressed="true"] {
+  /* Same light blue glass as Board storage’s Back to board action. */
+  --lg-field-glass: color-mix(in srgb, #85c5ff 16%, transparent);
+  --lg-field-glass-active: color-mix(in srgb, #85c5ff 24%, transparent);
+  color: #c4e3ff;
+}

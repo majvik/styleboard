@@ -66,7 +66,7 @@ export function ProjectShareDialog({ projectName, draft, current, onPublish, onR
     finally { pending.current = false; setBusy(false); }
   }
   return <Modal open onOpenChange={visible => { if (!visible && !pending.current) onClose(); }}
-    className="sb-site-dialog sb-project-share-dialog" data-glisse-refraction="off" title="Project link" size="md"
+    className="sb-site-dialog sb-project-share-dialog" data-glisse-refraction="off" dismissible={!busy} size="md"
     footer={<>
       <Button disabled={busy} onClick={onClose}>Close</Button>
       {!!draft && !current && !revoked && <Button variant="filled" disabled={busy} loading={busy} onClick={() => void publish()}>
@@ -76,6 +76,10 @@ export function ProjectShareDialog({ projectName, draft, current, onPublish, onR
         ? <Button destructive disabled={busy} loading={busy} onClick={() => void revoke()}>Revoke link</Button>
         : <Button disabled={busy} onClick={() => void copy(current)}>Copy link</Button>)}
     </>}>
+    <Modal.Header>
+      <Modal.Title>Project link</Modal.Title>
+      <Modal.Close data-side="far" data-tooltip="Close" disabled={busy} />
+    </Modal.Header>
     <strong>{projectName}</strong>
     {!current && draft && !revoked && <>
       <p className="sb-dialog-detail">Anyone with the link can see a read-only snapshot of {draft.workspaces}

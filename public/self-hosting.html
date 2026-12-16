@@ -93,8 +93,9 @@ SELECT id, revision FROM sb_hosted_workspaces_v1 WHERE id = 'studio';</code></pr
       <p>Expect one row at revision 0. <strong>Existing database?</strong> Do not seed, replace rows or change the assigned ID.
         Back up D1 and R2 first. Review <code>docs/hosted-workspace.md</code> in your exact revision for required
         migrations and get the owner's approval before applying any. Existing hosted instances must have
-        the additive catalog migration (<code>docs/sql/hosted-catalog.sql</code>) before serving this revision.
-        Deploying code does not perform that migration.</p>
+        the additive catalog migration (<code>docs/sql/hosted-catalog.sql</code>) and then the comments migrations
+        (<code>docs/sql/hosted-comments.sql</code>, <code>docs/sql/hosted-card-comments.sql</code>) before serving this revision.
+        Deploying code does not perform migrations.</p>
       <h3>R2: private image and video originals</h3>
       <p>Create a dedicated private bucket in the same account. Keep public access off. Create
         <a href="https://developers.cloudflare.com/r2/api/tokens/">R2 Object Read &amp; Write credentials</a>
@@ -148,6 +149,10 @@ SELECT id, revision FROM sb_hosted_workspaces_v1 WHERE id = 'studio';</code></pr
         <li>Try <strong>Access demo</strong>. It saves on this device only. Reopen the site and use <strong>Open project</strong> with your password.</li>
         <li>In an isolated test workspace, add a small test image and a URL, edit both boards and click <strong>Save</strong>.
           In another fresh profile, sign in and check the boards, original image and approval marks. A cached draft is not proof of a cloud save.</li>
+        <li>On a saved test Moodboard card, pin an owner comment before sharing. Open a new Review link in a separate
+          signed-out profile. Check that the private pin is absent, create two pins on the same card and reply to one.
+          On the owner side, check that the reply belongs only to its pin. Stop sharing; the old link must no longer
+          open or post. A new link starts a new discussion.</li>
         <li>Keep separate backups of D1 and private R2 originals. The project ZIP is not a complete hosted media backup.
           The Approved media ZIP is an export, not a restorable project.</li>
       </ol>

@@ -110,7 +110,7 @@ export function useVisibleTiles<T extends TileMediaBounds>(
       previous?.options.sceneKey === options.sceneKey ? previousAutoplay.current : undefined);
     return { ...next, detailIds, plan, options };
   }, [index, indexIsCurrent, options, getMediaKind, cell, viewport, selectedId, activeMediaId, displayEdge]);
-  const pressure = useMediaPressure(scene?.plan?.hasDemand ?? false);
+  const pressure = useMediaPressure(scene?.plan?.hasDemand ?? false, sceneKey === 'moodboard');
   const budget = useMemo(() => scene?.plan?.allocate(pressure.level), [scene, pressure.level]);
   useLayoutEffect(() => {
     if (scene && indexIsCurrent) {

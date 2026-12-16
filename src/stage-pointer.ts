@@ -19,8 +19,13 @@ export function isStageVideo(target: EventTarget | null) {
   return Boolean(nearestElement(target)?.closest('.sb-tile video'));
 }
 
+export function isStageComment(target: EventTarget | null) {
+  return Boolean(nearestElement(target)?.closest('.sb-card-comments'));
+}
+
 export function wantsStagePan(event: Pick<PointerEvent, 'button' | 'ctrlKey' | 'pointerType' | 'target'>, spaceHeld: boolean) {
   if (event.pointerType === 'touch' || nearestElement(event.target)?.closest('.sb-compact-tile-hud')) return false;
+  if (isStageComment(event.target)) return event.button===1 || (event.button===0 && (spaceHeld || event.ctrlKey));
   if (event.button === 0 && spaceHeld && isStageVideo(event.target)) return true;
   // Middle-button pan remains deliberate even above a control.
   return event.button === 1 || (event.button === 0 && !isStageControl(event.target) && (spaceHeld || event.ctrlKey));

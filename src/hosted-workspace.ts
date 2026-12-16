@@ -1,3 +1,4 @@
+import type { Scope as CommentScope } from './comment-anchors';
 import type { ProjectCatalog,Workspace } from './projects';
 import { isLocalFrame,isPlaybackBlob,isPlaybackDigest,playbackDigest,playbackFields,type PlaybackState } from './media-playback.ts';
 export { playbackFields } from './media-playback.ts';
@@ -40,11 +41,13 @@ export async function withHostedDeadline<T>(run:(signal:AbortSignal)=>Promise<T>
     })]);
   }finally{clearTimeout(timer);}
 }
-export async function hostedRequest<T=unknown>(action:string,payload?:unknown,readKey?:string,workspaceId?:string):Promise<T> {
+export async function hostedRequest<T=unknown>(action:string,payload?:unknown,readKey?:string,workspaceId?:string,commentScope?:CommentScope):Promise<T> {
   const scoped=workspaceId!==undefined?encodeURIComponent(workspaceId):'';
   if(workspaceId!==undefined&&!ownerID.test(workspaceId))throw new HostedRequestError('invalid_scope',400);
+  const commentParams=commentScope
+    ? '&'+new URLSearchParams(Object.entries(commentScope).filter((entry):entry is [string,string]=>typeof entry[1]==='string')).toString() : '';
   return withHostedDeadline(async signal=>{
-    const response=await fetch(API+'?op='+encodeURIComponent(action)+(scoped?'&workspace='+scoped:''),{
+    const response=await fetch(API+'?op='+encodeURIComponent(action)+(scoped?'&workspace='+scoped:'')+commentParams,{
       method:payload===undefined?'GET':'POST',credentials:'same-origin',cache:'no-store',redirect:'error',referrerPolicy:'no-referrer',signal,
       ...(payload===undefined?{}:{body:JSON.stringify(payload)}),
       headers:{...(payload===undefined?{}:{'Content-Type':'application/json'}),...(readKey?{Authorization:'Bearer '+readKey}:{})},

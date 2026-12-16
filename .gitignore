@@ -10,3 +10,6 @@ dist/
 
 # Local TypeScript build metadata
 *.tsbuildinfo
+
+# Local handoff documentation
+/docs/mcp-desktop-patch-and-cloudflare.md
