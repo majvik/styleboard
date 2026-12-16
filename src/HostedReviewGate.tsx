@@ -143,7 +143,7 @@ function ScopedReview({ readKey, request }: Props) {
     setGate('closed'); setReview(undefined); setPending([]); setPassword(''); setPrompt(false); setError('');
   }, []);
   const moodComments=useMoodboardComments({
-    enabled:gate==='ready'&&!!review&&!!readKey&&board==='moodboard',mode:'guest',onRevoked:close,
+    enabled:gate==='ready'&&!!review&&!!readKey&&board==='moodboard',mode:'guest',onRevoked:close,guestProofScope:review?.workspaceId,
     request:(scope,draft)=>request('review-comments',draft,readKey??undefined,review?.workspaceId,draft?undefined:scope),
   });
   useEffect(() => {

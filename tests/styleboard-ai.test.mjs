@@ -53,7 +53,7 @@ function fixture(t) {
   };
   const deps = { db, env, fetch, now: () => now };
   const event = (op, body, search = '', changes = {}) => ({
-    rawUrl: origin + '/api?op=' + op + search, httpMethod: ['design-callback', 'design-status'].includes(op) ? 'GET' : 'POST',
+    rawUrl: origin + '/api?op=' + op + search, httpMethod: ['design-callback', 'design-status','design-tags-status'].includes(op) ? 'GET' : 'POST',
     headers: { origin, 'content-type': 'application/json', cookie: [...jar].map(x => x.join('=')).join('; ') },
     body: body && JSON.stringify(body), ...changes,
   });
@@ -173,4 +173,65 @@ test('preview selection is bounded across the entire ordered approved archive, n
   assert.equal(result.available, 60);
   assert.equal(result.previews[0].id, 'R001');
   assert.equal(result.previews.at(-1).id, 'R060');
+});
+
+test('OpenRouter tags: explicit consent, sealed PKCE visitor, independent lease/limits, strict known image IDs', async t => {
+  const x = fixture(t);
+  const generate = previews => x.call('design-tags',{consent:true,previews:previews??[preview]});
+  assert.equal((await generate()).data.state,'connect');
+  assert.equal(x.calls.length,0);
+  await x.connect();
+  assert.equal((await x.call('design-tags-status')).data.state,'ready');
+  assert.equal((await x.call('design-tags',{previews:[preview]})).result.statusCode,400);
+  assert.equal((await generate([{...preview,path:'media/001-video.mp4'}])).result.statusCode,400);
+  assert.equal((await generate(Array.from({length:25},()=>preview))).result.statusCode,400);
+  assert.equal((await generate([{...preview,data:'https://example.test/secret.jpg'}])).result.statusCode,400);
+  assert.equal((await generate([preview,preview])).result.statusCode,400);
+  assert.equal(x.api.count,0);
+  x.api.source={R001:['Nature','Cool']};
+  let unlock;
+  x.api.gate = new Promise(done=>{unlock=done;});
+  const first=generate();
+  for(let i=0;i<50&&!x.api.count;i++)await new Promise(done=>setImmediate(done));
+  assert.equal((await generate()).data.state,'busy');
+  assert.equal((await x.call('design-status')).data.state,'ready');
+  unlock();
+  assert.deepEqual((await first).data,{state:'generated',tags:x.api.source});
+  x.api.source=suggestion;
+  assert.equal((await x.generate()).data.state,'generated');
+  assert.equal((await x.call('design-status')).data.state,'daily');
+  x.api.source={R001:['Minimal']};
+  assert.equal((await generate()).data.state,'generated');
+  assert.equal((await x.call('design-status')).data.state,'daily');
+  assert.equal((await x.call('design-tags-status')).data.state,'ready');
+});
+
+test('OpenRouter tags: paid metadata/cost, malformed output, extra IDs, provider rate cooldown fail closed', async t => {
+  const x=fixture(t);
+  await x.connect();
+  x.advance(86400);
+  const generate=async()=> (await x.call('design-tags',{consent:true,previews:[preview]})).data;
+  x.api.pricing='0.1';
+  x.api.source={R001:['Architecture']};
+  assert.equal((await generate()).state,'unavailable');
+  assert.equal(x.api.count,0);
+  x.api.pricing='0';
+  x.api.deliveredCost=0.25;
+  assert.equal((await generate()).state,'unavailable');
+  x.api.deliveredCost=0;
+  for (const bad of [null, {R001:'ABC'}, {R001:['<b>']},{R001:['Unknown']},{R002:['Minimal']},
+    {R001:[],R002:['Editorial']},{R001:['Cool'],R002:['Warm']},{R001:['Dark','Warm','Playful','Cool','Textured']}]) {
+    x.api.source=bad;
+    assert.equal((await generate()).state,'unavailable');
+  }
+  x.api.rate=true;
+  assert.equal((await generate()).state,'rate');
+  const before=x.api.count;
+  assert.equal((await generate()).state,'rate');
+  assert.equal(x.api.count,before);
+  assert.equal((await x.call('design-status')).data.state,'ready');
+  x.advance(61_000);
+  x.api.rate=false;
+  x.api.source={R001:['Cool']};
+  assert.deepEqual((await generate()).tags,x.api.source);
 });

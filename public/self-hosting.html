@@ -94,7 +94,8 @@ SELECT id, revision FROM sb_hosted_workspaces_v1 WHERE id = 'studio';</code></pr
         Back up D1 and R2 first. Review <code>docs/hosted-workspace.md</code> in your exact revision for required
         migrations and get the owner's approval before applying any. Existing hosted instances must have
         the additive catalog migration (<code>docs/sql/hosted-catalog.sql</code>) and then the comments migrations
-        (<code>docs/sql/hosted-comments.sql</code>, <code>docs/sql/hosted-card-comments.sql</code>) before serving this revision.
+        (<code>docs/sql/hosted-comments.sql</code>, <code>docs/sql/hosted-card-comments.sql</code>, then
+        <code>docs/sql/hosted-card-comment-removals.sql</code>) before serving this revision. Apply only migrations missing from the database.
         Deploying code does not perform migrations.</p>
       <h3>R2: private image and video originals</h3>
       <p>Create a dedicated private bucket in the same account. Keep public access off. Create

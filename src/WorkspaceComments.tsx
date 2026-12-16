@@ -1,9 +1,9 @@
 import { createPortal } from 'react-dom';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Button, Combobox, Glass, Modal } from 'glisse';
-import { MessageCircle, RefreshCw } from 'lucide-react';
+import { MessageCircle, RefreshCw, Trash2 } from 'lucide-react';
 import { postedComment, readCommentPage, type CommentDraft, type CommentMode, type CommentPage } from './workspace-comments';
-import { postedAnchor, readThread, type Anchor, type AnchorDraft, type AnchorPost, type Scope } from './comment-anchors';
+import { commentDeleteKey, postedAnchor, readThread, type Anchor, type AnchorDraft, type AnchorPost, type DeleteReceipt, type Scope } from './comment-anchors';
 import './workspace-comments.css';
 
 type Props = {
@@ -26,14 +26,20 @@ export function WorkspaceComments(props: Props) {
 }
 
 export function Discussion({ mode, board, request, onRevoked, onClose, scope, placement, title='Comments', readOnly,
-  initialAuthor='', knownNames=[], onPosted }: Omit<Props,'request'> & {request:(draft?:AnchorDraft|CommentDraft)=>Promise<unknown>;
+  initialAuthor='', knownNames=[], onPosted, deletion }: Omit<Props,'request'> & {request:(draft?:AnchorDraft|CommentDraft)=>Promise<unknown>;
     onClose:()=>void; scope?:Scope; placement?:Anchor; title?:string; readOnly?:boolean; initialAuthor?:string;
-    knownNames?:string[]; onPosted?:(value:AnchorPost)=>void }) {
+    knownNames?:string[]; onPosted?:(value:AnchorPost,deleteKey:string|undefined,expiresAt:number|null)=>void;
+    deletion?:{canDelete:(id:string)=>boolean;execute:(id:string)=>Promise<DeleteReceipt>} }) {
   const [page, setPage] = useState<CommentPage>();
   const [author, setAuthor] = useState(initialAuthor);
   const [text, setText] = useState('');
   const [error, setError] = useState('');
-  const [busy, setBusy] = useState<'loading' | 'posting' | null>('loading');
+  const [busy, setBusy] = useState<'loading' | 'posting' | 'deleting' | null>('loading');
+  const [confirm, setConfirm] = useState<string>();
+  const [notice,setNotice] = useState('');
+  const titleRef = useRef<HTMLHeadingElement|null>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
+  const restoreFocus = useRef<HTMLButtonElement | null>(null);
   const list = useRef<HTMLOListElement>(null);
   const epoch = useRef(0);
   const running = useRef(false);
@@ -43,14 +49,14 @@ export function Discussion({ mode, board, request, onRevoked, onClose, scope, pl
     running.current = true;
     const id = ++epoch.current;
     setBusy(draft ? 'posting' : 'loading');
-    setError('');
+    setError('');setNotice('');
     try {
       const result = await request(draft);
       if (epoch.current !== id) return;
       if (draft && page) {
         const pin = 'cardId' in draft ? postedAnchor(result,mode,draft) : undefined;
         const row = pin ?? postedComment(result, mode, draft);
-        if(pin)onPosted?.(pin);
+        if(pin)onPosted?.(pin,commentDeleteKey(result),draft.shareExpiresAt);
         setPage({ ...page, comments: [...page.comments, row].slice(-200) });
         setText('');
         setAuthor(row.author);
@@ -72,6 +78,41 @@ export function Discussion({ mode, board, request, onRevoked, onClose, scope, pl
         : 'Comments unavailable. Try refreshing.');
     } finally {
       if (epoch.current === id) { running.current = false; setBusy(null); }
+    }
+  }
+
+  function askDelete(id:string, from:HTMLButtonElement) {
+    restoreFocus.current=from;
+    setConfirm(id);setError('');setNotice('');
+    requestAnimationFrame(()=>cancelRef.current?.focus({preventScroll:true}));
+  }
+  function stopDelete() {
+    const target=restoreFocus.current;
+    setConfirm(undefined);
+    requestAnimationFrame(()=>(target?.isConnected?target:titleRef.current)?.focus({preventScroll:true}));
+  }
+  async function confirmDelete(id:string) {
+    if(running.current || !deletion?.canDelete(id) || confirm!==id) return;
+    running.current=true;
+    const token=++epoch.current;
+    setBusy('deleting');setError('');
+    try {
+      const result=await deletion.execute(id);
+      if(epoch.current!==token)return;
+      if(result.threadRemoved){onClose();return;}
+      setPage(old=>old&&({...old,comments:old.comments.filter(item=>item.id!==id)}));
+      setConfirm(undefined);setNotice('Comment deleted.');
+      requestAnimationFrame(()=>titleRef.current?.focus({preventScroll:true}));
+    }catch(error){
+      if(epoch.current!==token)return;
+      const {status, code}=(error??{}) as {status?:number;code?:string};
+      if(mode==='guest' && code!=='comment_delete_denied' && [401,403,404,410].includes(status??0)) { onRevoked?.();return; }
+      stopDelete();
+      setError(code==='comment_delete_denied'?'You can only delete your own comments on this device.'
+        :status===409?'This comment changed. Refresh the thread before trying again.'
+          :'Deletion not confirmed. Refresh the thread to check.');
+    }finally{
+      if(epoch.current===token){running.current=false;setBusy(null);}
     }
   }
 
@@ -98,6 +139,7 @@ export function Discussion({ mode, board, request, onRevoked, onClose, scope, pl
   const names = new Set([...knownNames,...recent.map(row => row.author)]);
   if (author) names.add(author);
   const local = mode === 'local';
+  const anchoredMoodboard = scope?.board === 'moodboard';
   const audience = local ? 'Local · Only in this browser.'
     : page?.shareExpiresAt ? 'Visible to everyone with the current Review link.' : 'Only you can see new comments.';
   return <Modal open className="sb-site-dialog sb-comments" data-glisse-refraction="off" size="lg"
@@ -105,7 +147,7 @@ export function Discussion({ mode, board, request, onRevoked, onClose, scope, pl
     <Modal.Header>
       <Button className="sb-modal-refresh" type="button" aria-label="Refresh comments" data-tooltip="Refresh comments"
         icon={<RefreshCw size={15} aria-hidden="true" />} disabled={!!busy} onClick={() => void run()} />
-      <Modal.Title tabIndex={-1} ref={title => title?.setAttribute('autofocus', '')}>{title}</Modal.Title>
+      <Modal.Title tabIndex={-1} ref={node => { titleRef.current=node;node?.setAttribute('autofocus',''); }}>{title}</Modal.Title>
       <Modal.Close data-side="far" data-tooltip="Close" />
     </Modal.Header>
     <div className="sb-comments-content" aria-busy={!!busy}>
@@ -114,6 +156,8 @@ export function Discussion({ mode, board, request, onRevoked, onClose, scope, pl
           : page && <span>{audience}</span>}</p>
       {busy === 'loading' && <p role="status">Loading comments…</p>}
       {error && <p role="alert" className="sb-project-share-error">{error}</p>}
+      {busy==='deleting' && <p role="status">Deleting…</p>}
+      {notice && <p role="status">{notice}</p>}
       {page && <>
         {recent.length === 200 && <p role="status">{local
           ? 'Local limit reached: 200 comments per workspace.'
@@ -124,8 +168,19 @@ export function Discussion({ mode, board, request, onRevoked, onClose, scope, pl
               <div><strong><bdi>{row.author}</bdi></strong>
                 {!local && <span>{row.role === 'owner' ? 'Owner' : 'Guest'}{!row.shared && ' · Private'}</span>}
                 <time dateTime={new Date(row.createdAt).toISOString()}>{new Date(row.createdAt).toLocaleString(undefined,
-                  { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}</time></div>
+                  { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}</time>
+                {deletion?.canDelete(row.id) && <button type="button" className="sb-comment-delete"
+                  aria-label="Delete comment" disabled={!!busy || confirm===row.id}
+                  onClick={event=>askDelete(row.id,event.currentTarget)}>
+                  <Trash2 size={14} aria-hidden="true" focusable="false"/>
+                </button>}
+              </div>
               <p dir="auto">{row.text}</p>
+              {confirm===row.id && <div role="group" aria-label="Confirm comment deletion" className="sb-comment-delete-check">
+                <span>Delete this comment?</span>
+                <Button ref={cancelRef} type="button" size="sm" disabled={!!busy} onClick={stopDelete}>Cancel</Button>
+                <Button type="button" size="sm" tint="#ff716c" disabled={!!busy} onClick={()=>void confirmDelete(row.id)}>Delete</Button>
+              </div>}
             </li>)}
           </ol>}
         {!readOnly && <form className="sb-dialog-form sb-comments-form" onSubmit={post}>
@@ -138,7 +193,9 @@ export function Discussion({ mode, board, request, onRevoked, onClose, scope, pl
               value={text} onChange={event => setText(event.currentTarget.value)} disabled={!!busy} />
           </Glass>
           <div className="sb-comments-actions"><small>{text.length} / 2000</small>
-            <Button type="submit" variant="filled" disabled={!canPost}>
+            <Button type="submit" variant={anchoredMoodboard ? 'glass' : 'filled'}
+              className={anchoredMoodboard ? 'sb-moodboard-comment-submit' : undefined}
+              tint={anchoredMoodboard ? '#85c5ff' : undefined} disabled={!canPost}>
               {busy === 'posting' ? 'Posting…' : 'Post comment'}
             </Button>
           </div>

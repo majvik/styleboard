@@ -1,3 +1,4 @@
+import {insertStyleboard} from '../src/styleboard-masonry.ts';
 import {playbackFields} from '../src/media-playback.ts';
 import * as HOSTED from '../src/hosted-workspace.ts';
 import test from 'node:test';
@@ -42,10 +43,10 @@ test('99 parent cards plus competing files only decode/store one; another board 
     crypto:{randomUUID:()=> 'fresh-blob'}, URL:{createObjectURL:()=> 'blob:fixture',revokeObjectURL(){}},
     probeLocalDimensions:async()=>{calls.decode++;return size.promise;}, cellsFromPxNoCrop:()=>({gw:4,gh:3}),
     idbPutBlob:async()=>{calls.put++;return staged.promise;},idbRemoveStagedMedia:async ids=>calls.remove.push(...ids),
-    placeStyleboardTile:()=>({gx:8,gy:8}),reflowMoodboard:cards=>cards,setSelectedId(){},showToast(){},
+    insertStyleboard,styleReveal:{current:null},setStyleDetail(){},reflowMoodboard:cards=>cards,setSelectedId(){},showToast(){},
     setItemsUndo:fn=>{itemsRef.current=fn(itemsRef.current);},
   };
-  const source=app.slice(app.indexOf('  function beginBoardAdd()'),app.indexOf('  // ——— репакет'));
+  const source=app.slice(app.indexOf('  function beginBoardAdd()'),app.indexOf('  function shuffleFill()'));
   const add=runInNewContext(compile(source+'\naddMediaBlob;'),ctx);
   const file=new Blob(['fixture'],{type:'image/png'});
   const preparing=add(file);

@@ -292,7 +292,7 @@ export function createHostedWorkspace({env,db,r2,r2ForWorkspace,now=nowSec}){
         const input=isGet?undefined:await body(request,16_384);
         const target=Object.fromEntries(selectors.filter(k=>url.searchParams.has(k)).map(k=>[k,url.searchParams.get(k)]));
         const anchored=Object.keys(target).length>0||input?.board==='moodboard';
-        const params={db,review,workspaceId,access,input,target,now:now()*1000};
+        const params={db,review,workspaceId,access,input,target,now:now()*1000,secret:config.secret};
         const service=anchored?anchoredHostedComments:hostedComments;
         return safeResponse(await service(params),isGet?200:201);
       }

@@ -11,7 +11,8 @@ import { HostedReviewGate } from './HostedReviewGate';
 import { HOSTED_BOARDS,UNAVAILABLE_PROJECT_MEDIA,authorizedHostedSelection,buildHostedSave,checkHostedWorkspace,hostedBackupReferences,hostedSaveAcknowledged,hostedRequest,hostedUpload,HostedRequestError,localAuthoringHost,makeHostedDraft,makeHostedReviewUrl,readHostedReviewRoute,scopedStorage,type HostedCatalogAction,type HostedCatalogReply,type HostedEditorState,type HostedOwnerState,type HostedReviewRecord,type HostedWorkspace,type VolatileHostedRecovery,type WorkspaceStorage } from './hosted-workspace';
 import {blankEditorPanelHit,listenForOutsidePanelTap} from './outside-panel-dismiss';
 import {WorkspaceSettingsContent,focusSettingsTitle,workspaceSettingsRole,workspaceSettingsAllowsAi} from './WorkspaceSettingsContent';
-import { placeStyleboardTile, placeTile } from './placement';
+import { expandStyleboard, insertStyleboard, scrollStyleboardDetail, styleboardDetailCamera, styleboardMasonry } from './styleboard-masonry';
+import { useStyleboardTags } from './StyleboardTags';
 import { boardDropPoint, INTERNAL_BOARD_DRAG, isBoardTransfer, readBoardDrop } from './artboard-drop';
 import { PROJECT_CATALOG_KEY, PROJECT_TOMBSTONE_PREFIX, SHARED_PROJECT, WORKSPACE_VIEW_KEY, hasOpenWorkspace, loadProjectCatalog, loadWorkspaceView, newProjectId, newWorkspaceId, projectStorageKey,
   recordProjectAction, saveProjectValue, withProjectCatalogLock, type ProjectAction, type ProjectCatalog, type WorkspaceView } from './projects';
@@ -34,7 +35,7 @@ import { LARGE_MOODBOARD_THRESHOLD, layoutLargeMoodboard, partitionMoodboardShuf
 import { useVisibleTiles } from './useVisibleTiles';
 import { ViewportOverview } from './ViewportOverview';
 import { screenToWorld, worldToScreen, zoomAtScreenPoint } from './viewport-engine';
-import { computeResizeDraft, type Dir } from './resize';
+import { computeResizeDraft } from './resize';
 import { isStageControl, isStageVideo, isStageComment, wantsStagePan } from './stage-pointer';
 import { compactEditorMatches, placeCompactApproval, subscribeCompactEditor, subscribeTabletEditor, tabletEditorMatches } from './compact-editor';
 import { CompactBoardControls, CompactButton } from './CompactBoardControls';
@@ -302,23 +303,6 @@ type StageEdit = StageResize
 type StageTouch =
   | { kind: 'pan'; start: StagePoint; camera: BoardCamera }
   | { kind: 'pinch'; world: StagePoint; distance: number; camera: BoardCamera };
-
-
-function getBBoxTight(items: SBItem[]) {
-  if (!items.length) return null as any;
-  let minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity;
-  for (const it of items) {
-    const x1 = it.gx;
-    const y1 = it.gy;
-    const x2 = it.gx + it.gw - 1;
-    const y2 = it.gy + it.gh - 1;
-    if (x1<minX) minX=x1;
-    if (y1<minY) minY=y1;
-    if (x2>maxX) maxX=x2;
-    if (y2>maxY) maxY=y2;
-  }
-  return { minX, minY, maxX, maxY };
-}
 
 
 // --- utils ---
@@ -722,32 +706,6 @@ function shuffleMoodboard(prev: SBItem[], canvas: CanvasSize, intensity: number)
   return shuffleMoodboardToFill(prev, columns, rows, intensity, partitionMoodboardShuffleSlots);
 }
 
-function growTileEdge(items: SBItem[], tile: SBItem, direction: Dir, bounds: { minX: number; minY: number; maxX: number; maxY: number }) {
-  const horizontal = direction === 'left' || direction === 'right';
-  const backwards = direction === 'left' || direction === 'up';
-  const pos = horizontal ? 'gx' : 'gy';
-  const size = horizontal ? 'gw' : 'gh';
-  const cross = horizontal ? 'gy' : 'gx';
-  const span = horizontal ? 'gh' : 'gw';
-  const start = tile[pos];
-  const end = start + tile[size];
-  let limit = horizontal
-    ? (backwards ? bounds.minX : bounds.maxX + 1)
-    : (backwards ? bounds.minY : bounds.maxY + 1);
-  for (const other of items) {
-    if (other === tile || tile[cross] + tile[span] + GUTTER <= other[cross] ||
-        other[cross] + other[span] + GUTTER <= tile[cross]) continue;
-    if (backwards && other[pos] + other[size] <= start) limit = Math.max(limit, other[pos] + other[size] + GUTTER);
-    if (!backwards && other[pos] >= end) limit = Math.min(limit, other[pos] - GUTTER);
-  }
-  if (backwards && limit < start) {
-    tile[pos] = limit;
-    tile[size] = end - limit;
-  }
-  if (!backwards && limit > end) tile[size] = limit - start;
-}
-
-
 // A tile's handlers must see the latest board even when a camera move skips its render.
 function useTileHandler<A extends unknown[], R>(handler: (...args: A) => R) {
   const ref = useRef(handler);
@@ -911,8 +869,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     if (base.length >= BOARD_CARD_LIMIT) return null;
     const w = WRef.current, h = HRef.current;
     if (candidate.board === 'moodboard') return reflowMoodboard([...base, candidate], w, h, moodShuffleIntensity);
-    const position = placeStyleboardTile(base, candidate.gw, candidate.gh, w, h, GUTTER, drop);
-    return position ? [...base, { ...candidate, ...position }] : null;
+    return insertStyleboard(base, candidate, w, h, GUTTER, drop);
   }
 
   function commitBoardAdd(lease: AddLease, candidate: SBItem, drop?: StagePoint, prepared?: {base: SBItem[]; next: SBItem[]; w: number; h: number}) {
@@ -923,9 +880,10 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     if (!next) { showToast('This card cannot fit on the canvas.', 'err'); return false; }
     setItemsUndo(current => current === base && lease.canWrite() ? next : current);
     if (itemsRef.current !== next) return false;
-    // Dropping the first card is an explicit choice of position: don't let
-    // the initial cloud-board framing effect move it away from the pointer.
-    if (drop && candidate.board === 'styleboard') initialStyleboardEmptyRef.current = false;
+    if (candidate.board === 'styleboard') {
+      setStyleDetail(null);
+      styleReveal.current = candidate.id;
+    }
     setSelectedId(candidate.id);
     showToast('Added', 'ok');
     return true;
@@ -976,66 +934,11 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     }
   }
 
-  // ——— репакет "как при авто-подстановке" (в текущем порядке items) ———
-  function repackLikeAuto(prev: SBItem[], W:number, H:number, firstAnchor?: Pick<SBItem, 'gx' | 'gy'>): SBItem[] | null {
-    const placed: SBItem[] = [];
-    for (const it of prev) {
-      if (it.gw > W || it.gh > H) return null;
-      const pos = !placed.length && firstAnchor
-        ? { gx: Math.max(0, Math.min(W - it.gw, firstAnchor.gx)), gy: Math.max(0, Math.min(H - it.gh, firstAnchor.gy)) }
-        : placeTile(placed, it.gw, it.gh, W, H, GUTTER);
-      if (!pos) return null;
-      placed.push({ ...it, gx: pos.gx, gy: pos.gy });
-    }
-    return placed;
-  }
-
-  function collectStyleboard(prev: SBItem[], canvas: CanvasSize): SBItem[] | null {
-    if (prev.length < 2) return prev;
-    const size = containingCanvas('styleboard', canvas, prev);
-    if (!size) return null;
-    const cols = Math.floor(size.w / GRID);
-    const rows = Math.floor(size.h / GRID);
-    let repacked = repackLikeAuto(prev, cols, rows);
-    if (!repacked) {
-      // A centered first tile can divide the remaining space so nothing fits.
-      // Retry once at the existing cluster's anchor instead.
-      const first = prev[0];
-      const center = placeTile([], first.gw, first.gh, cols, rows, GUTTER);
-      if (center && (center.gx !== first.gx || center.gy !== first.gy)) repacked = repackLikeAuto(prev, cols, rows, first);
-      if (!repacked) return null;
-    }
-    const compact = collectCompute(repacked);
-    const bounds = getBBoxTight(compact);
-    // Packing starts at the artboard center. Anchor the whole compacted group
-    // at its original first tile instead of moving it away from the user's view.
-    const dx = Math.max(-bounds.minX, Math.min(cols - 1 - bounds.maxX, prev[0].gx - compact[0].gx));
-    const dy = Math.max(-bounds.minY, Math.min(rows - 1 - bounds.maxY, prev[0].gy - compact[0].gy));
-    const collected = compact.map(tile => ({ ...tile, gx: tile.gx + dx, gy: tile.gy + dy }));
-    const changed = collected.some((tile, index) => {
-      const current = prev[index];
-      return tile.gx !== current.gx || tile.gy !== current.gy || tile.gw !== current.gw || tile.gh !== current.gh;
-    });
-    return changed ? collected : prev;
-  }
-
-  function collectFill() {
-    setItemsUndo(prev => {
-      const collected = collectStyleboard(prev, canvasByBoardRef.current.styleboard);
-      if (!collected) {
-        showToast('These items could not be collected within the artboard. The previous layout was kept.', 'err');
-        return prev;
-      }
-      showToast(collected === prev ? 'No layout changes needed.' : 'Collected', 'ok');
-      return collected;
-    });
-  }
-
   function shuffleFill() {
     const strength = intensityDraft === null ? moodShuffleIntensity
       : readShuffleIntensity(intensityDraft) ?? moodShuffleIntensity;
     if (strength === 0) return;
-    void runHeavy('shuffle', () => setItemsUndo(prev => {
+    void runShuffle(() => setItemsUndo(prev => {
       const shuffled = shuffleMoodboard(prev, canvasByBoardRef.current.moodboard, strength);
       if (!shuffled) {
         showToast('Could not create a valid layout; the previous board was kept.', 'err');
@@ -1045,25 +948,6 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
       else showToast(prev.length ? 'No safe layout change was found.' : 'Add a card to shuffle.', 'ok');
       return shuffled;
     }));
-  }
-
-  // ——— чистая "растяжка до tight-бокса" с учётом стандартного GUTTER ———
-  function collectCompute(arrIn: SBItem[]): SBItem[] {
-    const arr = arrIn.map(i => ({ ...i }));
-    const target = getBBoxTight(arr)!;
-
-    type Dir = 'right'|'left'|'down'|'up';
-    const dirs: Dir[] = ['right','left','down','up'];
-    const order = arr
-      .map((it, idx) => ({ idx, key: it.gx * 100000 + it.gy }))
-      .sort((a,b)=>a.key - b.key)
-      .map(o => o.idx);
-
-    for (const direction of dirs) {
-      const indices = direction === 'left' || direction === 'up' ? [...order].reverse() : order;
-      for (const index of indices) growTileEdge(arr, arr[index], direction, target);
-    }
-    return arr;
   }
 
   function handleBoardDrop(event: React.DragEvent<HTMLDivElement>) {
@@ -1085,7 +969,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     if (!point) return;
     const entries = readBoardDrop(event.dataTransfer);
     if (!entries.length) { showToast('Drop a supported image, video or HTTP(S) link.', 'err'); return; }
-    void addBoardEntries(entries, point);
+    void addBoardEntries(entries, tagMatches || styleDetail ? undefined : point);
   }
 
   const handleBoardPaste = useTileHandler((event: ClipboardEvent) => {
@@ -1113,12 +997,19 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     moodboard: Boolean(savedView.cameras.moodboard), styleboard: Boolean(savedView.cameras.styleboard),
   });
   const initialStyleboardEmptyRef = useRef(false);
+  const [styleDetail, setStyleDetail] = useState<string | null>(null);
+  const styleDetailView = useRef<{left:number;right:number;posterAspect?:number}>();
+  const styleReveal = useRef<string | null>(null);
+  const transientCamera = useRef<{
+    saved: BoardCamera; overview: BoardCamera; filter: string | null; detail: string | null; frame: string;
+  } | null>(null);
+  const storedStyleCamera = () => transientCamera.current?.saved ?? cameraRef.current.styleboard;
   const lastSavedViewRef = useRef(JSON.stringify(savedView));
   const saveWorkspaceView = React.useCallback(() => {
     const cameras: WorkspaceView['cameras'] = {};
     if (initializedCameraRef.current.moodboard) cameras.moodboard = cameraRef.current.moodboard;
     // Do not preserve the temporary framing that waits for the first real Styleboard content.
-    if (initializedCameraRef.current.styleboard && !initialStyleboardEmptyRef.current) cameras.styleboard = cameraRef.current.styleboard;
+    if (initializedCameraRef.current.styleboard && !initialStyleboardEmptyRef.current) cameras.styleboard = storedStyleCamera();
     const value = JSON.stringify({ board, cameras });
     if (value !== lastSavedViewRef.current && saveProjectValue(localStorage, projectId, WORKSPACE_VIEW_KEY, value)) {
       lastSavedViewRef.current = value;
@@ -1213,7 +1104,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
 
   // The transient resize model is never exposed to save, export, or history.
   const [resizeDraft, setResizeDraft] = useState<{ board: BoardKey; base: SBItem[]; items: SBItem[] } | null>(null);
-  const displayItems = resizeDraft?.board === board && resizeDraft.base === items ? resizeDraft.items : items;
+  const editingItems = resizeDraft?.board === board && resizeDraft.base === items ? resizeDraft.items : items;
 
   function cloneSnap(arr: SBItem[]): BoardSnapshot {
     return { items: arr.map(i => ({ ...i })), canvas: canvasByBoardRef.current[boardRef.current] };
@@ -1306,22 +1197,20 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
 
   // Состояние для тяжелых действий
   const [heavyBusy, setHeavyBusy] = useState(false);
-  const [heavyAction, setHeavyAction] = useState<'collect'|'shuffle'|null>(null);
   const [heavyCooldown, setHeavyCooldown] = useState(false);
   const heavyPendingRef = useRef(false);
   const boardSelectionEpochRef = useRef(0);
 
-  async function runHeavy(label: 'collect'|'shuffle', job: () => void) {
+  async function runShuffle(job: () => void) {
     if (heavyPendingRef.current) return;
-    const target = label === 'collect' ? 'styleboard' : 'moodboard';
+    const target = 'moodboard';
     if (boardRef.current !== target) return;
     const epoch = boardSelectionEpochRef.current;
     heavyPendingRef.current = true;
     setHeavyBusy(true);
-    setHeavyAction(label);
     try {
       // Let the progress card paint, without depending on an animation frame
-      // (which may be suspended) to release both layout commands.
+      // (which may be suspended) to release the Shuffle operation.
       await new Promise<void>(resolve => {
         const timeout = window.setTimeout(resolve, 50);
         try {
@@ -1334,7 +1223,6 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
       showToast('Layout failed. The previous board was kept.', 'err');
     } finally {
       setHeavyBusy(false);
-      setHeavyAction(null);
       setHeavyCooldown(true);
       const release = () => {
         heavyPendingRef.current = false;
@@ -1386,20 +1274,22 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     }
     setFormW(String(size.w));
     setFormH(String(size.h));
-    if (size.w === canvasW && size.h === canvasH) return;
+    const sizeChanged = !sameCanvasSize(size, { w: canvasW, h: canvasH });
+    if (!sizeChanged && board !== 'styleboard') return;
     const cols = Math.floor(size.w / GRID);
     const rows = Math.floor(size.h / GRID);
     const current = itemsRef.current;
     let layout: SBItem[] | null = current;
-    // Enlarging the logical canvas should not move the existing cards.
-    if (!fitsCanvas(size, current)) {
-      layout = board === 'moodboard' ? reflowMoodboard(current, cols, rows, moodShuffleIntensity)
-        : repackLikeAuto(current, cols, rows);
+    if (board === 'styleboard') {
+      layout = styleboardMasonry(current, cols, rows, GUTTER);
+    } else if (!fitsCanvas(size, current)) {
+      layout = reflowMoodboard(current, cols, rows, moodShuffleIntensity);
     }
     if (!layout) {
       showToast('These items need a larger canvas.', 'err');
       return;
     }
+    if (!sizeChanged && layout === current) return;
     pushHistory(current);
     markBoardEdit();
     if (layout !== current) {
@@ -1407,13 +1297,15 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
       setItems(layout);
     }
     setBoardCanvas(board, size);
-    if (!current.length || layout !== current) {
+    if (board === 'styleboard') {
+      setStyleDetail(null);
+      styleReveal.current = layout[0]?.id ?? null;
+    } else if (!current.length || layout !== current) {
       const currentCam = cameraRef.current[board];
-      setCam({ tx: board === 'styleboard' && !current.length ? currentCam.tx
-        : currentCam.tx + (canvasW - size.w) * currentCam.scale / 2,
+      setCam({ tx: currentCam.tx + (canvasW - size.w) * currentCam.scale / 2,
         ty: currentCam.ty + (canvasH - size.h) * currentCam.scale / 2 });
     }
-    showToast('Canvas updated', 'ok');
+    showToast(sizeChanged ? 'Canvas updated' : 'Layout updated', 'ok');
   }
 
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -1422,7 +1314,15 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   const mobileTopChromeRef = useRef<HTMLDivElement | null>(null);
   const mobileBottomChromeRef = useRef<HTMLDivElement | null>(null);
   const compactHudHostRef = useRef<HTMLDivElement | null>(null);
-  const [chromeFrame, setChromeFrame] = useState<(StageFrame & { dockStart: number }) | null>(null);
+  const { matches: tagMatches, toolbar: tagToolbar } = useStyleboardTags({
+    enabled: board === 'styleboard' && itemsBoard === board, workspaceId: projectId, canGenerate: designAllowed, hosted: !!hosted,
+    scope: JSON.stringify([mediaScope, hosted?.workspace.workspaceId ?? projectId]), items, selectedId,
+    getKind: effectiveMediaKind, resolveLocalBlob: url => idbGetBlob(idFromIdbUrl(url), mediaScope),
+    ask: askEditor, settings: () => setSettingsOpen(true), notify: showToast,
+  });
+  const [baseFrame, setChromeFrame] = useState<(StageFrame & { dockStart: number }) | null>(null);
+  const tagsInset = tagToolbar && baseFrame && baseFrame.height > 100 ? 44 : 0;
+  const chromeFrame = baseFrame && { ...baseFrame, y: baseFrame.y + tagsInset, height: baseFrame.height - tagsInset };
   const measureChromeFrame = () => {
     const stage = containerRef.current;
     const mobileTop = mobileTopChromeRef.current;
@@ -1454,7 +1354,32 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     window.addEventListener('resize', measure);
     return () => { observer.disconnect(); window.removeEventListener('resize', measure); };
   }, []);
-  const contentBounds = React.useMemo(() => getBoardViewportBounds(items, canvas), [items, canvas]);
+  // The R-tree, hit tests and media budgets consume this exact projection.
+  // Never send a filtered, enlarged or temporarily displaced card to storage.
+  const filteredItems = React.useMemo(() => {
+    if (!tagMatches) return editingItems;
+    const matches = editingItems.filter(card => tagMatches.has(card.id));
+    return styleboardMasonry(matches, W, H, GUTTER) ?? matches;
+  }, [editingItems, tagMatches, W, H]);
+  const filterKey = tagMatches ? JSON.stringify([...tagMatches].sort()) : null;
+  const detailId = board === 'styleboard' && styleDetail && filteredItems.some(card => card.id === styleDetail)
+    ? styleDetail : null;
+  const displayItems = React.useMemo(() => {
+    const card = detailId && filteredItems.find(item => item.id === detailId);
+    return card ? expandStyleboard(filteredItems, detailId, W, GUTTER, styleDetailView.current, effectiveMediaKind(card))
+      : filteredItems;
+  }, [filteredItems, detailId, W]);
+  const detail = detailId ? displayItems.find(card => card.id === detailId) : undefined;
+  const detailRect = detail && itemWorldRect(detail);
+  const contentBounds = React.useMemo(() => getBoardViewportBounds(displayItems, canvas), [displayItems, canvas]);
+  useLayoutEffect(() => {
+    if (board !== 'styleboard') return;
+    if (styleDetail && !detailId) setStyleDetail(null);
+    if (tagMatches) {
+      if (selectedId && !tagMatches.has(selectedId)) setSelectedId(null);
+      if (activeMediaId && !tagMatches.has(activeMediaId)) setActiveMediaId(null);
+    }
+  }, [board, styleDetail, detailId, tagMatches, selectedId, activeMediaId]);
   const displayEdge = React.useMemo(() => board === 'moodboard'
     ? { gridWidth: W, gridHeight: H, pixelWidth: canvasW, pixelHeight: canvasH } : undefined,
     [board, W, H, canvasW, canvasH]);
@@ -1462,14 +1387,11 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     useVisibleTiles(displayItems, cam, GRID, containerRef, selectedId, effectiveMediaKind, activeMediaId, contentBounds, board, displayEdge, true);
   // Reserve the warning's row for card controls only. Never move or reframe the board.
   const showAutoplayNotice = autoplayPolicy.showNotice && settingsRole !== 'review';
-  const showLoadStrip = showAutoplayNotice && board === 'moodboard';
   const noticeBesideDock = (chromeFrame?.dockStart ?? 0) >= 280;
-  const stripSpace = showLoadStrip && chromeFrame && !noticeBesideDock
+  const stripSpace = showAutoplayNotice && chromeFrame && !noticeBesideDock
     ? Math.min(30, Math.max(0, chromeFrame.height - 60)) : 0;
-  const noticeSpace = showAutoplayNotice && !showLoadStrip && chromeFrame
-    ? Math.min(60, Math.max(0, chromeFrame.height - 60)) : 0;
-  const controlFrame = chromeFrame && (noticeSpace || stripSpace)
-    ? {...chromeFrame, y: chromeFrame.y + noticeSpace, height: chromeFrame.height - noticeSpace - stripSpace}
+  const controlFrame = chromeFrame && stripSpace
+    ? {...chromeFrame, height: chromeFrame.height - stripSpace}
     : chromeFrame;
   const panelBlankHit=useTileHandler((event:Pick<MouseEvent,'target'|'clientX'|'clientY'>)=>
     blankEditorPanelHit(event,containerRef.current,point=>pickTileAt(point)));
@@ -1540,12 +1462,52 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     const first = board === 'styleboard' ? items[0] : undefined;
     const leftAligned = board === 'styleboard' && (!first || first.gx === 0);
     const start = artboardStartCamera(frame, { width: canvasW, height: canvasH }, scale, leftAligned);
+    if (first?.gx === 0 && first.gy === 0) start.ty = frame.y + tagsInset;
     // Left-aligned Styleboard starts flush on phones. Do not change the
     // framing gutter (used for controls) or a camera the user has placed.
     setCam(leftAligned && window.matchMedia('(max-width: 600px)').matches ? { ...start, tx: 0 } : start);
     if (board === 'styleboard') initialStyleboardEmptyRef.current = initialStyleboard && !first;
   }
 
+
+  // Only transient views change the inspection camera. Backups and workspace
+  // preferences keep the user's real camera. Restore it after closing or clearing.
+  useLayoutEffect(() => {
+    if (board !== 'styleboard' || !chromeFrame?.width || !chromeFrame.height) return;
+    const frame = chromeFrame;
+    const live = cameraRef.current.styleboard;
+    const previous = transientCamera.current;
+    const saved = previous?.saved ?? live;
+    if (!filterKey && !detailId) {
+      transientCamera.current = null;
+      if (previous) setCam(saved);
+      const pending = styleReveal.current;
+      styleReveal.current = null;
+      const card = pending && items.find(item => item.id === pending);
+      if (!card) return;
+      const x = card.gx * GRID * saved.scale + saved.tx;
+      const y = card.gy * GRID * saved.scale + saved.ty;
+      const w = Math.min(frame.width, card.gw * GRID * saved.scale);
+      const h = Math.min(frame.height, card.gh * GRID * saved.scale);
+      setCam({tx: saved.tx + clamp(x, frame.x, frame.x + frame.width - w) - x,
+        ty: saved.ty + clamp(y, frame.y, frame.y + frame.height - h) - y});
+      return;
+    }
+    const key = [frame.width, frame.height, frame.y, W, H].join(':');
+    if (previous?.filter === filterKey && previous.detail === detailId && previous.frame === key) return;
+    const overview = previous?.filter !== filterKey
+      ? (filterKey ? { scale: saved.scale, tx: frame.x, ty: frame.y } : saved)
+      : previous.detail ? previous.overview : live;
+    transientCamera.current = { saved, overview, filter: filterKey, detail: detailId, frame: key };
+    const anchor = detailId && filteredItems.find(card => card.id === detailId);
+    if (!detailRect || !anchor) { setCam(overview); return; }
+    setCam(styleboardDetailCamera(detailRect, itemWorldRect(anchor), frame, live, MAX_CAMERA_SCALE));
+  }, [board, filterKey, detailId, W, H, items.length, chromeFrame?.width, chromeFrame?.height, chromeFrame?.y, items]);
+
+  const detailScrollY = useTileHandler((camera: BoardCamera, distance: number) =>
+    chromeFrame && detailRect ? scrollStyleboardDetail(detailRect, chromeFrame, camera, distance) : undefined);
+  const detailScrollable = !!(detailRect && chromeFrame
+    && scrollStyleboardDetail(detailRect, chromeFrame, cam, 0) !== undefined);
 
   function zoomAt(factor: number) {
     const stage = containerRef.current;
@@ -1637,7 +1599,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
         view.board=boardRef.current;
         for(const key of BOARD_KEYS) {
           if(initializedCameraRef.current[key] && !(key==='styleboard' && initialStyleboardEmptyRef.current))
-            view.cameras[key]=cameraRef.current[key];
+            view.cameras[key]=key==='styleboard'?storedStyleCamera():cameraRef.current[key];
         }
       }
       return {id:localId,name:workspace.name,pinned:workspace.pinned,archived:workspace.archived,
@@ -1941,8 +1903,18 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
 
     if (e.key === 'Escape') {
       clearStageGestures();
+      setStyleDetail(null);
       setSelectedId(null);
       setActiveMediaId(null);
+    }
+    if (!meta && !e.altKey && detailId && chromeFrame
+      && (target === containerRef.current || target?.matches('.sb-tile[data-expanded]'))) {
+      const step = chromeFrame.height * .8;
+      const distance = e.key === 'ArrowDown' ? 48 : e.key === 'ArrowUp' ? -48
+        : e.key === 'PageDown' ? step : e.key === 'PageUp' ? -step
+        : e.key === 'End' ? Infinity : e.key === 'Home' ? -Infinity : 0;
+      const ty = distance ? detailScrollY(cameraRef.current.styleboard, distance) : undefined;
+      if (ty !== undefined) { e.preventDefault(); setCam({ty}); return; }
     }
     if (meta && ((e.shiftKey && e.key.toLowerCase() === 'z') || e.key.toLowerCase() === 'y')) {
       e.preventDefault();
@@ -1967,7 +1939,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
       e.preventDefault();
       resetView();
     }
-    const current = itemsRef.current;
+    const current = tagMatches ? itemsRef.current.filter(item => tagMatches.has(item.id)) : itemsRef.current;
     if (!meta && e.key.toLowerCase() === 'a' && current.length) {
       const id = current.find(item => item.id === selectedId)?.id ?? current[current.length - 1].id;
       setItemsUndo(arr => arr.map(item => item.id === id ? { ...item, approved: !item.approved } : item));
@@ -1990,25 +1962,30 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     if (!stage) return;
     let frame = 0;
     let bounds: DOMRect | undefined;
-    let events: { point: StagePoint; delta: number }[] = [];
+    let events: { point: StagePoint; delta: number; zoom: boolean }[] = [];
     function flush() {
       frame = 0;
       const batch = events;
       events = [];
       let next = cameraRef.current[board];
-      for (const { point, delta } of batch) {
-        next = zoomAtScreenPoint(next, point,
+      for (const { point, delta, zoom } of batch) {
+        if (zoom) next = zoomAtScreenPoint(next, point,
           clamp(next.scale * Math.exp(-delta * 0.0015), MIN_CAMERA_SCALE, MAX_CAMERA_SCALE));
+        else {
+          const ty = detailScrollY(next, delta);
+          if (ty !== undefined) next = {...next, ty};
+        }
       }
       setCam(next);
     }
     const onWheel = (event: WheelEvent) => {
-      if (!(event.ctrlKey || event.metaKey)) return;
+      const zoom = event.ctrlKey || event.metaKey;
+      if (!zoom && (!event.deltaY || !detailScrollable || (event.target as Element | null)?.closest('video,iframe,button,a'))) return;
       event.preventDefault();
       if (editGestureRef.current || touchGestureRef.current || mouseGestureRef.current?.kind === 'pan') return;
       if (!frame || !bounds) bounds = stage.getBoundingClientRect();
       const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? bounds.height : 1;
-      events.push({ point: stagePoint(event.clientX, event.clientY, bounds), delta: event.deltaY * unit });
+      events.push({ point: stagePoint(event.clientX, event.clientY, bounds), delta: event.deltaY * unit, zoom });
       if (!frame) frame = requestAnimationFrame(flush);
     };
     stage.addEventListener('wheel', onWheel, { passive: false });
@@ -2016,7 +1993,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
       stage.removeEventListener('wheel', onWheel);
       cancelAnimationFrame(frame);
     };
-  }, [board]);
+  }, [board, detailScrollable, detailScrollY]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -2315,6 +2292,10 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
       showToast('Could not save this board on this device. Your changes are still open.', 'err');
       return;
     }
+    if (transientCamera.current) setCam(transientCamera.current.saved);
+    transientCamera.current = null;
+    styleReveal.current = null;
+    setStyleDetail(null);
     ++boardSelectionEpochRef.current;
     boardRef.current = nextBoard;
     setCloudReview(null);
@@ -2440,7 +2421,8 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
     onActiveMediaChange(id, false);
     setItemsUndo(items => {
       const next = items.filter(item => item.id !== id);
-      return board === 'moodboard' ? reflowMoodboard(next, W, H, moodShuffleIntensity) ?? next : next;
+      return board === 'moodboard' ? reflowMoodboard(next, W, H, moodShuffleIntensity) ?? next
+        : styleboardMasonry(next, W, H, GUTTER) ?? next;
     });
   });
   const swapTiles = useTileHandler((sourceId: string, targetId: string) => {
@@ -2448,6 +2430,10 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
       const source = items.find(item => item.id === sourceId);
       const target = items.find(item => item.id === targetId);
       if (!source || !target || source === target) return items;
+      if (board === 'styleboard') {
+        const swapped = items.map(card => card === source ? target : card === target ? source : card);
+        return styleboardMasonry(swapped, W, H, GUTTER) ?? items;
+      }
       return items.map(item => {
         const slot = item === source ? target : item === target ? source : null;
         return slot ? { ...item, gx: slot.gx, gy: slot.gy, gw: slot.gw, gh: slot.gh } : item;
@@ -2495,8 +2481,35 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
       start: stagePoint(event.clientX, event.clientY, stage.getBoundingClientRect()) };
   });
 
+  const toggleStyleDetail = useTileHandler((id: string | null, keyboard = false) => {
+    setSelectedId(id);
+    if (id && id !== styleDetail && chromeFrame) {
+      const {tx,scale} = cameraRef.current.styleboard;
+      const unit = scale * GRID;
+      const tile = containerRef.current?.querySelector('.sb-tile[data-tile-id="' + CSS.escape(id) + '"]');
+      const poster = tile?.querySelector<HTMLImageElement>('img.sb-playback-poster');
+      const source = filteredItems.find(card => card.id === id);
+      const posterAspect = source && effectiveMediaKind(source) === 'site' && source.playback?.frame && !tile?.querySelector('iframe')
+        ? poster?.naturalWidth && poster.naturalHeight ? poster.naturalWidth / poster.naturalHeight : 4 / 3
+        : undefined;
+      styleDetailView.current = {left:(chromeFrame.x + 16 - tx) / unit,
+        right:(chromeFrame.x + chromeFrame.width - 16 - tx) / unit,posterAspect};
+    }
+    setStyleDetail(current => current === id ? null : id);
+    // A changed camera and bounds can briefly empty the viewport index. Restore
+    // Enter only after the new geometry mounts, never steal focus from a control.
+    if (keyboard && id) requestAnimationFrame(() => {
+      const stage = containerRef.current;
+      if (!stage || boardRef.current !== 'styleboard' ||
+          (document.activeElement !== stage && document.activeElement !== document.body)) return;
+      stage.querySelector<HTMLElement>('.sb-tile[data-tile-id="' + CSS.escape(id) + '"]')?.focus({preventScroll:true});
+    });
+  });
+
   function selectStageTile(point: StagePoint) {
-    setSelectedId(pickTileAt(point)?.id ?? null);
+    const id = pickTileAt(point)?.id ?? null;
+    if (board === 'styleboard') toggleStyleDetail(id);
+    else setSelectedId(id);
   }
 
   function onStagePointerDownCapture(event: React.PointerEvent<HTMLDivElement>) {
@@ -2723,7 +2736,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
   return (
     <div className="sb-app select-none" data-theme="dark"
       data-sb-tablet={tablet || undefined}
-      style={chromeFrame ? { '--sb-frame-top': `${chromeFrame.y}px`,
+      style={chromeFrame ? { '--sb-tags-top': String(baseFrame!.y) + 'px', '--sb-frame-top': `${chromeFrame.y}px`,
         '--sb-frame-bottom-edge': `${chromeFrame.y + chromeFrame.height}px`,
         '--sb-autoplay-strip-reserve': `${stripSpace}px`, '--sb-bottom-dock-start': `${chromeFrame.dockStart}px` } as React.CSSProperties : undefined}>
       <div className="sb-editor-chrome">
@@ -2788,6 +2801,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
 
       </Glass>
         </div>
+        {tagToolbar}
         <div className="sb-editor-bottom" ref={bottomChromeRef}>
           <Glass variant="clear" className="sb-toolbar-material sb-dock-position">
       <Toolbar
@@ -2819,9 +2833,9 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
             }} />
           </div>,
           [{ label: 'Paste link from clipboard', icon: <StyleboardIcon name="link" />, onSelect: pasteLinkFromClipboard }],
-          board === 'styleboard'
-            ? [{ label: heavyBusy ? 'Collecting…' : 'Collect', icon: <StyleboardIcon name="combine" />, disabled: heavyBusy || heavyCooldown, onSelect: () => runHeavy('collect', collectFill) }]
-            : [{ label: heavyBusy ? 'Shuffling…' : 'Shuffle', icon: <span className="sb-shuffle-button-label"><StyleboardIcon name="shuffle" />{heavyBusy ? 'Shuffling…' : 'Shuffle'}</span>, disabled: heavyBusy || heavyCooldown, onSelect: shuffleFill }],
+          board === 'moodboard'
+            ? [{ label: heavyBusy ? 'Shuffling…' : 'Shuffle', icon: <span className="sb-shuffle-button-label"><StyleboardIcon name="shuffle" />{heavyBusy ? 'Shuffling…' : 'Shuffle'}</span>, disabled: heavyBusy || heavyCooldown, onSelect: shuffleFill }]
+            : null,
           board === 'moodboard' && <Glass className="sb-intensity-control" data-sb-field="" role="group" aria-label="Shuffle intensity">
             <button type="button" aria-label="Decrease shuffle intensity by 10" data-tooltip="Decrease shuffle intensity by 10" disabled={moodShuffleIntensity === 0} onClick={() => { setIntensityDraft(null); setMoodShuffleIntensity(value => Math.max(0, value - 10)); }}><StyleboardIcon name="minus" /></button>
             <input type="text" inputMode="numeric" aria-label="Shuffle intensity value" data-tooltip="Set shuffle intensity from 0 to 100" value={intensityDraft ?? String(moodShuffleIntensity)} onChange={event => setIntensityDraft(event.currentTarget.value)} onBlur={event => { if (intensityDraft !== null) commitIntensityDraft(event.currentTarget.value); }} onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); event.currentTarget.blur(); } }} />
@@ -2847,7 +2861,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
 
       {moodComments.notice && <div className="sb-moodboard-comment-status">{moodComments.notice}</div>}
       {moodComments.dialog}
-      {showLoadStrip && <div className="sb-autoplay-strip" data-autoplay-off={autoplayPolicy.disabled || undefined}
+      {showAutoplayNotice && <div className="sb-autoplay-strip" data-autoplay-off={autoplayPolicy.disabled || undefined}
         data-beside-dock={noticeBesideDock || undefined}>
         <span role="status">{autoplayPolicy.disabled ? 'Autoplay off' : 'High load'}</span>
         <button type="button" className="sb-autoplay-link" onClick={() => {
@@ -2855,21 +2869,6 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
           if (!autoplayPolicy.disableAll(disable)) showToast(disable
             ? 'Autoplay turned off for this tab only.' : 'Autoplay enabled for this tab only.', 'err');
         }}>{autoplayPolicy.disabled ? 'Enable Autoplay' : 'Turn off all Autoplay'}</button>
-      </div>}
-
-      {showAutoplayNotice && !showLoadStrip && <div className="sb-autoplay-notice">
-        {autoplayPolicy.disabled
-          ? <CompactButton aria-label="Enable Autoplay" onClick={() => {
-              if (!autoplayPolicy.disableAll(false)) showToast('Autoplay enabled for this tab only.', 'err');
-            }}>Enable Autoplay</CompactButton>
-          : <Glass variant="regular" className="sb-autoplay-warning" data-glisse-refraction="off">
-              <span role="status">High load<span className="sb-autoplay-detail"> · Autoplay limited</span></span>
-              <CompactButton tint="#f4cb65" onClick={() => {
-                if (!autoplayPolicy.disableAll(true)) showToast('Autoplay turned off for this tab only.', 'err');
-              }}>Turn off all Autoplay</CompactButton>
-              <CompactButton aria-label="Dismiss Autoplay warning" icon={<StyleboardIcon name="x" />}
-                onClick={autoplayPolicy.dismiss} />
-            </Glass>}
       </div>}
 
       {/* Keep the tablet artboard unmarked: actual Glisse controls use
@@ -2958,7 +2957,7 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
                 compactHud={!tileHudFits(width * scale, height * scale, board === 'styleboard' ? scale : 0,
                   effectiveMediaKind(it) === 'site') || clippedPlayback}
                 videoScale={effectiveMediaKind(it) === 'video' ? scale : undefined}
-                canResize={Math.min(width, height) * scale >= TILE_RESIZE_MIN_SIDE}
+                canResize={!detailId && !tagMatches && Math.min(width, height) * scale >= TILE_RESIZE_MIN_SIDE}
                 compactHudAnchor={!compactEditor && isSelected && screenTile && controlFrame
                   ? placeCompactTileControls(screenTile, controlFrame, effectiveMediaKind(it)) : undefined}
                 compactHudHostRef={compactHudHostRef}
@@ -2969,6 +2968,9 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
                 mediaActive={activeMediaId === it.id}
                 onActiveMediaChange={onActiveMediaChange}
                 onSelect={setSelectedId}
+                onInspect={board === 'styleboard' ? toggleStyleDetail : undefined}
+                expanded={detailId === it.id}
+                scrollableDetail={detailId === it.id && detailScrollable}
                 onStartSwap={beginTileSwap}
                 onStartResize={beginTileResize}
               />;
@@ -3128,8 +3130,8 @@ function AppInner({ catalog, projectId, projectsOpen, onProjectsOpen, onProjectA
           </Glass>}
           {heavyBusy && (
           <Glass variant="regular" className="sb-progress-card" role="status">
-            <span className="sb-progress-label">{heavyAction === 'collect' ? 'Collecting your board' : 'Shuffling your board'}</span>
-            <Progress aria-label={heavyAction === 'collect' ? 'Collecting board' : 'Shuffling board'} />
+            <span className="sb-progress-label">Shuffling your board</span>
+            <Progress aria-label="Shuffling board" />
           </Glass>
           )}
       {toast && (
@@ -3153,7 +3155,7 @@ function visibleHudButtons(parent: HTMLElement) {
 
 const Tile = React.memo(function Tile({
   item, mediaScope, playbackSession, displayWidth, displayHeight, onDelete, onApprove, onMediaView, spaceHeld, ctrlHeld, isMoodboard,
-  selected, swapTarget, compactEditor, inlineApproval, approvalX, approvalY,
+  selected, swapTarget, compactEditor, inlineApproval, approvalX, approvalY, onInspect, expanded, scrollableDetail,
   compactHud: detachedHud, videoScale, canResize, compactHudAnchor, compactHudHostRef, notify,
   mediaAllowed, autoplayAllowed, localPreviewPool, mediaActive, onActiveMediaChange, onSelect, onStartResize, onStartSwap, commentLayer
 }: {
@@ -3184,10 +3186,14 @@ const Tile = React.memo(function Tile({
   mediaActive: boolean;
   onActiveMediaChange: (id: string, active: boolean) => void;
   onSelect: (id: string) => void;
+  onInspect?: (id: string, keyboard?: boolean) => void;
+  expanded?: boolean;
+  scrollableDetail?: boolean;
   onStartResize: (event: React.PointerEvent<HTMLElement>, id: string, horizontal?: 'left' | 'right', vertical?: 'up' | 'down') => void;
   onStartSwap: (event: React.PointerEvent<HTMLElement>, id: string, fromButton: boolean, onMode: (moving: boolean) => void) => void;
 }) {
   const [loaded, setLoaded] = useState(false);
+  const inspectionPress = useRef<StagePoint | null>(null);
   const [mediaDraft, setMediaDraft] = useState<SBItem['mediaView']>();
   const mediaDrag = useRef<{ pointer: number; x: number; y: number; view: NonNullable<SBItem['mediaView']>; next?: NonNullable<SBItem['mediaView']> } | null>(null);
   const view = mediaDraft ?? item.mediaView ?? { zoom: 100, x: 0, y: 0 };
@@ -3271,7 +3277,7 @@ const Tile = React.memo(function Tile({
   });
   const { poster, siteLive, autoRunning } = playback;
   const frameSrc = siteLive && externalHref ? siteFrameUrl(item.url,autoRunning) : undefined;
-  const posterImage = poster && <img className={`sb-playback-poster w-full h-full bg-black ${kind === 'video' ? 'object-contain' : 'object-cover'}`}
+  const posterImage = poster && <img className={`sb-playback-poster w-full h-full bg-black ${kind === 'video' || expanded ? 'object-contain' : 'object-cover'}`}
     src={poster} alt="" draggable={false} loading="lazy" decoding="async" style={mediaTransform} />;
   useLayoutEffect(() => {
     if (kind === 'site') setLoaded(false);
@@ -3451,6 +3457,8 @@ const Tile = React.memo(function Tile({
       data-playback-kind={kind}
       data-recording={playback.capture !== 'idle' || undefined}
       data-selected={selected}
+      data-expanded={expanded || undefined}
+      data-scrollable-detail={scrollableDetail || undefined}
       data-tile-id={item.id}
       data-approved={item.approved ? "true" : undefined}
       data-swap-target={swapTarget ? '' : undefined}
@@ -3459,9 +3467,24 @@ const Tile = React.memo(function Tile({
       aria-label={`${kind} tile`}
       onFocus={() => onSelect(item.id)}
       onPointerDownCapture={event => {
+        inspectionPress.current = onInspect && event.pointerType !== 'touch' && event.button === 0 &&
+          !moveMode && !panMode && !spaceHeld && !event.ctrlKey && !isStageControl(event.target) &&
+          !(event.target as Element).closest('.sb-resize-handle,.sb-tile-hud,.sb-tile-swap-overlay')
+          ? {x:event.clientX, y:event.clientY} : null;
         if (commentLayer && (event.target as Element).closest('.sb-card-comments')) return;
         if (event.pointerType !== 'touch' && event.button === 0 && !spaceHeld && !ctrlHeld) onSelect(item.id); }}
-      aria-description={kind === 'image' ? undefined
+      onPointerUp={event => {
+        const press = inspectionPress.current;
+        inspectionPress.current = null;
+        if (press && !isStageControl(event.target) &&
+          Math.hypot(event.clientX - press.x, event.clientY - press.y) < 4) onInspect?.(item.id);
+      }}
+      onPointerCancel={() => { inspectionPress.current = null; }}
+      aria-description={onInspect ? (expanded
+        ? scrollableDetail ? 'Scroll, drag the board or use Page Up and Page Down to see all of the media. Press Enter or Escape to collapse.'
+          : 'Press Enter or Escape to collapse.'
+        : 'Press Enter to expand.')
+        : kind === 'image' ? undefined
         : compactEditor ? 'Double tap for the preview action.' : 'Press P for the preview action.'}
       onDoubleClick={event => {
         if (moveMode || panMode || (event.target as Element).closest('.sb-tile-hud,a,button')) return;
@@ -3469,6 +3492,12 @@ const Tile = React.memo(function Tile({
         else if (kind === 'site') onActiveMediaChange(item.id,!iframeActive);
       }}
       onKeyDown={event => {
+        if (onInspect && event.key === 'Enter' && !event.repeat && event.target === event.currentTarget &&
+          !event.ctrlKey && !event.metaKey && !moveMode && !panMode) {
+          event.preventDefault();
+          onInspect(item.id, true);
+          return;
+        }
         if (kind !== 'image' && event.target === event.currentTarget && !event.ctrlKey && !event.metaKey &&
           (event.key === 'p' || (compactEditor && event.key === 'Enter'))) {
           event.preventDefault();
@@ -3542,7 +3571,7 @@ const Tile = React.memo(function Tile({
               key={resolvedSrc}
               src={resolvedSrc}
               alt=""
-              className="w-full h-full object-cover bg-black"
+              className={expanded ? 'w-full h-full object-contain bg-black' : 'w-full h-full object-cover bg-black'}
               style={mediaTransform}
               draggable={false}
               decoding="async"

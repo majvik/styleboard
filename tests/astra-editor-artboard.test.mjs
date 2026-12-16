@@ -74,9 +74,9 @@ test('launch/reopening is local-only; an explicit cloud review cannot apply a st
   assert.doesNotMatch(app, /remotePoll\(|remoteSave\(/);
 });
 
-test('enlarging an occupied board keeps its camera when no items are repacked', () => {
+test('Recalc rebuilds Styleboard from the world size; enlarging Moodboard keeps its camera when no items are repacked', () => {
   const resize = app.slice(app.indexOf('function applyCanvasSize()'), app.indexOf('const containerRef ='));
-  assert.match(resize, /let layout: SBItem\[\] \| null = current;\s*\/\/[^\n]+\s*if \(!fitsCanvas\(size, current\)\)/);
-  assert.match(resize, /setBoardCanvas\(board, size\);\s*if \(!current\.length \|\| layout !== current\) \{[\s\S]*?setCam/);
+  assert.match(resize, /let layout: SBItem\[\] \| null = current;\s*if \(board === 'styleboard'\) \{\s*layout = styleboardMasonry\(current, cols, rows, GUTTER\);\s*\} else if \(!fitsCanvas\(size, current\)\)/);
+  assert.match(resize, /setBoardCanvas\(board, size\);\s*if \(board === 'styleboard'\) \{[\s\S]*?\} else if \(!current\.length \|\| layout !== current\) \{[\s\S]*?setCam/);
   assert.doesNotMatch(resize, /if \(board === 'moodboard' \|\| !current\.length/);
 });

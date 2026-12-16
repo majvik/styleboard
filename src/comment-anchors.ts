@@ -6,7 +6,66 @@ export type Scope = { board:'moodboard'; cardId?:string; cardVersion?:string; th
 export type Anchor = Point & { cardId:string; cardVersion:string|null; threadId:string };
 export type AnchorDraft = CommentDraft & Point & { cardId:string; cardVersion?:string; threadId?:string };
 export type AnchorPost = CommentPage['comments'][number] & Anchor;
-export type CommentsRequest = (scope?:Scope, draft?:AnchorDraft)=>Promise<unknown>;
+export type DeleteDraft = { board:'moodboard';cardId:string;cardVersion?:string;threadId:string;deleteId:string;deleteKey?:string };
+export type DeleteReceipt = { deletedId:string;threadId:string;threadRemoved:boolean };
+export type CommentsRequest = (scope?:Scope, draft?:AnchorDraft|DeleteDraft)=>Promise<unknown>;
+
+const capability = /^cd1_[A-Za-z0-9_-]{43}$/;
+const safeIdentity = /^[A-Za-z0-9_-]{1,160}$/;
+export function commentDeleteKey(value:unknown):string|undefined {
+  const key=(value as {deleteKey?:unknown}|null)?.deleteKey;
+  return typeof key==='string' && capability.test(key) ? key : undefined;
+}
+
+export function readDeletion(value:unknown, expected:DeleteDraft):DeleteReceipt {
+  const result=value as DeleteReceipt|null;
+  if (!result || result.deletedId!==expected.deleteId || result.threadId!==expected.threadId
+    || typeof result.threadRemoved!=='boolean') throw Error('Invalid comment deletion receipt');
+  return result;
+}
+
+// Scoped to this browser and workspace, not to an editable display name.
+// A storage failure cannot retract a published comment or log out Review.
+export function makeCommentDeleteKeys(workspaceId:string|undefined, storage?:Pick<Storage,'getItem'|'setItem'|'removeItem'>) {
+  type Record = { secret:string;expiresAt:number };
+  const path=workspaceId && safeIdentity.test(workspaceId) ? 'sb:comment-delete-keys:v1:'+workspaceId : '';
+  const session=new Map<string,Record>();
+  let cache:Map<string,Record>|undefined;
+  const current=(row?:Record)=>!!row && capability.test(row.secret) && Number.isSafeInteger(row.expiresAt) && row.expiresAt>Date.now();
+  function stored() {
+    try {
+      const pairs=path && storage ? JSON.parse(storage.getItem(path)||'[]') : [];
+      if (Array.isArray(pairs)) return new Map<string,Record>(pairs.filter(pair=>Array.isArray(pair)
+        && safeIdentity.test(pair[0]) && current(pair[1])).slice(-500));
+    } catch { /* Do not block comment interaction on unavailable storage. */ }
+    return new Map<string,Record>();
+  }
+  function save(values:Map<string,Record>) {
+    if(!path || !storage)return;
+    try {
+      if(values.size) storage.setItem(path,JSON.stringify(Array.from(values).slice(-500)));
+      else storage.removeItem(path);
+    } catch { /* Keep the proof in this tab while storage is unavailable. */ }
+  }
+  return {
+    reload() { cache=stored(); },
+    get(id:string) {
+      if(!safeIdentity.test(id))return undefined;
+      const row=session.get(id)??(cache??=stored()).get(id);
+      return current(row)?row?.secret:undefined;
+    },
+    keep(id:string,secret:string,expiresAt:number) {
+      const row={secret,expiresAt};
+      if(!safeIdentity.test(id)||!current(row))return;
+      session.set(id,row);
+      cache=stored();cache.set(id,row);save(cache);
+    },
+    forget(id:string) {
+      session.delete(id);
+      cache=stored();cache.delete(id);save(cache);
+    },
+  };
+}
 
 const hasText = (value:unknown):value is string => typeof value === 'string' && value.length > 0 && value.length <= 160;
 const coordinate = (n:unknown):n is number => typeof n === 'number' && n >= 0 && n <= 1;
@@ -46,7 +105,7 @@ export function postedAnchor(value:unknown, mode:CommentMode, draft:AnchorDraft)
 }
 
 export function localCardComments(storage:Pick<Storage,'getItem'|'setItem'|'removeItem'>, workspaceId:string,
-  scope?:Scope, draft?:AnchorDraft, locks?:LockManager) {
+  scope?:Scope, draft?:AnchorDraft|DeleteDraft, locks?:LockManager) {
   return withProjectCatalogLock('local',()=>{
     const key=projectStorageKey(workspaceId,WORKSPACE_COMMENTS_KEY);
     const raw=storage.getItem(key);
@@ -61,6 +120,15 @@ export function localCardComments(storage:Pick<Storage,'getItem'|'setItem'|'remo
     const notes=scope.threadId ? cardNotes.filter(row=>row.board===scope.board && row.cardId===scope.cardId
       && row.threadId===scope.threadId) : [];
     if (!draft) return {...page,comments:notes};
+    if ('deleteId' in draft) {
+      if(draft.board!==scope.board || draft.cardId!==scope.cardId || draft.cardVersion!==
+        scope.cardVersion || draft.threadId!==scope.threadId || draft.deleteKey ||
+        !notes.some(row=>row.id===draft.deleteId)) throw Object.assign(Error('Missing local comment'),{status:409});
+      const value=JSON.stringify(page.comments.filter(row=>row.id!==draft.deleteId));
+      if(storage.getItem(key)!==raw || !saveProjectValue(storage,workspaceId,WORKSPACE_COMMENTS_KEY,value)
+        || storage.getItem(key)!==value) throw Error('Comment deletion failed');
+      return {deletedId:draft.deleteId,threadId:draft.threadId,threadRemoved:notes.length===1};
+    }
     if (draft.board!==scope.board || draft.cardId!==scope.cardId || draft.threadId!==scope.threadId ||
       (scope.threadId && (!notes.length || notes[0].x!==draft.x || notes[0].y!==draft.y))) throw Error('Invalid local thread');
     if (page.comments.length>=200) throw Object.assign(Error('Comment limit reached'),{status:429});

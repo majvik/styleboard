@@ -32,7 +32,11 @@ Loopback dev remains the existing stand-alone local editor.
 2. Against the verified intended D1 only, apply the [full schema](sql/hosted-workspace.sql)
    for a new instance. An existing hosted instance must explicitly apply the
    [additive catalog migration](sql/hosted-catalog.sql) if not already present,
-   then [board comments](sql/hosted-comments.sql) and [Moodboard pin threads](sql/hosted-card-comments.sql) if not already present, before serving this code. No migration runs on a request. The configured workspace ID anchors
+   then [board comments](sql/hosted-comments.sql) and [Moodboard pin threads](sql/hosted-card-comments.sql) if not already present, followed by
+   [Moodboard comment deletion](sql/hosted-card-comment-removals.sql) before serving this code.
+   If your deployment already has the pin thread migration, only apply the new deletion migration.
+   Do not re-seed an existing workspace. The ordinary board routes remain independent of the
+   comment tables; the updated Moodboard comment routes require this schema. No migration runs on a request. The configured workspace ID anchors
    that instance's owner catalog and remains a protected, default workspace.
    Provision its row in **sb_hosted_workspaces_v1** using that exact
    configured id, revision zero and a reviewed snapshot. The JSON object
@@ -133,3 +137,12 @@ threads or names. Owner replies to an earlier pin remain private; the
 interface never automatically resends after the audience changes. Permanent
 workspace deletion removes its comments. Demo and legacy project snapshot
 links have no shared comment access.
+
+To remove a Moodboard comment, open its pin and select **Delete comment**.
+The owner can delete any comment on a current card. A Review guest can
+delete only a comment posted with this version of the app, from the
+browser that still holds its private deletion receipt and while the same
+Review link is valid. Display names do not prove authorship. Older guest
+comments without a receipt can only be removed by the owner. Deleting the
+first message keeps the pin if replies remain; deleting the last message
+removes the pin. This does not change board revisions or Styleboard comments.

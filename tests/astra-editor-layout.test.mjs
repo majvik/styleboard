@@ -57,15 +57,17 @@ test('the playback load strip is a bottom-left status, not a modal or a measured
   assert.equal(strip.get('pointer-events'), 'none');
   assert.equal(declarations('.sb-autoplay-link').get('pointer-events'), 'auto');
   assert.doesNotMatch(readFileSync(new URL('../src/styles.css', import.meta.url), 'utf8'), /\.sb-autoplay-link:focus-visible/);
-  const markup = app.slice(app.indexOf('{showLoadStrip &&'), app.indexOf('{showAutoplayNotice && !showLoadStrip'));
+  const markup = app.slice(app.indexOf('{showAutoplayNotice &&'), app.indexOf('/* Keep the tablet artboard'));
   assert.match(markup, /role="status"[\s\S]*?<button type="button"/);
   assert.match(markup, /disableAll\(disable\)/);
   assert.match(markup, /Enable Autoplay/);
   assert.doesNotMatch(markup, /<Glass|<CompactButton|Dismiss Autoplay|progressbar/);
-  assert.match(app, /showLoadStrip = showAutoplayNotice && board === 'moodboard'/);
-  assert.match(app, /showAutoplayNotice && !showLoadStrip && <div className="sb-autoplay-notice"/);
+  assert.match(app, /showAutoplayNotice = autoplayPolicy\.showNotice && settingsRole !== 'review'/);
+  assert.doesNotMatch(app, /sb-autoplay-notice|sb-autoplay-warning/);
   assert.match(readFileSync(new URL('../src/useVisibleTiles.ts', import.meta.url), 'utf8'),
-    /useMediaPressure\(.*sceneKey === 'moodboard'\)/);
+    /useMediaPressure\(.*,\s*sceneKey\)/);
+  assert.match(readFileSync(new URL('../src/useMediaPressure.ts', import.meta.url), 'utf8'),
+    /watchMediaPressure\(enabled, motionQuery\(\), setBudget\), \[enabled, sceneKey\]/);
 });
 
 test('toolbar and dock preserve original controls and order, with keyboard Reset view', () => {
@@ -73,7 +75,7 @@ test('toolbar and dock preserve original controls and order, with keyboard Reset
   const dock = app.slice(app.indexOf('aria-label="Board tools"'), app.indexOf('ref={containerRef}', app.indexOf('aria-label="Board tools"')));
   for (const [section, labels] of [
     [toolbar, ['aria-label="Boards"', 'aria-label="Canvas width"', 'aria-label="Recalc canvas size"', 'aria-label="Canvas zoom"']],
-    [dock, ['Add media', 'Paste link from clipboard', "'Collect'", "'Shuffle'", 'Shuffle intensity', 'onClick={exportApprovedDesign}', '>Reset view<', '>Save<']],
+    [dock, ['Add media', 'Paste link from clipboard', "'Shuffle'", 'Shuffle intensity', 'onClick={exportApprovedDesign}', '>Reset view<', '>Save<']],
   ]) {
     let last = -1;
     for (const label of labels) {
@@ -82,7 +84,7 @@ test('toolbar and dock preserve original controls and order, with keyboard Reset
       last = match;
     }
   }
-  assert.doesNotMatch(dock, /Fit board|Fit selection|Swap selected/);
+  assert.doesNotMatch(dock, /Fit board|Fit selection|Swap selected|Collect/);
   assert.doesNotMatch(toolbar, /label: 'Board storage'/);
   assert.match(app, /sb-shell-corner-right[\s\S]*?aria-label="Settings"/);
   assert.match(app, /e\.key === '0'[\s\S]{0,80}resetView\(\)/);

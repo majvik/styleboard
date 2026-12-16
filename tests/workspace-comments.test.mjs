@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { localWorkspaceComments, postedComment, readCommentPage } from '../src/workspace-comments.ts';
 import { PROJECT_CATALOG_KEY, WORKSPACE_COMMENTS_KEY, projectStorageKey, recordProjectAction } from '../src/projects.ts';
-import { localCardComments, relativePoint } from '../src/comment-anchors.ts';
+import { commentDeleteKey, localCardComments, makeCommentDeleteKeys, readDeletion, relativePoint } from '../src/comment-anchors.ts';
 
 function memory() {
   const values = new Map();
@@ -82,4 +82,42 @@ test('same board may have multiple independent pins per card, with distinct repl
   await assert.rejects(()=>localCardComments(storage,id,scope,{...base,x:.4,threadId:one.threadId}));
   assert.deepEqual((await localCardComments(storage,id,scope)).comments.map(row=>row.text),[draft.text,'reply']);
   assert.deepEqual((await localCardComments(storage,id,{...b,threadId:one.threadId})).comments,[]);
+});
+
+
+test('local deletion only affects the requested thread and drops a pin only when its last note is deleted',async()=>{
+  const storage=memory(), id='shared';
+  const base={...draft,board:'moodboard',cardId:'a',x:.3,y:.6};
+  const legacy=(await localWorkspaceComments(storage,id,draft)).comment;
+  const one=(await localCardComments(storage,id,{board:'moodboard',cardId:'a'},base)).comment;
+  const scope={board:'moodboard',cardId:'a',threadId:one.threadId};
+  const two=(await localCardComments(storage,id,scope,{...base,threadId:one.threadId,text:'second'})).comment;
+  await assert.rejects(()=>localCardComments(storage,id,scope,{...scope,deleteId:legacy.id}),{status:409});
+  await assert.rejects(()=>localCardComments(storage,id,scope,{...scope,cardId:'other',deleteId:one.id}),{status:409});
+  const first={...scope,deleteId:one.id};
+  assert.deepEqual(readDeletion(await localCardComments(storage,id,scope,first),first),{deletedId:one.id,threadId:one.threadId,threadRemoved:false});
+  assert.equal((await localCardComments(storage,id,{board:'moodboard'})).pins.length,1);
+  const last={...scope,deleteId:two.id};
+  assert.equal(readDeletion(await localCardComments(storage,id,scope,last),last).threadRemoved,true);
+  assert.deepEqual((await localCardComments(storage,id,{board:'moodboard'})).pins,[]);
+  assert.equal((await localWorkspaceComments(storage,id)).comments[0].id,legacy.id);
+  assert.throws(()=>readDeletion({deletedId:two.id,threadId:'unrelated',threadRemoved:true},last));
+});
+
+test('guest deletion keys are private per comment, workspace and time, and survive a reload',()=>{
+  const storage=memory(), key='cd1_'+'g'.repeat(43), id='comment-1';
+  const one=makeCommentDeleteKeys('workspace-A',storage), two=makeCommentDeleteKeys('workspace-B',storage);
+  one.keep(id,key,Date.now()+60_000);
+  assert.equal(commentDeleteKey({comment:{id},deleteKey:key}),key);
+  assert.equal(commentDeleteKey({deleteKey:'bad key'}),undefined);
+  assert.equal(one.get(id),key);
+  assert.equal(two.get(id),undefined);
+  assert.equal(one.get('Other comment'),undefined);
+  const again=makeCommentDeleteKeys('workspace-A',storage);
+  assert.equal(again.get(id),key);
+  again.keep('old',key,Date.now()-1);
+  assert.equal(again.get('old'),undefined);
+  again.forget(id);one.reload();
+  assert.equal(again.get(id),undefined);
+  assert.equal(storage.getItem('sb:comment-delete-keys:v1:workspace-A'),null);
 });

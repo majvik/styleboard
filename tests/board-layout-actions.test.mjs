@@ -3,16 +3,15 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { createSourceFile, forEachChild, isFunctionDeclaration, ScriptTarget, transpileModule } from 'typescript';
-import { CANVAS_RATIO, MAX_ARTBOARD_SIDE, containingCanvas, proportionalSize, validCanvasSize } from '../src/editor-artboard.ts';
+import { CANVAS_RATIO, MAX_ARTBOARD_SIDE, containingCanvas, proportionalSize, sameCanvasSize, validCanvasSize } from '../src/editor-artboard.ts';
 import { partitionMoodboardShuffleSlots } from '../src/mood-layout.ts';
-import { placeTile } from '../src/placement.ts';
+import { styleboardMasonry } from '../src/styleboard-masonry.ts';
 import { shuffleMoodboardToFill } from '../src/shuffle.ts';
 
 const source = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
 const parsed = createSourceFile('App.tsx', source, ScriptTarget.Latest, true);
 const names = new Set([
-  'readShuffleIntensity', 'shuffleMoodboard', 'shuffleFill', 'collectStyleboard', 'collectCompute', 'collectFill',
-  'getBBoxTight', 'growTileEdge', 'repackLikeAuto', 'runHeavy',
+  'readShuffleIntensity', 'shuffleMoodboard', 'shuffleFill', 'applyCanvasSize', 'runShuffle',
 ]);
 const definitions = [];
 function visit(node) {
@@ -28,8 +27,8 @@ const js = transpileModule(definitions.join('\n') + '\n({' + exported + '});', {
 
 function load(state = {}) {
   return runInNewContext(js, {
-    GRID: 16, GUTTER: 1, CANVAS_RATIO, MAX_ARTBOARD_SIDE, containingCanvas, proportionalSize,
-    validCanvasSize, partitionMoodboardShuffleSlots, placeTile, shuffleMoodboardToFill,
+    GRID: 16, GUTTER: 1, MIN_ARTBOARD_SIDE: 1_000, CANVAS_RATIO, MAX_ARTBOARD_SIDE, containingCanvas, proportionalSize,
+    sameCanvasSize, validCanvasSize, partitionMoodboardShuffleSlots, styleboardMasonry, shuffleMoodboardToFill,
     ...state,
   });
 }
@@ -63,12 +62,12 @@ test('actual Shuffle action uses default 40 and a typed zero is a true no-op', (
   const state = {
     moodShuffleIntensity: 40, intensityDraft: null,
     canvasByBoardRef: { current: { moodboard: mood } },
-    runHeavy: (label, job) => { assert.equal(label, 'shuffle'); queued++; job(); },
+    runShuffle: job => { queued++; job(); },
     setItemsUndo: update => { transactions++; output = update(tiles); }, showToast() {},
   };
   // Only inject the scheduler here; the action and geometry are App's real functions.
   const call = (action, state) => {
-    const src = js.replace('async function runHeavy(', 'async function sharedRunHeavy(');
+    const src = js.replace('async function runShuffle(', 'async function sharedRunShuffle(');
     return runInNewContext(src, {
       GRID: 16, validCanvasSize, shuffleMoodboardToFill, partitionMoodboardShuffleSlots, ...state,
     })[action]();
@@ -183,47 +182,51 @@ test('repeated positive Shuffle makes another real geometry change without openi
   assert.ok(second.some((item, index) => item.gw !== first[index].gw || item.gh !== first[index].gh));
 });
 
-test('Collect keeps a near-origin cluster on a 65,536 px board and is idempotent on this cluster', () => {
-  const before = [tile('a', 100, 100), tile('b', 126, 115)];
-  const { collectStyleboard } = load();
-  const after = collectStyleboard(before, largeStyle);
-  assertSafe(before, after, 4096, 4096, 1);
-  assert.equal(after[0].gx, before[0].gx);
-  assert.equal(after[0].gy, before[0].gy);
-  assert.ok(after[1].gx < 145 && after[1].gy < 135);
-  assert.notEqual(after, before);
-  assert.equal(collectStyleboard(after, largeStyle), after);
-});
-
-test('Collect retries from the cluster when a centered first tile splits all available space', () => {
-  const before = [tile('wide', 0, 0, 180, 240), tile('tall', 190, 0, 50, 240)];
-  const { collectStyleboard, repackLikeAuto } = load();
-  assert.equal(repackLikeAuto(before, 240, 240), null);
-  const after = collectStyleboard(before, style);
-  assertSafe(before, after, 240, 240, 1);
-  assert.equal(after[0].gx, 0);
-  assert.equal(after[1].gx, 181);
-});
-
-test('Collect accepts supported legacy dimensions, or keeps the exact snapshot and reports failure', () => {
-  const legacy = [tile('big', 0, 0, 260, 12), tile('b', 270, 37, 6, 12)];
-  const { collectStyleboard } = load();
-  const after = collectStyleboard(legacy, style);
-  assertSafe(legacy, after, 276, 276, 1);
-  assert.notEqual(after, legacy);
-  const single = legacy.slice(0, 1);
-  assert.equal(collectStyleboard(single, style), single);
-  const crowded = [tile('a', 0, 0, 120, 240), tile('b', 120, 0, 120, 240)];
-  assert.equal(collectStyleboard(crowded, style), null);
-  let current = crowded, feedback;
+function recalc(board, before, size) {
+  let output = before, history = [], feedback, writes = 0, canvasWrites = 0;
+  const itemsRef = { current: before }, styleReveal = {current:null};
   load({
-    canvasByBoardRef: { current: { styleboard: style } },
-    setItemsUndo: update => { current = update(current); },
-    showToast: (message, kind) => { feedback = [message, kind]; },
-  }).collectFill();
-  assert.equal(current, crowded);
-  assert.match(feedback[0], /previous layout was kept/);
-  assert.equal(feedback[1], 'err');
+    board, canvasW: size.w, canvasH: size.h, formW: String(size.w), formH: String(size.h),
+    itemsRef, styleReveal, setFormW() {}, setFormH() {}, setStyleDetail() {},
+    setItems(next) { output = next; }, setBoardCanvas() { canvasWrites++; },
+    pushHistory(previous) { history.push(previous); }, markBoardEdit() { writes++; },
+    showToast(message, kind) { feedback = [message, kind]; },
+  }).applyCanvasSize();
+  return { output, history, feedback, writes, canvasWrites, reveal: styleReveal.current };
+}
+
+test('Styleboard Recalc repairs legacy geometry at unchanged dimensions and is idempotent', () => {
+  const fixtures = [
+    {size:largeStyle, before:[tile('a',100,100),tile('b',126,115)]},
+    {size:style, before:[tile('wide',0,0,180,240),tile('tall',190,0,50,240)]},
+    {size:style, before:[tile('big',0,0,260,12),tile('b',270,37,6,12)]},
+    {size:style, before:[tile('a',0,0,120,240),tile('b',120,0,120,240)]},
+  ];
+  for (const {size,before} of fixtures) {
+    const repaired = recalc('styleboard',before,size);
+    const cols = Math.floor(size.w / 16);
+    assertSafe(before,repaired.output,cols,cols,1);
+    assert.equal(repaired.output[0].gx,0);
+    assert.equal(repaired.output[0].gy,0);
+    assert.equal(repaired.output[1].gx,repaired.output[0].gw + 1);
+    assert.equal(repaired.history.length,1);
+    assert.equal(repaired.history[0],before);
+    assert.equal(repaired.writes,1);
+    assert.equal(repaired.reveal,before[0].id);
+    assert.equal(recalc('styleboard',repaired.output,size).output,repaired.output);
+    assert.equal(recalc('styleboard',repaired.output,size).writes,0);
+  }
+  assert.equal(recalc('moodboard',[],mood).writes,0);
+});
+
+test('Styleboard Recalc retains the exact snapshot if duplicate legacy records cannot be packed', () => {
+  const before = [tile('a',0,0),tile('a',120,0)];
+  const rejected = recalc('styleboard',before,style);
+  assert.equal(rejected.output,before);
+  assert.equal(rejected.history.length,0);
+  assert.equal(rejected.writes,0);
+  assert.equal(rejected.canvasWrites,0);
+  assert.equal(rejected.feedback[1],'err');
 });
 
 function scheduler(selected, requestAnimationFrame = () => { throw new Error('frame unavailable'); }) {
@@ -236,40 +239,38 @@ function scheduler(selected, requestAnimationFrame = () => { throw new Error('fr
     setTimeout(callback, delay) { timers.set(++id, { callback, delay }); return id; },
     clearTimeout(id) { timers.delete(id); },
   };
-  const { runHeavy } = load({
+  const { runShuffle } = load({
     boardRef, boardSelectionEpochRef, heavyPendingRef, window,
-    setHeavyBusy: state => { busy = state; }, setHeavyAction() {},
+    setHeavyBusy: state => { busy = state; },
     setHeavyCooldown: state => { cooldown = state; },
     showToast: (_, kind) => errors.push(kind), console: { error() {} },
   });
   const flush = duration => {
     for (const [handle, timer] of timers) if (timer.delay === duration) { timers.delete(handle); timer.callback(); }
   };
-  return { runHeavy, window, boardRef, boardSelectionEpochRef, heavyPendingRef, errors, flush,
+  return { runShuffle, window, boardRef, boardSelectionEpochRef, heavyPendingRef, errors, flush,
     status: () => [busy, cooldown] };
 }
 
-test('both layout actions recover from a failed animation callback and deduplicate pending work', async () => {
-  for (const [board, action] of [['styleboard', 'collect'], ['moodboard', 'shuffle']]) {
-    const h = scheduler(board);
-    let count = 0;
-    const job = () => { count++; };
-    const pending = h.runHeavy(action, job);
-    await h.runHeavy(action, job);
-    assert.deepEqual(h.status(), [true, false]);
-    h.flush(50);
-    await pending;
-    assert.equal(count, 1);
-    assert.deepEqual(h.status(), [false, true]);
-    h.flush(500);
-    assert.deepEqual(h.status(), [false, false]);
-  }
+test('Shuffle recovers from a failed animation callback and deduplicates pending work', async () => {
+  const h = scheduler('moodboard');
+  let count = 0;
+  const job = () => { count++; };
+  const pending = h.runShuffle(job);
+  await h.runShuffle(job);
+  assert.deepEqual(h.status(), [true, false]);
+  h.flush(50);
+  await pending;
+  assert.equal(count, 1);
+  assert.deepEqual(h.status(), [false, true]);
+  h.flush(500);
+  assert.deepEqual(h.status(), [false, false]);
 });
 
-test('stale layout is cancelled even after switching away and back; a timer failure does not lock both tools', async () => {
+test('stale layout is cancelled even after switching away and back; a timer failure does not lock Shuffle', async () => {
   const h = scheduler('moodboard');
   let executions = 0;
-  const pending = h.runHeavy('shuffle', () => { executions++; });
+  const pending = h.runShuffle(() => { executions++; });
   h.boardRef.current = 'styleboard';
   h.boardSelectionEpochRef.current++;
   h.boardRef.current = 'moodboard';
@@ -282,13 +283,16 @@ test('stale layout is cancelled even after switching away and back; a timer fail
 
   const setTimeout = h.window.setTimeout;
   h.window.setTimeout = () => { throw new Error('scheduler failed'); };
-  await h.runHeavy('shuffle', () => { executions++; });
+  await h.runShuffle(() => { executions++; });
   assert.deepEqual(h.errors, ['err']);
   assert.deepEqual(h.status(), [false, false]);
   assert.equal(h.heavyPendingRef.current, false);
   h.window.setTimeout = setTimeout;
   h.boardRef.current = 'styleboard';
-  const restored = h.runHeavy('collect', () => { executions++; });
+  await h.runShuffle(() => { executions++; });
+  assert.equal(executions, 0, 'Styleboard cannot invoke Shuffle');
+  h.boardRef.current = 'moodboard';
+  const restored = h.runShuffle(() => { executions++; });
   h.flush(50);
   await restored;
   h.flush(500);

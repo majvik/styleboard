@@ -8,7 +8,7 @@ const origin='https://comments.example';
 const env={STYLEBOARD_HOSTED_ORIGIN:origin,STYLEBOARD_HOSTED_WORKSPACE_ID:'home',
   STYLEBOARD_HOSTED_SESSION_SECRET:'comments-test-isolated-fixture-not-a-live-secret',WRITE_PASSWORD:'test only'};
 const sqlFile=name=>readFileSync(new URL('../docs/sql/'+name+'.sql',import.meta.url),'utf8');
-const schema=sqlFile('hosted-workspace'),migration=sqlFile('hosted-comments'),pinMigration=sqlFile('hosted-card-comments');
+const schema=sqlFile('hosted-workspace'),migration=sqlFile('hosted-comments'),pinMigration=sqlFile('hosted-card-comments'),removeMigration=sqlFile('hosted-card-comment-removals');
 const card=(id,version=id+'-version-abcdefghijklmnop')=>({id,version,kind:'image',url:'https://public.example/'+id+'.png',gx:0,gy:0,gw:4,gh:4});
 const anchored=(shareExpiresAt=null, extra={})=>note(shareExpiresAt,{board:'moodboard',cardId:'a',cardVersion:card('a').version,x:.25,y:.75,...extra});
 const threadPath=(id='a',threadId,version=card(id).version)=>'&board=moodboard&cardId='+id+'&cardVersion='+version+
@@ -19,11 +19,11 @@ async function fixture(t) {
   const sql=new DatabaseSync(':memory:');t.after(()=>sql.close());
   // Exercise an existing installation upgraded twice, not just a fresh DB.
   assert.ok(schema.includes(migration));
-  assert.ok(schema.includes(pinMigration));
-  sql.exec(schema.replace(migration,'').replace(pinMigration,''));
+  assert.ok(schema.includes(pinMigration));assert.ok(schema.includes(removeMigration));
+  sql.exec(schema.replace(migration,'').replace(pinMigration,'').replace(removeMigration,''));
   const empty=JSON.stringify({moodboard:{width:3840,height:2160,items:[]},styleboard:{width:3840,height:3840,items:[]}});
   for(const id of ['home','another']) sql.prepare('INSERT INTO sb_hosted_workspaces_v1 VALUES (?,0,?,0)').run(id,empty);
-  sql.exec(migration);sql.exec(migration);sql.exec(pinMigration);sql.exec(pinMigration);
+  sql.exec(migration);sql.exec(migration);sql.exec(pinMigration);sql.exec(pinMigration);sql.exec(removeMigration);sql.exec(removeMigration);
   let before,clock=Math.floor(Date.now()/1000);
   const db={query:async (q,p)=>{
     if (before && (q.includes('sb_hosted_comments_v1')||q.includes('sb_hosted_card_comments_v1'))){const hook=before;before=null;await hook();}
@@ -221,4 +221,75 @@ test('a replaced or deleted card cannot bind a stale pin or replay a guest threa
   assert.equal((await f.owner(undefined,undefined,'&board=moodboard')).status,404);
   await f.action({kind:'delete-workspace',id:f.id,name:'Review',revision:1});
   assert.equal(rowCount(),0);
+});
+
+const remove=(row,deleteKey,overrides={})=>({board:'moodboard',cardId:row.cardId,cardVersion:row.cardVersion,
+  threadId:row.threadId,deleteId:row.id,...(deleteKey?{deleteKey}:{}),...overrides});
+const pinFeed='&board=moodboard';
+
+test('owner can erase any current Moodboard message and its own guest replies keep the anchor until the final removal',async t=>{
+  const f=await fixture(t);f.current([card('a')]);
+  const {key,expires}=await f.share();
+  const first=(await (await f.owner(anchored(expires,{author:'Owner root',text:'Sensitive original'}))).json()).comment;
+  const guest=await (await f.guest(key,anchored(expires,{threadId:first.threadId,author:'Guest',text:'Reply'}))).json();
+  const other=(await (await f.owner(anchored(expires,{x:.9,y:.8,text:'Unchanged pin'}))).json()).comment;
+  const baseline=f.sql.prepare("SELECT snapshot,revision FROM sb_hosted_workspaces_v1 WHERE id=?").get(f.id);
+  assert.match(guest.deleteKey,/^cd1_[A-Za-z0-9_-]{43}$/);
+  assert.deepEqual(await (await f.owner(remove(first))).json(),{deletedId:first.id,threadId:first.threadId,threadRemoved:false});
+  assert.deepEqual(f.sql.prepare("SELECT author,body,x,y FROM sb_hosted_card_comments_v1 WHERE id=?").get(first.id),
+    Object.assign(Object.create(null),{author:'−',body:'−',x:.25,y:.75}));
+  const pins=await (await f.guest(key,undefined,undefined,pinFeed)).json();
+  assert.ok(pins.pins.some(p=>p.threadId===first.threadId&&p.x===.25&&p.y===.75));
+  assert.ok(!pins.authors.includes('Owner root'));
+  const thread=await (await f.guest(key,undefined,undefined,threadPath('a',first.threadId))).json();
+  assert.deepEqual(thread.comments,[guest.comment]);
+  assert.ok(!JSON.stringify(thread).includes(guest.deleteKey));
+  assert.equal((await f.owner(remove(first))).status,409);
+  assert.deepEqual(await (await f.owner(remove(guest.comment))).json(),
+    {deletedId:guest.comment.id,threadId:first.threadId,threadRemoved:true});
+  assert.deepEqual((await (await f.owner(undefined,undefined,pinFeed)).json()).pins.map(p=>p.threadId),[other.threadId]);
+  assert.equal(f.sql.prepare("SELECT count(*) AS n FROM sb_hosted_card_comments_v1 WHERE thread_id=?").get(first.threadId).n,0);
+  assert.deepEqual(f.sql.prepare("SELECT snapshot,revision FROM sb_hosted_workspaces_v1 WHERE id=?").get(f.id),baseline);
+  await f.action({kind:'delete-workspace',id:f.id,name:'Review',revision:0});
+  assert.equal(f.sql.prepare("SELECT count(*) AS n FROM sb_hosted_card_comment_removals_v1").get().n,0);
+});
+
+test('Guest deletion needs its exact private receipt; it cannot cross messages or scopes or survive review revocation',async t=>{
+  const f=await fixture(t);f.current([card('a'),card('b')]);
+  const {key,expires}=await f.share();
+  const initial=await (await f.guest(key,anchored(expires,{author:'Identical label'}))).json();
+  const second=await (await f.guest(key,anchored(expires,{author:'Identical label',threadId:initial.comment.threadId}))).json();
+  const owner=await (await f.owner(anchored(expires,{author:'Identical label',threadId:initial.comment.threadId}))).json();
+  assert.ok(initial.deleteKey&&second.deleteKey&&initial.deleteKey!==second.deleteKey);
+  assert.equal(owner.deleteKey,undefined);
+  assert.equal((await f.guest(key,remove(initial.comment))).status,403);
+  assert.equal((await f.guest(key,remove(second.comment,initial.deleteKey))).status,403);
+  assert.equal((await f.guest(key,remove(owner.comment,initial.deleteKey))).status,403);
+  assert.equal((await f.guest(key,remove(initial.comment,initial.deleteKey,{cardId:'b',cardVersion:card('b').version}))).status,403);
+  assert.equal((await f.guest(key,remove(initial.comment,initial.deleteKey),'home')).status,404);
+  assert.equal((await f.owner(remove(initial.comment,initial.deleteKey))).status,400);
+  assert.equal((await f.owner(remove(initial.comment,undefined,{board:'styleboard'}))).status,400);
+  assert.equal((await f.guest(key,remove(initial.comment,initial.deleteKey))).status,201);
+  assert.equal((await f.guest(key,remove(initial.comment,initial.deleteKey))).status,409);
+  f.onQuery(()=>f.stop(expires));
+  assert.equal((await f.guest(key,remove(second.comment,second.deleteKey))).status,404);
+  const next=await f.share();
+  assert.equal((await f.guest(next.key,remove(second.comment,second.deleteKey))).status,403);
+  // A new recipient can't delete, but the owner still moderates older threads.
+  assert.equal((await f.owner(remove(second.comment))).status,201);
+});
+
+test('post-delete loops do not replenish Guest rate quota; aged accounting has no retained text',async t=>{
+  const f=await fixture(t);f.current([card('a')]);
+  const {key,expires}=await f.share();
+  for(let i=0;i<20;i++){
+    const r=await f.guest(key,anchored(expires));assert.equal(r.status,201);
+    const {comment,deleteKey}=await r.json();assert.equal((await f.guest(key,remove(comment,deleteKey))).status,201);
+  }
+  assert.equal((await f.guest(key,anchored(expires))).status,429);
+  assert.deepEqual((await (await f.guest(key,undefined,undefined,pinFeed)).json()).pins,[]);
+  assert.equal(f.sql.prepare("SELECT count(*) AS n FROM sb_hosted_card_comments_v1").get().n,0);
+  f.advance(86401);
+  assert.equal((await f.guest(key,anchored(expires))).status,201);
+  assert.equal(f.sql.prepare("SELECT count(*) AS n FROM sb_hosted_card_comment_removals_v1").get().n,0);
 });

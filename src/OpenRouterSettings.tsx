@@ -24,7 +24,7 @@ const refs = {
 } as const;
 
 const copy = {
-  connect: ['Not connected', 'Sign in with your own OpenRouter account to generate design.md.'],
+  connect: ['Not connected', 'Sign in with your own OpenRouter account to generate design.md and image tags.'],
   ready: ['Connected', 'Your account is ready. Generation uses your free quota, never the site owner’s.'],
   disabled: ['Site setup required', 'The site owner has not enabled a verified free route. ZIP downloads still work.'],
   daily: ['Daily generation used', 'Your next design.md is available after 00:00 UTC. ZIP downloads are still available.'],
@@ -85,7 +85,7 @@ export function OpenRouterSettings({ status, busy, checking = false, onConnect, 
         loading={busy} onClick={connected ? onDisconnect : onConnect}>{connected ? 'Disconnect OpenRouter' : 'Connect OpenRouter'}</Button>
       <ExternalLink href={refs.account} action>{connected ? 'Manage access' : 'Open my OpenRouter account'}</ExternalLink>
     </div>
-    <p className="sb-or-note">Connecting does not send media. Only previews of Approved media can be sent, after a separate export confirmation.</p>
+    <p className="sb-or-note">Connecting does not send media. Design export uses only Approved previews. Image tags have a separate confirmation and can include unapproved images. Private hosted media stays out of both.</p>
     <OwnerSetup />
   </section>;
 }

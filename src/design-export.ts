@@ -101,7 +101,7 @@ async function readMediaBody(response: Response, maxBytes: number): Promise<Blob
   return new Blob(parts, { type: response.headers.get('content-type')?.split(';')[0] });
 }
 
-async function captureMedia(item: HostedExportReference, kind: ExportMediaKind, options: ExportOptions,
+export async function captureMedia(item: HostedExportReference, kind: ExportMediaKind, options: ExportOptions,
   maxBytes: number, timeoutMs: number): Promise<MediaCapture> {
   if (maxBytes <= 0) return { failure: 'too-large' };
   if (timeoutMs <= 0) return { failure: 'timeout' };

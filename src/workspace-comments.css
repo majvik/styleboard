@@ -52,6 +52,44 @@
 .sb-comments-list strong { color: var(--lg-foreground); }
 .sb-comments-list time { margin-inline-start: auto; }
 .sb-comments-list p { white-space: pre-wrap; margin-block-start: .25rem; font-size: .9rem; }
+.sb-comments-list li > div:has(> .sb-comment-delete) {
+  /* Reserve the right edge, not the height of the tap target. */
+  --sb-comment-first-line: 20px;
+  --sb-comment-delete-target: 25px;
+  --sb-comment-delete-glyph: 14px;
+  position: relative;
+  line-height: var(--sb-comment-first-line);
+  padding-inline-end: calc(var(--sb-comment-delete-target) + .4rem);
+}
+.sb-comments-list .sb-comment-delete {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-end: 0;
+  display: grid;
+  place-items: start center;
+  inline-size: var(--sb-comment-delete-target);
+  block-size: var(--sb-comment-delete-target);
+  padding: calc((var(--sb-comment-first-line) - var(--sb-comment-delete-glyph)) / 2) 0 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--lg-muted);
+  -webkit-tap-highlight-color: transparent;
+}
+.sb-comments-list .sb-comment-delete:not(:disabled):is(:hover, :focus-visible) {
+  color: var(--lg-foreground);
+}
+.sb-comments-list .sb-comment-delete:disabled { opacity: .5; }
+.sb-comments-list .sb-comment-delete-check {
+  gap: .45rem;
+  margin-block-start: .5rem;
+}
+.sb-comments-list .sb-comment-delete-check > span { margin-inline-end: auto; }
+@media (pointer: coarse) {
+  .sb-comments-list li > div:has(> .sb-comment-delete) { --sb-comment-delete-target: 44px; }
+  .sb-comments-list .sb-comment-delete-check .lg-button { --lg-control-size: 44px; }
+}
 .sb-comments-form .lg-combobox { max-width: none; min-inline-size: 0; inline-size: 100%; }
 .sb-comments-form :is(input,textarea) { font-size: 1rem; }
 .sb-comments-message.lg-glass { border-radius: 1rem; padding: .65rem .85rem; }
@@ -64,6 +102,17 @@
   line-height: 1.4;
 }
 .sb-comments-actions { display: flex; justify-content: space-between; align-items: center; gap: .5rem; flex-wrap: wrap; }
+/* The point composer shares the subtle blue glass used by Back to board. */
+.sb-comments .sb-moodboard-comment-submit.lg-button[data-tint] {
+  --lg-glass: color-mix(in srgb, var(--lg-tint) 16%, transparent);
+  --lg-glass-active: color-mix(in srgb, var(--lg-tint) 24%, transparent);
+  color: #c4e3ff;
+}
+.sb-comments .sb-moodboard-comment-submit.lg-button:disabled {
+  --lg-glass: color-mix(in srgb, var(--lg-tint) 8%, transparent);
+  color: var(--lg-muted);
+  opacity: 1;
+}
 
 .sb-card-comment-notice.lg-glass {
   width: fit-content;
@@ -101,7 +150,6 @@
   z-index: 81;
   pointer-events: none;
 }
-.sb-app:has(.sb-autoplay-notice) > .sb-moodboard-comment-status { margin-block-start: 3.75rem; }
 .sb-app .sb-card-comment-notice button { pointer-events: auto; }
 .sb-card-comments {
   position: absolute;

@@ -1,0 +1,31 @@
+.sb-styleboard-tags {
+  position: absolute;
+  inset-block-start: var(--sb-tags-top, var(--sb-frame-top, 5rem));
+  inset-inline: calc(env(safe-area-inset-left, 0px) + 1rem) calc(env(safe-area-inset-right, 0px) + 1rem);
+  margin-inline: auto;
+  width: max-content;
+  max-width: calc(100% - 2rem - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
+  height: 36px;
+  padding-inline: 3px;
+  box-sizing: border-box;
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  pointer-events: auto;
+  scrollbar-width: none;
+  z-index: 81;
+}
+.sb-styleboard-tags::-webkit-scrollbar { display: none; }
+.sb-styleboard-tags > .lg-button[data-size] {
+  --lg-control-size: 30px;
+  white-space: nowrap;
+  flex: none;
+  padding-inline: 12px;
+}
+.sb-styleboard-tags > .lg-button[aria-pressed="true"] {
+  --lg-field-glass: color-mix(in srgb, #85c5ff 16%, transparent);
+  --lg-field-glass-active: color-mix(in srgb, #85c5ff 24%, transparent);
+  color: #c4e3ff;
+}

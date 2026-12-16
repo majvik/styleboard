@@ -150,7 +150,8 @@ export const newWorkspaceId = () => 'p-' + idSuffix();
 
 export const WORKSPACE_VIEW_KEY = 'sb:workspace-view';
 export const WORKSPACE_COMMENTS_KEY = 'sb:comments:v1';
-const boardKeys = [WORKSPACE_COMMENTS_KEY, 'styleboard:moodboard', 'styleboard:styleboard', 'sb:canvas:moodboard', 'sb:canvas:styleboard', WORKSPACE_VIEW_KEY];
+export const WORKSPACE_TAGS_KEY = 'sb:style-tags:v1';
+const boardKeys = [WORKSPACE_TAGS_KEY, WORKSPACE_COMMENTS_KEY, 'styleboard:moodboard', 'styleboard:styleboard', 'sb:canvas:moodboard', 'sb:canvas:styleboard', WORKSPACE_VIEW_KEY];
 export function projectStorageKey(id: string, key: string) {
   if (!validId(id) || !boardKeys.includes(key)) throw new Error('Unrecognized workspace storage key');
   return id === SHARED_PROJECT ? key : 'sb:project:' + id + ':' + key;

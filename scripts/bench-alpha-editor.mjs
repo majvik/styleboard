@@ -1,33 +1,24 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
-import { createSourceFile, forEachChild, isFunctionDeclaration, ScriptTarget, transpileModule } from 'typescript';
-import { containingCanvas, validCanvasSize } from '../src/editor-artboard.ts';
+import { createSourceFile, isFunctionDeclaration, ScriptTarget, transpileModule } from 'typescript';
+import { validCanvasSize } from '../src/editor-artboard.ts';
 import { idleImagePreviewCost, makeLocalMediaPreviewPool } from '../src/local-media-preview.ts';
 import { partitionMoodboardShuffleSlots } from '../src/mood-layout.ts';
-import { placeTile } from '../src/placement.ts';
+import { styleboardMasonry } from '../src/styleboard-masonry.ts';
 import { shuffleMoodboardToFill } from '../src/shuffle.ts';
 import { collectTileMediaBudget } from '../src/tile-media.ts';
 import { ViewportTileIndex } from '../src/viewport-engine.ts';
 
-// This exercises the actual layout editor entry functions in one JS realm;
-// a cross-VM call for every tiny placeTile step distorts profiles of Collect.
+// Use production Styleboard geometry and the actual Moodboard Shuffle function.
 const input = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
 const parsed = createSourceFile('App.tsx', input, ScriptTarget.Latest, true);
-const names = new Set(['collectStyleboard', 'collectCompute', 'growTileEdge',
-  'getBBoxTight', 'repackLikeAuto', 'shuffleMoodboard']);
-const definitions = [];
-function visit(node) {
-  if (isFunctionDeclaration(node) && names.has(node.name?.text)) definitions.push(node.getText(parsed));
-  forEachChild(node, visit);
-}
-visit(parsed);
-assert.equal(definitions.length, names.size);
-const js = transpileModule(definitions.join('\n'), {compilerOptions: {target: ScriptTarget.ES2020}}).outputText;
-const bindings = { GRID: 16, GUTTER: 1, containingCanvas, validCanvasSize, placeTile,
-  partitionMoodboardShuffleSlots, shuffleMoodboardToFill };
-const {collectStyleboard, shuffleMoodboard} = new Function(
-  ...Object.keys(bindings), js + '\nreturn {collectStyleboard, shuffleMoodboard};',
+const definition = parsed.statements.find(node => isFunctionDeclaration(node) && node.name?.text === 'shuffleMoodboard');
+assert.ok(definition);
+const js = transpileModule(definition.getText(parsed), {compilerOptions: {target: ScriptTarget.ES2020}}).outputText;
+const bindings = { GRID: 16, validCanvasSize, partitionMoodboardShuffleSlots, shuffleMoodboardToFill };
+const shuffleMoodboard = new Function(
+  ...Object.keys(bindings), js + '\nreturn shuffleMoodboard;',
 )(...Object.values(bindings));
 
 const scenes = Array.from({length: 5}, (_, board) => {
@@ -60,7 +51,7 @@ function measure(run, check) {
   }
   return summary(times);
 }
-const collect = measure(items => collectStyleboard(items, {w: 65_536, h: 65_536}));
+const masonry = measure(items => styleboardMasonry(items, 4096, 4096, 1));
 const shuffle = measure((items, i) => shuffleMoodboard(items, {w: 65_536, h: 36_864}, [10, 40, 70, 100][i % 4]),
   output => assert.equal(output.reduce((sum, tile) => sum + tile.gw * tile.gh, 0), 4096 * 2304));
 const index = new ViewportTileIndex();
@@ -104,6 +95,6 @@ pool.clear();
 assert.equal(reads, 12);
 assert.equal(urls, released);
 console.log(JSON.stringify({node: process.version, platform: process.platform + '/' + process.arch, sceneCount: 5,
-  cardCount: 100, collect, shuffle, cameras, previewRevisit: {priorOneReadPerMount: 120, reads, urls, released},
+  cardCount: 100, masonry, shuffle, cameras, previewRevisit: {priorOneReadPerMount: 120, reads, urls, released},
   excludes: 'React, DOM, paint, device input, IndexedDB latency, native image decode, network; not browser FPS',
 }, null, 2));

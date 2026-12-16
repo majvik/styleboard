@@ -73,7 +73,7 @@ test('Styleboard drop finds the nearest free centre with gutters, including pack
 test('queued drop stops at 100 cards and abandons remaining entries on board switch or workspace close', async () => {
   const app = readFileSync(new URL('../src/App.tsx',import.meta.url),'utf8');
   const source = app.slice(app.indexOf('  function beginBoardAdd()'), app.indexOf('  async function pasteLinkFromClipboard()')) +
-    app.slice(app.indexOf('  async function addBoardEntries('), app.indexOf('  // ——— репакет')) + '\naddBoardEntries;';
+    app.slice(app.indexOf('  async function addBoardEntries('), app.indexOf('  function shuffleFill()')) + '\naddBoardEntries;';
   const compiled = transpileModule(source,{compilerOptions:{target:ScriptTarget.ES2020}}).outputText;
   const point = {x:4,y:9};
   for (const stop of ['capacity','board','closed']) {

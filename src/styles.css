@@ -155,35 +155,6 @@ body {
   inset-block-end: calc(env(safe-area-inset-bottom, 0px) + 16px);
   max-inline-size: calc(var(--sb-bottom-dock-start) - max(16px, var(--sb-safe-start)) - 8px);
 }
-/* The notice sits in its own safe row, never over the Save/transport dock. */
-.sb-autoplay-notice {
-  position: absolute;
-  z-index: 65;
-  inset-block-start: var(--sb-frame-top, 4.5rem);
-  inset-inline: var(--sb-safe-start) var(--sb-safe-end);
-  display: flex;
-  justify-content: center;
-  pointer-events: none;
-}
-.sb-autoplay-notice > * { pointer-events: auto; }
-.sb-autoplay-warning.lg-glass {
-  display: flex;
-  align-items: center;
-  max-inline-size: 100%;
-  gap: .375rem;
-  padding: .25rem .25rem .25rem .75rem;
-  border-radius: 9999px;
-  font-size: .8125rem;
-  font-weight: 500;
-  color: var(--lg-foreground);
-  background: hsl(var(--popover) / .86);
-}
-.sb-autoplay-notice .lg-button { min-block-size: 40px; }
-@media (max-width: 470px) {
-  .sb-autoplay-detail { display: none; }
-  .sb-autoplay-warning.lg-glass { font-size: .75rem; gap: .2rem; }
-  .sb-autoplay-notice .lg-button[data-size] { padding-inline: .5rem; font-size: .75rem; min-block-size: 44px; }
-}
 .sb-toast.lg-glass {
   --lg-glass: var(--lg-surface);
   width: max-content;

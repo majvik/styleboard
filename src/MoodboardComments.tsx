@@ -1,19 +1,24 @@
-import { useEffect, useRef, useState, type MouseEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { Button, Glass } from 'glisse';
 import { MessageCircle, MessageCircleMore, RefreshCw } from 'lucide-react';
-import { clamp, readPins, relativePoint, type Anchor, type CommentsRequest, type Point, type Scope } from './comment-anchors';
+import { clamp, makeCommentDeleteKeys, readDeletion, readPins, relativePoint, type Anchor, type CommentsRequest, type DeleteDraft, type Point, type Scope } from './comment-anchors';
 import { Discussion } from './WorkspaceComments';
 import type { CommentMode } from './workspace-comments';
 import './moodboard-comment-toggle.css';
 
-type Props = { enabled:boolean; mode:CommentMode; request:CommentsRequest; onRevoked?:()=>void; onPointerStart?:()=>void };
+type Props = { enabled:boolean; mode:CommentMode; request:CommentsRequest; onRevoked?:()=>void; onPointerStart?:()=>void;guestProofScope?:string };
 type Card = { id:string; kind:string; version?:string };
 
 export function useMoodboardComments(props:Props) {
   const { enabled, mode } = props;
+  const proofs=useMemo(()=>{
+    let storage:Storage|undefined;
+    if(props.guestProofScope)try{storage=window.localStorage;}catch{}
+    return makeCommentDeleteKeys(props.guestProofScope,storage);
+  },[props.guestProofScope]);
   const [active,setActive]=useState(false);
-  const [selection,setSelection]=useState<Anchor | 'legacy'>();
+  const [selection,setSelection]=useState<Anchor>();
   const [pins,setPins]=useState<Anchor[]>([]);
   const [authors,setAuthors]=useState<string[]>([]);
   const [failed,setFailed]=useState(false);
@@ -53,7 +58,8 @@ export function useMoodboardComments(props:Props) {
     return ()=>window.removeEventListener('keydown',escape,true);
   },[on]);
 
-  function open(target:Anchor | 'legacy', focus:HTMLElement){
+  function open(target:Anchor, focus:HTMLElement){
+    if(mode==='guest')proofs.reload();
     origin.current=focus;
     setSelection(target);
   }
@@ -84,17 +90,35 @@ export function useMoodboardComments(props:Props) {
     <span role="status">{failed?'Could not load comment pins.':'Select a point on a card.'}</span>
     {failed && <Button size="sm" type="button" aria-label="Reload comment pins" icon={<RefreshCw size={14} aria-hidden="true"/>}
       onClick={()=>setReload(v=>v+1)}/>}
-    {mode!=='guest' && <Button size="sm" type="button" onClick={event=>open('legacy',event.currentTarget)}>Earlier comments</Button>}
   </Glass>;
   let dialog;
   if (on && selection) {
-    const scope:Scope|undefined=selection==='legacy'?undefined:{board:'moodboard',cardId:selection.cardId,
+    const scope:Scope={board:'moodboard',cardId:selection.cardId,
       cardVersion:selection.cardVersion??undefined,threadId:selection.threadId||undefined};
-    dialog=createPortal(<Discussion board="moodboard" mode={mode} title={selection==='legacy'?'Earlier comments':'Card comments'}
-      readOnly={selection==='legacy'} scope={scope} placement={selection==='legacy'?undefined:selection}
+    dialog=createPortal(<Discussion board="moodboard" mode={mode} title="Card comments"
+      scope={scope} placement={selection}
       knownNames={authors} initialAuthor={lastName}
       request={draft=>remote.current.request(scope,draft&&'cardId' in draft?draft:undefined)} onRevoked={props.onRevoked} onClose={close}
-      onPosted={row=>{
+      deletion={scope.threadId ? {
+        canDelete:id=>mode!=='guest'||!!proofs.get(id),
+        execute:async id=>{
+          const deleteKey=mode==='guest'?proofs.get(id):undefined;
+          if(mode==='guest'&&!deleteKey)throw Object.assign(Error('Missing proof'),{status:403,code:'comment_delete_denied'});
+          const draft:DeleteDraft={board:'moodboard',cardId:selection.cardId,cardVersion:scope.cardVersion,
+            threadId:selection.threadId,deleteId:id,...(deleteKey?{deleteKey}:{})};
+          try{
+            const result=readDeletion(await remote.current.request(scope,draft),draft);
+            proofs.forget(id);
+            if(result.threadRemoved)setPins(previous=>previous.filter(pin=>pin.threadId!==result.threadId));
+            return result;
+          }catch(error){
+            if((error as {code?:string})?.code==='comment_delete_denied')proofs.forget(id);
+            throw error;
+          }
+        },
+      } : undefined}
+      onPosted={(row,deleteKey,expiresAt)=>{
+        if(mode==='guest'&&deleteKey&&expiresAt)proofs.keep(row.id,deleteKey,expiresAt);
         setLastName(row.author);
         setAuthors(previous=>[row.author,...previous.filter(name=>name!==row.author)].slice(0,50));
         setSelection({threadId:row.threadId,cardId:row.cardId,cardVersion:row.cardVersion,x:row.x,y:row.y});
